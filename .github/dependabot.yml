@@ -34,6 +34,11 @@ updates:
     ignore:
       - dependency-name: snowflake-connector-python
         update-types: ["version-update:semver-major"]
+      # From 6.0.12.20261122 the stubs type `width` with `_typeshed.FloatInt`,
+      # which pyright 1.1.414 lacks, so `yaml.dump` reads as partly unknown.
+      # Drop this once a pyright release bundles a typeshed with FloatInt.
+      - dependency-name: types-pyyaml
+        versions: [">=6.0.12.20261122"]
 
   # The Dev Container's base image and its uv, each pinned by digest.
   - package-ecosystem: docker
