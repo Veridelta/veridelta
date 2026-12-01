@@ -61,6 +61,12 @@ logger = logging.getLogger(__name__)
 _UNCONNECTED = "Lakehouse connector is not connected. Call connect() first."
 _DELTA_EXTRA = missing_extra("delta", "Reading a Delta Lake table")
 _ICEBERG_EXTRA = missing_extra("iceberg", "Reading an Iceberg table")
+# Before 2.2, Polars reads a Delta Lake partition's value from the file's
+# folder, so a text value of `''` stays `''`. From 2.2 it reads the value from
+# the log, as deltalake does, which reads `''` as null.
+_POLARS_READS_PARTITION_FOLDERS: Final = tuple(
+    int(part) for part in pl.__version__.split(".")[:2]
+) < (2, 2)
 
 _file_check: ContextVar[Callable[[str, bool], None] | None] = ContextVar(
     "veridelta_table_file_check", default=None
@@ -600,9 +606,10 @@ def _checked_delta_scan(
     scan does. Polars checks the table's protocol first, and refuses a table
     it cannot read.
 
-    Polars reads a partition's value from the file's folder, where deltalake
-    reads `''` in a text column as null. So a file in a folder such as `k=`
-    has its null values of `k` read as `''`, as Polars reads them.
+    Before 2.2, Polars reads a partition's value from the file's folder, where
+    deltalake reads `''` in a text column as null. So under such a Polars, a
+    file in a folder such as `k=` has its null values of `k` read as `''`, as
+    Polars reads them. From 2.2, Polars reads null there too.
 
     A table on this machine, under any scheme deltalake reads from its disk,
     has each file opened here, at the path that `check` gets: the one
@@ -682,7 +689,8 @@ def _checked_delta_scan(
     texts = [
         field.name
         for field in table.schema().fields
-        if field.name in table.metadata().partition_columns
+        if _POLARS_READS_PARTITION_FOLDERS
+        and field.name in table.metadata().partition_columns
         and getattr(field.type, "type", None) == "string"
     ]
     names: list[str] = schema.names

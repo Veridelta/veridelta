@@ -39,6 +39,12 @@ updates:
       # Drop this once a pyright release bundles a typeshed with FloatInt.
       - dependency-name: types-pyyaml
         versions: [">=6.0.12.20261122"]
+      # deltalake 1.7.0 sends no request through an OpenDAL store over HTTP,
+      # such as webhdfs:// or opendal+s3://, and fails with "call
+      # HttpTransporter::install_default before using HTTP services", so the
+      # MCP server's controls for those stores cannot run. Only 1.7.0 is held.
+      - dependency-name: deltalake
+        versions: ["1.7.0"]
 
   # The Dev Container's base image and its uv, each pinned by digest.
   - package-ecosystem: docker
