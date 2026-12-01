@@ -704,9 +704,9 @@ def _checked_delta_scan(
         if uri not in deleted and not blank:
             run.append(fragment)
             continue
-        kept = scan([fragment])
-        if uri in deleted:
-            kept = kept.with_row_index(row).filter(~pl.col(row).is_in(deleted[uri])).drop(row)
+        # A file no vector covers deletes no row.
+        dropped = pl.Series(deleted.get(uri, []), dtype=pl.get_index_type())
+        kept = scan([fragment]).with_row_index(row).filter(~pl.col(row).is_in(dropped)).drop(row)
         frames += [scan(run), kept.with_columns(pl.col(name).fill_null("") for name in blank)]
         run = []
     return pl.concat([*frames, scan(run)])
