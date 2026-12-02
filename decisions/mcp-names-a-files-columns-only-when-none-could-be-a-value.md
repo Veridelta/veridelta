@@ -1,0 +1,18 @@
+---
+type: Decision
+title: The MCP server names a file's columns only when none could be a value
+description: Why veridelta mcp, started without --allow-row-values, refuses a CSV, Excel, or JSON file whose column names could be a row of it, chosen over returning no name read from a file at all.
+status: stable
+decided: 2026-12-02
+generated: { by: claude-code, at: 2026-12-02T22:55:49Z }
+---
+
+**Claim:** On `veridelta mcp` started without `--allow-row-values`, `_refuse_names_that_may_be_rows` refuses a CSV, Excel, JSON, or JSON Lines side unless every column name passes its tests. It is words that each start with a letter or an underscore, with marks of `_NAME_MARKS` between them, in at most 128 characters. It repeats no other, is no word in `_VALUE_WORDS`, and is no value among the first 100 rows of its own column. The file is read for this without the options in `_READ_CHOICES`, as it names itself. A side read with `has_header: false` passes, since no name comes from its file. The check runs inside `LoaderFactory.load`, as a tool reads the file.
+
+**Evidence:** With the rules on reader options and on CSV paths in place, `describe_schema` on a CSV file with no header row still returned its first row, `1`, `Ada Lovelace`, and `123-45-6789`, as the side's columns. A probe of the check then ran through the tools on sixteen files. It refused a first row that holds a number, an empty field, an address, a repeated field, a boolean, or a field that recurs under it, a JSON file keyed by an address, a JSON key that starts with a digit inside a struct, and a sheet written with no header row. It passed `id,name,status`, the keys of plain JSON and JSON Lines files, and a sheet with a header row. It also refused `region,2023,2024`, a real header, and passed `Ada,Lovelace` over `Alan,Turing` and `Grace,Hopper`, a row of text alone. A first form of the check held a name only to its first character, and read the file as the options said, and four probes passed it. `separator: "~"` on a comma-separated file returned its whole first row, `Ada Lovelace,123-45-6789,1990-12-10`, as one name. A semicolon-separated file read with no option did the same. `n_rows: 0` left no row to look among, so `active,London` passed over rows that repeat both. On a sheet whose first row is `1`, `Ada Lovelace`, and `London`, `columns: [1, 2]` left the number out, and the two names came back. Each is refused now. `TestNamesThatMayBeRows` in `tests/unit/test_mcp_server.py` asks the reader first that each refused row would have come back as names, and pins the row that still passes.
+
+**Alternative considered:** Return no name read from a file's text on such a server, so a configuration names every column itself with `new_columns`.
+
+**Why rejected:** An agent learns a file's columns from `describe_schema` before it writes a rule, so it could compare no two CSV files on a server started with no flag, which is how the docs start one. The tests refuse every first row with a number, a date, or an empty or repeated field in it, and most tables have a column of one of those.
+
+**How to reverse:** Remove `_refuse_names_that_may_be_rows` and its helpers from `src/veridelta/mcp_server.py`, its line in `_reading`, and `checking_file_names` with its call in `LoaderFactory.load` in `src/veridelta/_reading.py`. Remove `TestNamesThatMayBeRows`, the two tests of the hook in `tests/unit/test_engine.py`, and the sentences about the check in `docs/agents.md`, `docs/cli.md`, `docs/upgrading.md`, and `rules/security.md`. To close what the tests leave open, return no name read from a file's text instead, as the alternative says.

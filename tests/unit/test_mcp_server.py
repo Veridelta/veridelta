@@ -75,7 +75,7 @@ from veridelta.connectors.lakehouse import (
     deletion_vector_files,
     delta_log_vectors,
 )
-from veridelta.engine import DiffEngine
+from veridelta.engine import DiffEngine, LoaderFactory
 from veridelta.exceptions import ConfigError, ConnectorError, VerideltaError
 from veridelta.mcp_server import (
     DEFAULT_ROW_CAP,
@@ -9963,7 +9963,7 @@ _OPTION_PROBES: dict[str, list[object]] = {
     "drop_empty_rows": [True, False],
     "drop_empty_cols": [True, False],
     "has_header": [True, False],
-    "separator": [";", "\t", "|", " ", "1", "i", "\n", "\r", '"'],
+    "separator": [",", ";", "\t", "|", " ", "1", "i", "\n", "\r", '"'],
     "encoding": ["utf8", "utf8-lossy"],
     "new_columns": [["a", "b"]],
     "row_index_name": ["row"],
@@ -10055,6 +10055,17 @@ def _names(side: SourceConfig) -> list[str] | None:
             return DiffEngine.read_schema(side).names()
         except (Exception, PanicException):
             return None
+
+
+def _reads_rows(side: SourceConfig) -> bool:
+    """Say whether the installed Polars reads a side's first rows, with any warning left aside."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            LoaderFactory.load(side).head(5).collect()
+        except (Exception, PanicException):
+            return False
+    return True
 
 
 class TestRowsAsNames:
@@ -10272,21 +10283,292 @@ class TestRowsAsNames:
         assert taken == mcp_server._NO_ROW_OPTIONS - lacking
 
     def test_it_passes_on_each_option_it_knows(self, tmp_path: Path) -> None:
-        """Ensure a server without row values reads a CSV with each option the reader takes."""
+        """Ensure a server without row values reads a CSV with each option the reader takes.
+
+        A separator that splits a name can leave one that may be a value, which
+        the server refuses to return, so each option reads under one value at least.
+        """
         _rows(tmp_path, "a.csv")
         settings = Settings((tmp_path,))
+        taken: set[str] = set()
+        read: set[str] = set()
+        refusals: list[str] = []
 
         for option, values in _OPTION_PROBES.items():
             for value in values:
-                if _names(SourceConfig(path="a.csv", options={option: value})) is None:
+                # A value under which the reader reads no names, or no rows, returns none of either.
+                side = SourceConfig(path="a.csv", options={option: value})
+                if _names(side) is None or not _reads_rows(side):
                     continue
+                taken.add(option)
                 _reading_rows(tmp_path, "a.csv", {option: value})
                 # Polars 1.x warns that it no longer keeps a file cache, and still reads the file.
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    report = describe_side(settings, "veridelta.yaml", "source")
+                    try:
+                        report = describe_side(settings, "veridelta.yaml", "source")
+                    except ConfigError as refused:
+                        refusals.append(str(refused))
+                        continue
+                read.add(option)
 
                 assert not any(_CANARY in column for column in report["columns"]), option
+
+        assert read == taken
+        assert all("may hold a row of its data" in refusal for refusal in refusals)
+
+
+_LONG_NAME = "n" * 129
+"""A name one character longer than a server without row values returns from a file."""
+
+_NOT_A_NAMES = "holds more than 128 characters, or one other than a letter, a digit, a space"
+"""How a tool refuses a name with a character no name is written with."""
+
+_ROWS_WHERE_NAMES_SHOULD_BE: list[Any] = [
+    pytest.param("a.csv", f"1,{_CANARY}\n2,other\n", "name 1 is empty, or does not", id="number"),
+    pytest.param(
+        "a.csv", f"2026-01-31,{_CANARY}\n2026-02-01,other\n", "name 1 is empty, or does", id="date"
+    ),
+    pytest.param("a.csv", f",{_CANARY}\n,other\n", "name 1 is empty, or does not", id="empty"),
+    pytest.param(
+        "a.csv",
+        f"x,{_CANARY}@example.com\ny,other@example.com\n",
+        f"name 2 {_NOT_A_NAMES}",
+        id="address",
+    ),
+    pytest.param(
+        "a.csv", f"x,{_CANARY}\ty\nz,w\n", f"name 2 {_NOT_A_NAMES}", id="control-character"
+    ),
+    pytest.param("a.csv", f"x,{_LONG_NAME}{_CANARY}\ny,z\n", f"name 2 {_NOT_A_NAMES}", id="long"),
+    pytest.param(
+        "a.csv",
+        f"Ada Lovelace;{_CANARY}\nAlan Turing;other\n",
+        f"name 1 {_NOT_A_NAMES}",
+        id="row-the-reader-did-not-split",
+    ),
+    pytest.param(
+        "a.csv",
+        f"x,Ada {_CANARY}\ny,z\n",
+        "name 2 holds a word that starts with a digit",
+        id="number-inside",
+    ),
+    pytest.param("a.csv", f"M,M,{_CANARY}\nF,F,other\n", "name 2 repeats another", id="repeat"),
+    pytest.param("a.csv", f"TRUE,{_CANARY}\nfalse,other\n", "name 1 reads as a boolean", id="word"),
+    pytest.param("a.csv", f"N/A,{_CANARY}\nx,other\n", "name 1 reads as a boolean", id="missing"),
+    pytest.param(
+        "a.csv",
+        f"Active,{_CANARY}\nclosed,x\n active ,y\n",
+        "name 1 is also a value among the first 100 rows",
+        id="value-below",
+    ),
+    pytest.param(
+        "a.json",
+        json.dumps([{"id": 1, f"{_CANARY}@example.com": 2}]),
+        f"name 2 {_NOT_A_NAMES}",
+        id="json-key",
+    ),
+    pytest.param(
+        "a.json",
+        json.dumps([{"id": 1, "who": {"ok": 1, "deep": [{f"1-{_CANARY}": 2}]}}]),
+        "name 2 holds a key that is empty, or does not start with a letter",
+        id="json-key-inside",
+    ),
+    pytest.param(
+        "a.ndjson", json.dumps({"id": 1, f"9{_CANARY}": 2}) + "\n", "name 2 is empty", id="lines"
+    ),
+]
+"""A file whose first row, or whose keys, hold a value, and how a tool refuses to name its columns."""
+
+
+class TestNamesThatMayBeRows:
+    """Validate that a server without row values returns no name of a file that could be a row."""
+
+    @pytest.mark.parametrize(("name", "text", "doubt"), _ROWS_WHERE_NAMES_SHOULD_BE)
+    def test_it_names_no_column_of_a_file_whose_names_may_be_a_row(
+        self, tmp_path: Path, name: str, text: str, doubt: str
+    ) -> None:
+        """Ensure no tool returns a file's first row, or its keys, where one could be a value.
+
+        The reader is asked first, so the row would have come back as names.
+        The refusal names a column by its place, never by its text.
+        """
+        (tmp_path / name).write_text(text)
+        _reading_rows(tmp_path, name, {})
+        read = DiffEngine.read_schema(SourceConfig(path=name))
+        settings = Settings((tmp_path,))
+
+        assert _CANARY in str(read)
+        for tool, arguments in TestRowsAsNames._TOOLS:
+            result = _call(settings, arguments, tool=tool)
+
+            assert "may hold a row of its data where its column names should be" in _text(result)
+            assert doubt in _text(result), tool
+            assert _CANARY not in _text(result), tool
+            assert result.is_error is (tool != "validate_config"), tool
+
+    @pytest.mark.parametrize(
+        ("text", "options", "doubt"),
+        [
+            pytest.param(
+                f"Ada Lovelace,{_CANARY}\nAlan Turing,other\n",
+                {"separator": "~"},
+                f"name 1 {_NOT_A_NAMES}",
+                id="separator-the-file-lacks",
+            ),
+            pytest.param(
+                f"Active,Ada\nactive,{_CANARY}\n",
+                {"n_rows": 0},
+                "name 1 is also a value among the first 100 rows",
+                id="no-rows-to-look-among",
+            ),
+            pytest.param(
+                f"Active,Ada\nactive,{_CANARY}\n",
+                {"skip_rows_after_header": 1},
+                "name 1 is also a value among the first 100 rows",
+                id="rows-passed-over",
+            ),
+            pytest.param(
+                f"1,Ada\n2,{_CANARY}\n",
+                {"new_columns": ["first", "second"]},
+                "name 1 is empty, or does not start with a letter",
+                id="names-of-the-configurations-own",
+            ),
+        ],
+    )
+    def test_it_names_no_column_however_an_option_reads_the_rows(
+        self, tmp_path: Path, text: str, options: dict[str, object], doubt: str
+    ) -> None:
+        """Ensure no option a server passes on keeps the check from a row.
+
+        A separator the file lacks leaves the first row whole, as one name,
+        which holds the character that separates its fields. An option that
+        chooses the rows read, or renames a column, is left out as the check
+        reads the file. The reader is asked first what each option makes of
+        the names.
+        """
+        (tmp_path / "a.csv").write_text(text)
+        _reading_rows(tmp_path, "a.csv", options)
+        read = DiffEngine.read_schema(SourceConfig(path="a.csv", options=options))
+        settings = Settings((tmp_path,))
+
+        assert any(name.startswith(("Ada", "Active", "first")) for name in read.names())
+        with pytest.raises(ConfigError, match=re.escape(doubt)) as refused:
+            describe_side(settings, "veridelta.yaml", "source")
+        assert _CANARY not in str(refused.value)
+
+    def test_it_names_no_column_of_a_sheet_however_its_columns_are_chosen(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure `columns` cannot leave out the fields that show a sheet's first row to be one.
+
+        The reader is asked first: with the number left out, the row's text
+        comes back as two names that could each be a name.
+        """
+        pytest.importorskip("xlsxwriter")
+        frame = pl.DataFrame({"a": [1, 2], "b": ["Ada", "Alan"], "c": [_SECRET, "other"]})
+        frame.write_excel(tmp_path / "a.xlsx", include_header=False)
+        options = {"columns": [1, 2]}
+        _reading_rows(tmp_path, "a.xlsx", options)
+        read = DiffEngine.read_schema(SourceConfig(path="a.xlsx", options=options))
+
+        assert read.names() == ["Ada", _SECRET]
+        with pytest.raises(ConfigError, match="name 1 is empty, or does not start") as refused:
+            describe_side(Settings((tmp_path,)), "veridelta.yaml", "source")
+        assert _SECRET not in str(refused.value)
+
+    def test_it_names_no_column_of_a_sheet_with_no_header_row(self, tmp_path: Path) -> None:
+        """Ensure a sheet whose first row is data is refused, as a CSV file's first line is."""
+        pytest.importorskip("xlsxwriter")
+        frame = pl.DataFrame({"a": [1, 2], "b": [_CANARY, "other"]})
+        frame.write_excel(tmp_path / "a.xlsx", include_header=False)
+        _reading_rows(tmp_path, "a.xlsx", {})
+        settings = Settings((tmp_path,))
+
+        with pytest.raises(ConfigError, match="name 1 is empty, or does not start") as refused:
+            describe_side(settings, "veridelta.yaml", "source")
+        _reading_rows(tmp_path, "a.xlsx", {"has_header": False})
+        report = describe_side(settings, "veridelta.yaml", "source")
+
+        assert _CANARY not in str(refused.value)
+        assert "has_header to false" in str(refused.value)
+        assert _CANARY not in str(report)
+        assert len(report["columns"]) == 2
+
+    @pytest.mark.parametrize(
+        ("options", "columns"),
+        [
+            pytest.param({"has_header": False}, None, id="reader-names-them"),
+            pytest.param(
+                {"has_header": False, "new_columns": ["id", "note"]},
+                ["id", "note"],
+                id="configuration-names-them",
+            ),
+        ],
+    )
+    def test_it_reads_a_file_with_no_header_row_once_told_it_has_none(
+        self, tmp_path: Path, options: dict[str, object], columns: list[str] | None
+    ) -> None:
+        """Ensure `has_header: false` reads such a file, with no name taken from its text."""
+        (tmp_path / "a.csv").write_text(f"1,{_CANARY}\n2,other\n")
+        _reading_rows(tmp_path, "a.csv", options)
+
+        report = describe_side(Settings((tmp_path,)), "veridelta.yaml", "source")
+
+        assert _CANARY not in str(report)
+        assert len(report["columns"]) == 2
+        assert columns is None or list(report["columns"]) == columns
+
+    def test_it_reads_the_names_of_a_file_with_a_header_row(self, tmp_path: Path) -> None:
+        """Ensure names that could be no value pass: of several words, with a digit inside, in any script."""
+        names = ["id", "Order ID", "_q1_sales", "Größe", "address2", "Unit Price (USD)", "E-mail"]
+        (tmp_path / "a.csv").write_text(",".join(names) + "\n1,2,3,4,5,6,open\n", encoding="utf-8")
+        (tmp_path / "a.json").write_text(
+            json.dumps([{"id": 1, "who": {"name": "x", "tags": ["y"]}}])
+        )
+        settings = Settings((tmp_path,))
+        _reading_rows(tmp_path, "a.csv", {})
+        table = describe_side(settings, "veridelta.yaml", "source")
+        _reading_rows(tmp_path, "a.json", {})
+        keyed = describe_side(settings, "veridelta.yaml", "source")
+
+        assert list(table["columns"]) == names
+        assert list(keyed["columns"]) == ["id", "who"]
+
+    def test_it_reads_any_names_where_row_values_may_come_back(self, tmp_path: Path) -> None:
+        """Ensure a server started with `--allow-row-values` returns a file's first line as it is."""
+        (tmp_path / "a.csv").write_text(f"1,{_CANARY}\n2,other\n")
+        _reading_rows(tmp_path, "a.csv", {})
+
+        report = describe_side(
+            Settings((tmp_path,), allow_row_values=True), "veridelta.yaml", "source"
+        )
+
+        assert list(report["columns"]) == ["1", _CANARY]
+
+    def test_it_holds_no_format_to_it_whose_names_are_not_the_files_text(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure a Parquet file's names pass as they are, since its writer declared them."""
+        pl.DataFrame({"2024": [1], "id": [1]}).write_parquet(tmp_path / "a.parquet")
+        _reading_rows(tmp_path, "a.parquet", {})
+
+        report = describe_side(Settings((tmp_path,)), "veridelta.yaml", "source")
+
+        assert list(report["columns"]) == ["2024", "id"]
+
+    def test_it_cannot_tell_a_row_of_unlike_text_from_names(self, tmp_path: Path) -> None:
+        """Ensure the limit of the check stays as the docs state it.
+
+        No reader can tell a header from a row. A first row passes when each
+        field starts with a letter and is no value among the rows under it,
+        as in a file of names alone, so its fields come back as column names.
+        """
+        (tmp_path / "a.csv").write_text("Ada,Lovelace\nAlan,Turing\nGrace,Hopper\n")
+        _reading_rows(tmp_path, "a.csv", {})
+
+        report = describe_side(Settings((tmp_path,)), "veridelta.yaml", "source")
+
+        assert list(report["columns"]) == ["Ada", "Lovelace"]
 
 
 class TestServer:

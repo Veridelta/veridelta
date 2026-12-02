@@ -57,6 +57,7 @@ from pydantic import Field
 
 from veridelta import __version__
 from veridelta._checks import error_from_exception, unset_variable_findings
+from veridelta._reading import checking_file_names
 from veridelta.config import Reference, load_config_with_hook
 from veridelta.connectors.base import (
     mask_secrets,
@@ -89,6 +90,7 @@ from veridelta.engine import (
     DEFAULT_MIN_CONFIDENCE,
     DEFAULT_MIN_SUPPORT,
     DiffEngine,
+    LoaderFactory,
 )
 from veridelta.exceptions import (
     ConfigError,
@@ -587,8 +589,9 @@ class Settings:
             `propose_value_maps`, and `suggest_rules` may return values from the
             data, and a failed call may return a message that Polars, a reader,
             or a driver wrote. Without it, a file side also sets only the reader
-            options in `_NO_ROW_OPTIONS`, and is read as CSV only at a path that
-            ends in `.csv`, so no row comes back as column names. Defaults to False.
+            options in `_NO_ROW_OPTIONS`, is read as CSV only at a path that
+            ends in `.csv`, and has its columns named only when no name could
+            be a value, so no row comes back as column names. Defaults to False.
         max_rows (int): The most rows, value map entries, or example keys one of
             those calls returns. At least 1. Defaults to 50.
         allow_queries (bool): Whether a tool may run a side's `query`, which
@@ -948,7 +951,8 @@ def _reading(settings: Settings) -> Generator[None]:
     opens a file on this machine only from under them, and one elsewhere only
     on an allowed host, each checked just before it is opened. A Delta Lake
     scan lists and checks its table's files again as it starts, and reads the
-    version it checked.
+    version it checked. A file side loads only when its column names could not
+    be a row of it, unless the server allows row values.
     """
     with (
         sandboxed(settings.roots),
@@ -956,6 +960,7 @@ def _reading(settings: Settings) -> Generator[None]:
             functools.partial(_refuse_opened, settings),
             functools.partial(_checked_delta_table, settings),
         ),
+        checking_file_names(functools.partial(_refuse_names_that_may_be_rows, settings)),
     ):
         yield
 
@@ -4081,8 +4086,9 @@ def _refuse_rows_as_names(settings: Settings, source: SourceRef, target: SourceR
     a file that a later one could read back. Each message names the option or
     the setting, never a value.
 
-    A CSV's first line and a sheet's first row still come back as names,
-    whatever they hold, as the keys of a JSON file do.
+    A CSV's first line, a sheet's first row, and a JSON file's keys are its
+    names whatever they hold, so `_refuse_names_that_may_be_rows` holds each
+    name to what a value could not be, as the file loads.
 
     Raises:
         ConfigError: If a file side sets a reader option outside
@@ -4118,6 +4124,172 @@ def _refuse_rows_as_names(settings: Settings, source: SourceRef, target: SourceR
                 "data/*.csv. Set format to the file's own, ask the person who started the "
                 "server to add the flag, or run the configuration with veridelta run."
             )
+
+
+_NAMED_BY_THE_FILE: Final = frozenset({"csv", "excel", "json", "ndjson"})
+"""The file formats whose column names are text of the file: a first line, a first row, or keys."""
+
+_HEADED: Final = frozenset({"csv", "excel"})
+"""The formats whose reader names the columns itself, by their place, with `has_header: false`."""
+
+_NAME_ROWS: Final = 100
+"""The rows under a file's names among which a name is looked for, as a value of its own column.
+
+The CSV reader reads as many to tell each column's type, so the check reads
+about as much of a file as a read of its schema does."""
+
+_READ_CHOICES: Final = frozenset({"n_rows", "skip_rows_after_header", "new_columns", "columns"})
+"""Reader options that choose which rows or columns a tool reads, or rename a column.
+
+The check reads a file without them, as the file names itself. `n_rows: 0`
+would leave no row to look among, and `columns` or `new_columns` would leave
+out, or rename, the fields of a first row that show it to be one."""
+
+_LONGEST_NAME: Final = 128
+"""The most characters of a name read from a file that a server without row values returns."""
+
+_NAME_MARKS: Final = " -./()#&%+'$?"
+"""The characters, beside letters, digits, and `_`, that a name read from a file may hold.
+
+Each stands between the words of a name, as in `Unit Price (USD)`. None
+separates the fields of a row, as `,`, `;`, `|`, and a tab do, so a row the
+reader did not split is no name."""
+
+_BETWEEN_WORDS: Final = re.compile(f"[{re.escape(_NAME_MARKS)}]+")
+"""A run of the marks that divide a name into its words."""
+
+_REPEATED_NAME: Final = re.compile(r"_duplicated_\d+\Z")
+"""How Polars ends the name of a CSV column whose header repeats one before it."""
+
+_VALUE_WORDS: Final = frozenset(
+    {"true", "false", "nan", "inf", "infinity", "null", "none", "na", "n/a"}
+)
+"""Words, in lowercase, that a reader takes as a boolean, a number, or a missing value."""
+
+
+def _refuse_names_that_may_be_rows(
+    settings: Settings, config: SourceConfig, frame: pl.LazyFrame
+) -> None:
+    """Refuse a file whose column names could be a row of it, unless the server allows row values.
+
+    A CSV file's reader takes its first line as the names, a workbook's its
+    sheet's first row, and a JSON reader the keys, whatever they hold. So a
+    CSV file with no header row would give its first row to every tool that
+    returns column names. No reader can tell a header from a row, so the
+    server passes on a file's names only when none could be a value, as
+    `_doubt_of_text` and `_doubt_below` test each. A name is words that each
+    start with a letter, so a number, a date, an empty field, and an address
+    are none, and neither is a row the reader did not split, which holds the
+    character that separates its fields. A name is also no value among the
+    first `_NAME_ROWS` rows of its own column, so a row whose text recurs
+    under it is refused. The keys of a struct inside a JSON file are held to
+    the tests of a name's text.
+
+    The names and rows are read without the options in `_READ_CHOICES`, as
+    the file names itself, since `n_rows: 0` would leave no row to look
+    among, and `columns` would leave out the fields that show a row to be
+    one. A file read with `has_header: false` takes no name from its text, so
+    it passes. The check runs inside the loader, as a tool reads the file,
+    through `checking_file_names`. The message names a column by its place
+    in the file, never by the text in doubt.
+
+    A row of text alone still passes: one whose every field is words that
+    start with a letter and recurs nowhere in its column's first rows, as a
+    file of two columns of names can hold.
+
+    Raises:
+        ConfigError: If a name read from the file could be a value.
+    """
+    if settings.allow_row_values or config.format not in _NAMED_BY_THE_FILE:
+        return
+    headed = config.format in _HEADED
+    if headed and config.options.get("has_header") is False:
+        return
+    if _READ_CHOICES.intersection(config.options):
+        options = {key: value for key, value in config.options.items() if key not in _READ_CHOICES}
+        whole = config.model_copy(update={"options": options})
+        frame = LoaderFactory.get_loader(config.format).load(whole)
+    schema = frame.collect_schema()
+    # Only a text column can hold its own name, and reading the text columns alone parses
+    # no number or date, so the check fails on no value that a read of the schema passed.
+    text = [name for name, dtype in schema.items() if dtype == pl.String]
+    below = frame.select(text).head(_NAME_ROWS).collect()
+    for place, (name, dtype) in enumerate(schema.items(), start=1):
+        inside = _doubt_inside(dtype)
+        doubt = (
+            _doubt_of_text(name)
+            or _doubt_below(name, below)
+            or (inside and f"holds a key that {inside}")
+        )
+        if not doubt:
+            continue
+        unheaded = (
+            " If the file has no header row, set has_header to false in its options, so the "
+            "reader names the columns by their place, or name them yourself with new_columns."
+            if headed
+            else ""
+        )
+        raise ConfigError(
+            f"The {config.format} file '{shown_location(config.path)}' may hold a row of its "
+            f"data where its column names should be: name {place} {doubt}. This server was "
+            "started without --allow-row-values, and a tool returns column names, so it "
+            f"reads a file's names only when none could be a value.{unheaded} Otherwise ask "
+            "the person who started the server to add the flag, or run the configuration "
+            "with veridelta run."
+        )
+
+
+def _doubt_of_text(name: str) -> str | None:
+    """Say why a name read from a file could be a value, by its text alone, or None.
+
+    A name is words, each of letters, digits, and `_` and starting with a
+    letter or `_`, with marks of `_NAME_MARKS` between them: `order_id`,
+    `address2`, `Unit Price (USD)`. A word that starts with a digit is a
+    number standing in the name, as in a date, a code such as `AB-1234`, or a
+    row of fields that no separator split.
+    """
+    if not (name[:1].isalpha() or name[:1] == "_"):
+        return "is empty, or does not start with a letter"
+    if len(name) > _LONGEST_NAME or any(
+        not (char.isalnum() or char == "_" or char in _NAME_MARKS) for char in name
+    ):
+        return (
+            f"holds more than {_LONGEST_NAME} characters, or one other than a letter, a digit, "
+            f"a space, and _ {' '.join(_NAME_MARKS.strip())}"
+        )
+    if any(word[:1].isdigit() for word in _BETWEEN_WORDS.split(name)):
+        return "holds a word that starts with a digit"
+    if _REPEATED_NAME.search(name) is not None:
+        return "repeats another name"
+    if name.strip().lower() in _VALUE_WORDS:
+        return "reads as a boolean, a number, or a missing value"
+    return None
+
+
+def _doubt_below(name: str, below: pl.DataFrame) -> str | None:
+    """Say that a name is also a value among its text column's first rows, in any case, or None."""
+    if name not in below.columns:
+        return None
+    values = below[name].str.strip_chars().str.to_lowercase()
+    if (values == name.strip().lower()).any():
+        return f"is also a value among the first {_NAME_ROWS} rows of its column"
+    return None
+
+
+def _doubt_inside(dtype: object) -> str | None:
+    """Say why a key of a struct inside a column could be a value, by its text, or None.
+
+    A nested type names its members as instances or as bare classes, so any object is taken.
+    """
+    if isinstance(dtype, pl.Struct):
+        for field in dtype.fields:
+            doubt = _doubt_of_text(field.name) or _doubt_inside(field.dtype)
+            if doubt is not None:
+                return doubt
+        return None
+    if isinstance(dtype, (pl.List, pl.Array)):
+        return _doubt_inside(dtype.inner)
+    return None
 
 
 def _names_a_csv_file(path: str) -> bool:

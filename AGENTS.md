@@ -119,6 +119,7 @@ Each of these choices has a record in `decisions/`, with what it was chosen over
 - [The MCP server refuses a Delta Lake table in WebHDFS](decisions/mcp-refuses-a-delta-table-in-webhdfs.md)
 - [Releases ship every two weeks, and a patch ships at once only for an urgent fix](decisions/release-every-two-weeks.md)
 - [The MCP server returns no row as column names without --allow-row-values](decisions/mcp-returns-no-row-as-column-names.md)
+- [The MCP server names a file's columns only when none could be a value](decisions/mcp-names-a-files-columns-only-when-none-could-be-a-value.md)
 - [Without --allow-row-values, the MCP server writes no rows and runs no query](decisions/mcp-gives-no-row-without-row-values.md)
 - [On the MCP server, a query only reads, and SQLite and MotherDuck run none](decisions/mcp-query-only-reads.md)
 

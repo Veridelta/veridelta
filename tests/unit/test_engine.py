@@ -29,7 +29,7 @@ from veridelta._pushdown import (
     type_drift_columns,
     wide_integer_columns,
 )
-from veridelta._reading import _describe_source
+from veridelta._reading import _describe_source, checking_file_names
 from veridelta._resolution import (
     CAST_TARGETS,
     UNCASTABLE,
@@ -78,6 +78,49 @@ class TestLoaders:
             LoaderFactory.load(SourceConfig(path=str(path), format="parquet"))
 
         assert caplog.messages == [f"Opened the parquet file '{path}' (2 columns)"]
+
+    def test_it_checks_a_files_names_as_it_loads_inside_the_block(self, tmp_path: Path) -> None:
+        """Ensure each file side loaded inside `checking_file_names` passes through the check.
+
+        The check gets the side's configuration and the frame a caller is about
+        to read, and a load outside the block runs none.
+        """
+        path = tmp_path / "orders.csv"
+        path.write_text("id,amount\n1,2\n")
+        side = SourceConfig(path=str(path))
+        seen: list[tuple[SourceConfig, list[str]]] = []
+
+        def check(config: SourceConfig, frame: pl.LazyFrame) -> None:
+            seen.append((config, frame.collect_schema().names()))
+
+        with checking_file_names(check):
+            LoaderFactory.load(side)
+        LoaderFactory.load(side)
+
+        assert seen == [(side, ["id", "amount"])]
+
+    def test_it_refuses_a_file_whose_names_the_check_refuses(self, tmp_path: Path) -> None:
+        """Ensure a refusal from the check stops the load, in its own words.
+
+        A reader's failure inside the check is wrapped as any other read that
+        fails, since its text can quote the file.
+        """
+        path = tmp_path / "orders.csv"
+        path.write_text("id,amount\n1,2\n")
+        side = SourceConfig(path=str(path))
+
+        def refuse(config: SourceConfig, frame: pl.LazyFrame) -> None:
+            raise ConfigError("These names may be a row.")
+
+        def fail(config: SourceConfig, frame: pl.LazyFrame) -> None:
+            raise pl.exceptions.ComputeError("could not parse `x` as dtype `i64`")
+
+        with checking_file_names(refuse), pytest.raises(ConfigError, match="may be a row"):
+            LoaderFactory.load(side)
+        with checking_file_names(fail), pytest.raises(ConnectorError, match="failed") as wrapped:
+            LoaderFactory.load(side)
+
+        assert wrapped.value.quotes_data is True
 
     def test_it_raises_config_error_for_unsupported_source_types(self) -> None:
         """Ensure an unloadable format fails as configuration, naming what works."""
