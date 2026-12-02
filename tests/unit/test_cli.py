@@ -1237,14 +1237,16 @@ def _serve_args(
     max_rows: int = 50,
     allow_queries: bool = False,
     allow_host: list[str] | None = None,
+    output_dir: Path | None = None,
 ) -> argparse.Namespace:
-    """Build the arguments `veridelta mcp` parses, with row values, queries, and hosts off."""
+    """Build the arguments `veridelta mcp` parses, with row values, queries, hosts, and the output folder off."""
     return argparse.Namespace(
         root=roots,
         allow_row_values=allow_row_values,
         max_rows=max_rows,
         allow_queries=allow_queries,
         allow_host=allow_host,
+        output_dir=output_dir,
     )
 
 
@@ -1286,6 +1288,21 @@ class TestMCPCommand:
         """Ensure a side's query stays off unless `--allow-queries` is given."""
         assert build_parser().parse_args(["mcp"]).allow_queries is False
         assert build_parser().parse_args(["mcp", "--allow-queries"]).allow_queries is True
+
+    def test_it_takes_the_output_folder_resolved(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure `--output-dir` is a folder that exists, resolved, and absent when not given."""
+        (tmp_path / "rows").mkdir()
+
+        args = build_parser().parse_args(["mcp", "--output-dir", str(tmp_path / "rows" / ".")])
+
+        assert args.output_dir == (tmp_path / "rows").resolve()
+        assert build_parser().parse_args(["mcp"]).output_dir is None
+        with pytest.raises(SystemExit) as stopped:
+            build_parser().parse_args(["mcp", "--output-dir", str(tmp_path / "missing")])
+        assert stopped.value.code == 2
+        assert "not a directory" in capsys.readouterr().err
 
     def test_it_takes_each_allowed_host(self) -> None:
         """Ensure `--allow-host` repeats, and no host is allowed unless it is given."""
@@ -1403,6 +1420,42 @@ class TestMCPCommand:
         assert exit_code == 3
         assert "uv add 'veridelta[mcp]'" in captured.err
         assert captured.out == ""
+
+    def test_it_passes_the_output_folder_to_the_server(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: MockerFixture,
+    ) -> None:
+        """Ensure the server is built with the folder a run may write rows under."""
+        monkeypatch.chdir(tmp_path)
+        rows = tmp_path_factory.mktemp("rows")
+        serve = mocker.patch("veridelta.cli.serve")
+
+        assert mcp(_serve_args(None, output_dir=rows)) == 0
+
+        serve.assert_called_once_with(Settings((tmp_path,), output_dir=rows))
+
+    def test_it_starts_no_server_that_writes_rows_under_a_root_without_row_values(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: MockerFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Ensure `--output-dir` under a root exits 3 without `--allow-row-values`, before it serves."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "rows").mkdir()
+        serve = mocker.patch("veridelta.cli.serve")
+
+        exit_code = mcp(_serve_args(None, output_dir=tmp_path / "rows"))
+        captured = capsys.readouterr()
+
+        assert exit_code == 3
+        assert "Name a folder apart from every --root, or add --allow-row-values." in captured.err
+        assert captured.out == ""
+        serve.assert_not_called()
 
     def test_it_starts_no_server_that_runs_queries_without_row_values(
         self,

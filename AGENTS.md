@@ -122,5 +122,6 @@ Each of these choices has a record in `decisions/`, with what it was chosen over
 - [The MCP server names a file's columns only when none could be a value](decisions/mcp-names-a-files-columns-only-when-none-could-be-a-value.md)
 - [Without --allow-row-values, the MCP server writes no rows and runs no query](decisions/mcp-gives-no-row-without-row-values.md)
 - [On the MCP server, a query only reads, and SQLite and MotherDuck run none](decisions/mcp-query-only-reads.md)
+- [The MCP server writes rows where its operator names a folder, and has no default one](decisions/mcp-writes-rows-where-its-operator-names-a-folder.md)
 
 Write a record with the `defend-decision` skill, in `.claude/skills/`, when a choice is non-obvious, likely to be questioned again, or made by an agent. A small choice needs none, and an old one is not backfilled.

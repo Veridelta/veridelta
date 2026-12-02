@@ -443,6 +443,53 @@ class TestSettings:
 
         assert Settings((tmp_path,), allow_queries=True, allow_row_values=True).allow_queries
 
+    def test_it_names_no_output_folder_by_default_and_resolves_the_one_given(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure a run writes rows nowhere unless a folder is named, and the folder compares resolved."""
+        (tmp_path / "rows").mkdir()
+
+        settings = Settings(
+            (tmp_path,), output_dir=tmp_path / "rows" / ".." / "rows", allow_row_values=True
+        )
+
+        assert Settings((tmp_path,)).output_dir is None
+        assert settings.output_dir == (tmp_path / "rows").resolve()
+
+    @pytest.mark.parametrize(
+        ("root", "output_dir"),
+        [
+            pytest.param("project", "project", id="the-root"),
+            pytest.param("project", "project/rows", id="under-the-root"),
+            pytest.param("project", ".", id="holds-the-root"),
+            pytest.param("project", "rows/../project/rows", id="under-the-root-once-resolved"),
+        ],
+    )
+    def test_it_keeps_the_output_folder_apart_from_the_roots_without_row_values(
+        self, tmp_path: Path, root: str, output_dir: str
+    ) -> None:
+        """Ensure a server without row values writes rows nowhere a tool reads.
+
+        A folder under a root, or one that holds a root, would let a run
+        write the rows that differ where a later call, or the agent's own
+        file tools, read them. With row values the server already writes
+        under its roots, so any folder passes.
+        """
+        (tmp_path / "project" / "rows").mkdir(parents=True)
+        (tmp_path / "rows").mkdir()
+
+        with pytest.raises(ConfigError, match=r"--output-dir names .* Name a folder apart"):
+            Settings((tmp_path / root,), output_dir=tmp_path / output_dir)
+
+        allowed = Settings(
+            (tmp_path / root,), output_dir=tmp_path / output_dir, allow_row_values=True
+        )
+        assert allowed.output_dir == (tmp_path / output_dir).resolve()
+        assert (
+            Settings((tmp_path / root,), output_dir=tmp_path / "rows").output_dir
+            == (tmp_path / "rows").resolve()
+        )
+
 
 class TestResolvePath:
     """Validate the guard that keeps every tool inside the roots."""
@@ -769,7 +816,7 @@ class TestRunConfiguration:
         compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
 
         with pytest.raises(ConfigError, match="output_path 'out' is outside"):
-            run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+            run_configuration(Settings((tmp_path,), allow_row_values=True), "veridelta.yaml")
 
         compare.assert_not_called()
 
@@ -787,10 +834,153 @@ class TestRunConfiguration:
         compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
 
         with pytest.raises(ConfigError, match="is outside the folders this server writes to"):
-            run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+            run_configuration(Settings((tmp_path,), allow_row_values=True), "veridelta.yaml")
 
         compare.assert_not_called()
         assert list(outside.iterdir()) == []
+
+    @pytest.mark.parametrize("allow_row_values", [False, True])
+    def test_it_writes_the_rows_that_differ_under_the_output_folder(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        allow_row_values: bool,
+    ) -> None:
+        """Ensure a run writes rows under the folder its operator named, with row values or without.
+
+        The folder lies outside the roots, so no tool reads the rows back,
+        and nothing is written under the root.
+        """
+        monkeypatch.chdir(tmp_path)
+        rows = tmp_path_factory.mktemp("rows")
+        _project(tmp_path, "modern_drift.csv", f"output_path: '{rows / 'run'}'\n")
+        before = sorted(tmp_path.iterdir())
+        settings = Settings((tmp_path,), allow_row_values=allow_row_values, output_dir=rows)
+
+        report = run_configuration(settings, "veridelta.yaml")
+
+        assert report["artifacts_written"] is True
+        assert any((rows / "run").iterdir())
+        assert sorted(tmp_path.iterdir()) == before
+
+    def test_it_writes_rows_only_under_the_output_folder_without_row_values(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: MockerFixture,
+    ) -> None:
+        """Ensure naming an output folder lets no run write rows under a root, without row values."""
+        monkeypatch.chdir(tmp_path)
+        rows = tmp_path_factory.mktemp("rows")
+        _project(tmp_path, "modern_drift.csv", "output_path: out\n")
+        compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
+
+        with pytest.raises(ConfigError) as caught:
+            run_configuration(Settings((tmp_path,), output_dir=rows), "veridelta.yaml")
+
+        assert (
+            f"output_path 'out' is outside the folder this server writes to: {rows.resolve()}."
+            in str(caught.value)
+        )
+        assert "started without --allow-row-values" in str(caught.value)
+        compare.assert_not_called()
+        assert not (tmp_path / "out").exists()
+
+    def test_it_names_each_folder_it_writes_to_when_an_output_path_is_outside_them(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: MockerFixture,
+    ) -> None:
+        """Ensure a server with row values writes under the output folder and the roots, and nowhere else."""
+        monkeypatch.chdir(tmp_path)
+        rows = tmp_path_factory.mktemp("rows")
+        outside = tmp_path_factory.mktemp("outside")
+        _project(tmp_path, "modern_drift.csv", f"output_path: '{outside}'\n")
+        compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
+        settings = Settings((tmp_path,), allow_row_values=True, output_dir=rows)
+
+        with pytest.raises(ConfigError) as caught:
+            run_configuration(settings, "veridelta.yaml")
+
+        assert (
+            f"is outside the folders this server writes to: {rows.resolve()}, {tmp_path.resolve()}."
+            in str(caught.value)
+        )
+        compare.assert_not_called()
+        assert list(outside.iterdir()) == []
+
+    def test_it_expands_no_home_folder_in_an_output_path(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: MockerFixture,
+    ) -> None:
+        """Ensure `~/rows` is checked as the folder named `~` that the writer makes, not as the home folder.
+
+        The writer opens `output_path` with `Path`, which expands no `~`, so
+        the rows would land under the working directory, the first root. A
+        check that expanded it would see the output folder, in the home
+        folder, and let a server without row values write under its root.
+        `Path` and the expansion are asked first.
+        """
+        home = tmp_path_factory.mktemp("home")
+        (home / "rows").mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.chdir(tmp_path)
+        _project(tmp_path, "modern_drift.csv", "output_path: ~/rows/run\n")
+        compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
+        settings = Settings((tmp_path,), output_dir=home / "rows")
+
+        assert Path(os.path.expanduser("~/rows/run")).resolve().is_relative_to(home.resolve())
+        assert Path("~/rows/run").resolve() == tmp_path.resolve() / "~" / "rows" / "run"
+        with pytest.raises(ConfigError, match="output_path '~/rows/run' is outside the folder"):
+            run_configuration(settings, "veridelta.yaml")
+
+        compare.assert_not_called()
+        assert not (tmp_path / "~").exists()
+
+    def test_it_follows_a_link_in_an_output_path_before_it_writes(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: MockerFixture,
+    ) -> None:
+        """Ensure a link under the output folder cannot lead a run's rows back under a root."""
+        monkeypatch.chdir(tmp_path)
+        rows = tmp_path_factory.mktemp("rows")
+        _link_folder(rows / "back", tmp_path)
+        _project(tmp_path, "modern_drift.csv", f"output_path: '{rows / 'back' / 'out'}'\n")
+        compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
+
+        with pytest.raises(ConfigError, match="is outside the folder this server writes to"):
+            run_configuration(Settings((tmp_path,), output_dir=rows), "veridelta.yaml")
+
+        compare.assert_not_called()
+        assert not (tmp_path / "out").exists()
+
+    @pytest.mark.parametrize("path", _ANOTHER_MACHINE)
+    def test_it_resolves_no_output_path_on_another_machine(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture, path: str
+    ) -> None:
+        """Ensure an `output_path` Windows reads as another machine's is refused before it is resolved.
+
+        Resolving it would reach the host it names, and can send the user's
+        credentials there.
+        """
+        settings = Settings((tmp_path,), allow_row_values=True)
+        reached = _as_windows(monkeypatch, mocker)
+
+        with pytest.raises(ConfigError, match="is outside the folders this server writes to"):
+            mcp_server._refuse_rows_written_elsewhere(settings, path)
+
+        assert not _on_another_machine(reached())
 
     def test_it_opens_no_file_outside_the_roots(
         self,

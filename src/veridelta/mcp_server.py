@@ -608,6 +608,13 @@ class Settings:
             the server's own credentials, at its own service's hosts. A
             BigQuery side that `BIGQUERY_EMULATOR_HOST` or a Google universe in
             the server's environment moves to another host is refused.
+        output_dir (Path | None): A folder a run may write the rows that
+            differ under, resolved on creation, on a server started with or
+            without `allow_row_values`. Its operator names one that the
+            agent's own tools do not read. Without `allow_row_values` it
+            lies under no root and holds none, so no tool reads those rows
+            back. Defaults to None, where a run writes them only under a
+            root, and only with `allow_row_values`.
     """
 
     roots: tuple[Path, ...]
@@ -615,14 +622,16 @@ class Settings:
     max_rows: int = DEFAULT_ROW_CAP
     allow_queries: bool = False
     allowed_hosts: tuple[str, ...] = ()
+    output_dir: Path | None = None
 
     def __post_init__(self) -> None:
-        """Resolve every root, so a path compares with them as the filesystem does.
+        """Resolve every root and the output folder, so a path compares with them as the filesystem does.
 
         Raises:
             ConfigError: If no root is given, `max_rows` is below 1, queries
-                are allowed where row values are not, or an allowed host is
-                not a host in lowercase.
+                are allowed where row values are not, an allowed host is not
+                a host in lowercase, or the output folder lies under a root
+                or holds one where row values are not allowed.
         """
         if not self.roots:
             raise ConfigError("The MCP server needs at least one folder to read from.")
@@ -639,6 +648,21 @@ class Settings:
         object.__setattr__(
             self, "allowed_hosts", tuple(allowed_host(host) for host in self.allowed_hosts)
         )
+        if self.output_dir is None:
+            return
+        output_dir = Path(self.output_dir).resolve()
+        object.__setattr__(self, "output_dir", output_dir)
+        if not self.allow_row_values and any(
+            output_dir.is_relative_to(root) or root.is_relative_to(output_dir)
+            for root in self.roots
+        ):
+            raise ConfigError(
+                f"--output-dir names '{output_dir}', which lies under a folder this server "
+                "reads from, or holds one, and the server writes no rows there without "
+                "--allow-row-values. A run would write the rows that differ where a tool, or "
+                "an agent that reads those folders, finds them. Name a folder apart from "
+                "every --root, or add --allow-row-values."
+            )
 
 
 def allowed_host(text: str) -> str:
@@ -4081,10 +4105,10 @@ def _refuse_rows_as_names(settings: Settings, source: SourceRef, target: SourceR
     `_NO_ROW_OPTIONS`, and is read as CSV only at a path that names a CSV file,
     as `_names_a_csv_file` reads it. A pattern is held to the same ending, and
     so matches only such files. A folder is never read as CSV there, whatever
-    its name, since Polars reads every file under it. `_runnable` lets no run
-    on such a server write the rows that differ, so no call makes a folder or
-    a file that a later one could read back. Each message names the option or
-    the setting, never a value.
+    its name, since Polars reads every file under it. `_runnable` lets a run
+    on such a server write the rows that differ only apart from the roots, so
+    no call makes a folder or a file that a later one could read back. Each
+    message names the option or the setting, never a value.
 
     A CSV's first line, a sheet's first row, and a JSON file's keys are its
     names whatever they hold, so `_refuse_names_that_may_be_rows` holds each
@@ -4344,33 +4368,82 @@ def _refuse_queries(settings: Settings, source: SourceRef, target: SourceRef) ->
             )
 
 
+def _row_folders(settings: Settings) -> tuple[Path, ...]:
+    """List the folders a run may write the rows that differ under.
+
+    The output folder its operator named, on any server, and each root on a
+    server started with `--allow-row-values`.
+    """
+    named = () if settings.output_dir is None else (settings.output_dir,)
+    return (*named, *settings.roots) if settings.allow_row_values else named
+
+
+def _written_under(folders: tuple[Path, ...], location: str) -> bool:
+    """Whether the folder a run writes to lies under one of the folders, as the writer opens it.
+
+    The artifact writer opens the text with `Path`, against the working
+    directory, and expands no `~`: `~/rows` is a folder named `~` there. So
+    the text is resolved as written, with its links followed, and is never
+    expanded. Expanding it would pass `~/rows` as the home folder's, while
+    the rows landed under the working directory, which is the first root. A
+    path on another machine lies under none, and is not resolved.
+    """
+    if names_another_machine(location):
+        return False
+    written = Path(_real_path(location))
+    return any(written.is_relative_to(folder) for folder in folders)
+
+
+def _refuse_rows_written_elsewhere(settings: Settings, output_path: str) -> None:
+    """Refuse an `output_path` outside the folders this server writes the rows that differ under.
+
+    A server started without `--allow-row-values` returns no value from the
+    data, and a file of rows under the roots gives them to whoever reads the
+    roots, such as an agent with file tools of its own. It also leaves a file
+    a later call could read back. So such a server writes rows only under
+    `--output-dir`, a folder its operator chose for them, which `Settings`
+    holds apart from every root, and none at all without it.
+
+    Raises:
+        ConfigError: If the folder lies under none of them.
+    """
+    folders = _row_folders(settings)
+    if _written_under(folders, output_path):
+        return
+    if not folders:
+        raise ConfigError(
+            "output_path is set, and this server was started without --output-dir and "
+            "without --allow-row-values. A run writes the rows that differ there, where "
+            "whoever reads that folder reads them. Remove output_path, ask the person who "
+            "started the server to name a folder for those rows with --output-dir, or run "
+            "the configuration with veridelta run."
+        )
+    if settings.allow_row_values:
+        listed = ", ".join(str(folder) for folder in folders)
+        raise ConfigError(
+            f"output_path '{output_path}' is outside the folders this server writes to: "
+            f"{listed}. A run writes the rows that differ there, so point it into one of "
+            "them, or ask the person who started the server to add the folder with --root "
+            "or --output-dir."
+        )
+    raise ConfigError(
+        f"output_path '{output_path}' is outside the folder this server writes to: "
+        f"{settings.output_dir}. This server was started without --allow-row-values, so a "
+        "run writes the rows that differ only under the folder --output-dir names. Point "
+        "output_path into it, or run the configuration with veridelta run."
+    )
+
+
 def _runnable(settings: Settings, path: str) -> tuple[DiffConfig, SourceRef, SourceRef]:
     """Load a configuration a tool runs, refusing a `query` or an `output_path` the server does not allow.
 
     A run writes the rows that differ to `output_path`, so it must lie under a
-    root, and a server started without `--allow-row-values` writes none at
-    all. Such a server returns no value from the data, and a file of rows
-    under the roots gives them to whoever reads the roots, such as an agent
-    with file tools of its own. It also leaves no file a later call could read
-    back: a folder named `out.csv` that held the rows as JSON Lines would be
-    read as CSV, first row as names.
+    folder the server writes them to, as `_refuse_rows_written_elsewhere` says.
     """
     diff, source, target = _load(settings, path)
     _refuse_queries(settings, source, target)
-    if diff.output_path is not None and not _opened_inside(settings, diff.output_path):
-        raise ConfigError(
-            f"output_path '{diff.output_path}' is outside the folders this server writes to: "
-            f"{_roots(settings)}. A run writes the rows that differ there, so point it into "
-            "one of them, or ask the person who started the server to add the folder with "
-            "--root."
-        )
-    if diff.output_path is not None and not settings.allow_row_values:
-        raise ConfigError(
-            "output_path is set, and this server was started without --allow-row-values. A "
-            "run writes the rows that differ there, where whoever reads that folder reads "
-            "them. Remove output_path, ask the person who started the server to add the "
-            "flag, or run the configuration with veridelta run."
-        )
+    if diff.output_path is not None:
+        _refuse_rows_written_elsewhere(settings, diff.output_path)
     return diff, source, target
 
 
@@ -4378,9 +4451,10 @@ def run_configuration(settings: Settings, path: str) -> RunReport:
     """Compare the two datasets a configuration file names, as `veridelta run --json` does.
 
     A run writes the rows that differ to `output_path`, so a configuration
-    whose `output_path` or data on this machine lies outside the roots is
-    refused before any row is read, as is a side on a host the server does not
-    allow, and a side's `query` unless the server allows queries.
+    whose data on this machine lies outside the roots, or whose `output_path`
+    lies outside the folders the server writes rows to, is refused before any
+    row is read. So is a side on a host the server does not allow, and a
+    side's `query` unless the server allows queries.
 
     Args:
         settings (Settings): The roots the server was started with.
@@ -4390,10 +4464,11 @@ def run_configuration(settings: Settings, path: str) -> RunReport:
         RunReport: The summary, with the verdict and the exit code.
 
     Raises:
-        ConfigError: If the file, its data, or its `output_path` is outside
-            the roots, a side names a host the server does not allow, a side
-            reads through a `query` the server does not allow, or the
-            configuration cannot run as written.
+        ConfigError: If the file or its data is outside the roots, its
+            `output_path` is outside the folders the server writes rows to, a
+            side names a host the server does not allow, a side reads through
+            a `query` the server does not allow, or the configuration cannot
+            run as written.
         ConnectorError: If a source cannot be read.
         DataIntegrityError: If a primary key repeats on either side.
     """
@@ -4485,9 +4560,10 @@ def read_rows(
 
     Raises:
         ConfigError: If the server does not allow row values, `limit` is below
-            1, the file, its data, or its `output_path` is outside the roots,
-            a side names a host or reads through a `query` the server does not
-            allow, or the configuration cannot run.
+            1, the file or its data is outside the roots, its `output_path` is
+            outside the folders the server writes rows to, a side names a host
+            or reads through a `query` the server does not allow, or the
+            configuration cannot run.
         ConnectorError: If a source cannot be read.
         DataIntegrityError: If a primary key repeats on either side.
     """

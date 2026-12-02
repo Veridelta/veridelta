@@ -152,7 +152,7 @@ def _at_least_one(text: str) -> int:
 
 
 def _directory(text: str) -> Path:
-    """Parse `--root`, a folder that exists, resolved."""
+    """Parse `--root` or `--output-dir`, a folder that exists, resolved."""
     path = Path(text).resolve()
     if not path.is_dir():
         raise argparse.ArgumentTypeError(f"not a directory: {text!r}")
@@ -522,12 +522,14 @@ def mcp(args: argparse.Namespace) -> int:
     there, as it would for a person running the command line in it. Stdout
     carries the protocol, so this command prints nothing else there. Values
     from the data stay out of every result unless `--allow-row-values` is
-    given, and then a call returns at most `--max-rows` of them. A side
-    connects to another machine only when `--allow-host` names its host.
+    given, and then a call returns at most `--max-rows` of them. A run
+    writes the rows that differ under `--output-dir`, and under a root only
+    with `--allow-row-values`. A side connects to another machine only when
+    `--allow-host` names its host.
 
     Args:
         args (argparse.Namespace): Parsed arguments carrying the roots, the
-            row-value settings, and the allowed hosts.
+            row-value settings, the output folder, and the allowed hosts.
 
     Returns:
         int: `EXIT_MATCH` once the host disconnects or Ctrl-C stops the server,
@@ -542,6 +544,7 @@ def mcp(args: argparse.Namespace) -> int:
             max_rows=args.max_rows,
             allow_queries=args.allow_queries,
             allowed_hosts=tuple(args.allow_host or ()),
+            output_dir=args.output_dir,
         )
         os.chdir(settings.roots[0])
         serve(settings)
@@ -820,9 +823,20 @@ def _add_mcp_arguments(mcp_parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help=(
             "Let read_discrepancies, propose_value_maps, and suggest_rules return values "
-            "from the data. Also let a run write the rows that differ to output_path, and "
-            "let a file side set any reader option, read a file of any name as CSV, and "
-            "take any first line as its column names. Off by default."
+            "from the data. Also let a run write the rows that differ to an output_path "
+            "under a root, and let a file side set any reader option, read a file of any "
+            "name as CSV, and take any first line as its column names. Off by default."
+        ),
+    )
+    mcp_parser.add_argument(
+        "--output-dir",
+        type=_directory,
+        metavar="DIR",
+        help=(
+            "A folder a run may write the rows that differ under, when a configuration's "
+            "output_path points into it, with or without --allow-row-values. Name one that "
+            "the agent's own tools do not read. Without it, a run writes those rows only "
+            "under a root, and only with --allow-row-values."
         ),
     )
     mcp_parser.add_argument(
