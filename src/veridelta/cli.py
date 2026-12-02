@@ -820,7 +820,8 @@ def _add_mcp_arguments(mcp_parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help=(
             "Let read_discrepancies, propose_value_maps, and suggest_rules return values "
-            "from the data. Off by default."
+            "from the data, and let a file side set any reader option and read a file of "
+            "any name as CSV. Off by default."
         ),
     )
     mcp_parser.add_argument(

@@ -109,6 +109,7 @@ from veridelta.models import (
     SnowflakeConfig,
     SourceConfig,
     SourceRef,
+    infer_format,
 )
 from veridelta.outputs import ValidationReport, validation_report
 
@@ -453,6 +454,71 @@ _GLOB_CHARACTERS: Final = frozenset("*?[")
 """Characters that make Polars read a local path as a pattern, which it expands
 into the files it opens."""
 
+_NO_ROW_OPTIONS: Final = frozenset(
+    {
+        # Which files a path names, and where a reader finds them.
+        "glob",
+        "hidden_file_prefix",
+        "hive_partitioning",
+        "try_parse_hive_dates",
+        "storage_options",
+        # Which sheet or table of a workbook is read. Its first row still names its columns.
+        "sheet_id",
+        "sheet_name",
+        "table_name",
+        "drop_empty_rows",
+        "drop_empty_cols",
+        # How a CSV's first line splits into names, or that it holds none.
+        "has_header",
+        "separator",
+        "encoding",
+        # Names the configuration writes out itself.
+        "new_columns",
+        "row_index_name",
+        "row_index_offset",
+        "include_file_paths",
+        # Which rows and columns are read once the names are known, and how a value is typed.
+        "columns",
+        "n_rows",
+        "skip_rows_after_header",
+        "null_values",
+        "empty_string_is_null",
+        "missing_utf8_is_empty_string",
+        "ignore_errors",
+        "truncate_ragged_lines",
+        "raise_if_empty",
+        "decimal_comma",
+        "try_parse_dates",
+        "infer_schema",
+        "infer_schema_files",
+        "infer_schema_length",
+        "missing_columns",
+        "extra_columns",
+        "allow_missing_columns",
+        # How the reader works.
+        "batch_size",
+        "cache",
+        "file_cache_ttl",
+        "low_memory",
+        "memory_map",
+        "parallel",
+        "rechunk",
+        "retries",
+        "use_statistics",
+    }
+)
+"""File reader options that leave a file's column names where its format puts them.
+
+A tool returns column names on any server, and some reader options choose
+which of a file's text becomes one. `skip_rows`, `skip_lines`, and
+`comment_prefix` make a later line of a CSV its header, `eol_char` and
+`quote_char` run the header on across lines, and an Excel reader's
+`read_options` name the header row. So on a server started without
+`--allow-row-values`, a tool passes on only a key in this set, each of which
+the installed Polars is asked about in `tests/unit/test_mcp_server.py`. The
+set holds the names of both Polars 1.x and 2.x. A key outside it is refused,
+so an option a later Polars adds is refused until a test shows it here."""
+
 _MCP_EXTRA = missing_extra("mcp", "veridelta mcp")
 
 _WITHHELD: Final = (
@@ -520,7 +586,9 @@ class Settings:
         allow_row_values (bool): Whether `read_discrepancies`,
             `propose_value_maps`, and `suggest_rules` may return values from the
             data, and a failed call may return a message that Polars, a reader,
-            or a driver wrote. Defaults to False.
+            or a driver wrote. Without it, a file side also sets only the reader
+            options in `_NO_ROW_OPTIONS`, and is read as CSV only at a path that
+            ends in `.csv`, so no row comes back as column names. Defaults to False.
         max_rows (int): The most rows, value map entries, or example keys one of
             those calls returns. At least 1. Defaults to 50.
         allow_queries (bool): Whether a tool may run a side's `query`, which
@@ -797,10 +865,19 @@ def _under(location: str) -> list[str]:
     own. A folder on another machine is not listed, since that would reach
     the machine.
     """
-    folder = os.path.expanduser(location)
-    if names_another_machine(folder) or not os.path.isdir(folder):
+    if not _is_folder(location):
         return []
-    return glob.glob(os.path.join(glob.escape(folder), "**"), recursive=True, include_hidden=True)
+    under = os.path.join(glob.escape(os.path.expanduser(location)), "**")
+    return glob.glob(under, recursive=True, include_hidden=True)
+
+
+def _is_folder(location: str) -> bool:
+    """Whether a path names a folder on this machine, with a leading `~` expanded as the readers do.
+
+    A path on another machine names none here, and is not looked up.
+    """
+    folder = os.path.expanduser(location)
+    return not names_another_machine(folder) and os.path.isdir(folder)
 
 
 def _climbs(location: str) -> bool:
@@ -3944,6 +4021,7 @@ def check_configuration(
         if schemas:
             _refuse_hosts(settings, source, target)
             source, target = check_data_paths(settings, source, target)
+            _refuse_rows_as_names(settings, source, target)
         with _reading(settings):
             findings = DiffEngine.check_configs(
                 diff, source, target, schemas=schemas, quote_data=settings.allow_row_values
@@ -3970,7 +4048,80 @@ def _load(settings: Settings, path: str) -> tuple[DiffConfig, SourceRef, SourceR
     diff, source, target = _load_checked(resolve_path(settings, path), None)
     _refuse_hosts(settings, source, target)
     source, target = check_data_paths(settings, source, target)
+    _refuse_rows_as_names(settings, source, target)
     return diff, source, target
+
+
+def _refuse_rows_as_names(settings: Settings, source: SourceRef, target: SourceRef) -> None:
+    """Refuse a file side read so that a row could come back as column names, unless rows may.
+
+    Every tool that opens a side returns its column names, in a schema, a
+    count by column, or a message that names a column. A file's reader takes
+    those names from the file as the configuration tells it to. A reader
+    option can make any row of a CSV or a workbook the header, or run the
+    header on over every line, and the CSV reader takes the first line of any
+    text as names, such as the first record of a JSON Lines file, or the whole
+    of a JSON file written on one line. So on a server started without
+    `--allow-row-values`, a file side passes only with reader options in
+    `_NO_ROW_OPTIONS`, and is read as CSV only at a path that names a CSV file,
+    as `_names_a_csv_file` reads it. A pattern is held to the same ending, and
+    so matches only such files. A folder is never read as CSV there, whatever
+    its name, since Polars reads every file under it, and `_runnable` lets no
+    run make a folder such a path could name. Each message names the option or
+    the setting, never a value.
+
+    A CSV's first line and a sheet's first row still come back as names,
+    whatever they hold, as the keys of a JSON file do.
+
+    Raises:
+        ConfigError: If a file side sets a reader option outside
+            `_NO_ROW_OPTIONS`, or is read as CSV at a folder, or at a path
+            that does not name a CSV file.
+    """
+    if settings.allow_row_values:
+        return
+    for side, config in (("source", source), ("target", target)):
+        if not isinstance(config, SourceConfig):
+            continue
+        for key in config.options:
+            if key not in _NO_ROW_OPTIONS:
+                raise ConfigError(
+                    f"The {side} reader option '{key}' is not one this server passes on, since "
+                    "it was started without --allow-row-values. A reader option can make a "
+                    "row of the file its column names, as skip_rows does, and a tool returns "
+                    "column names. A tool passes on only an option known to leave the names "
+                    "where the format puts them, such as separator or has_header. Remove the "
+                    "option, ask the person who started the server to add the flag, or run "
+                    "the configuration with veridelta run."
+                )
+        if config.format != "csv":
+            continue
+        folder = any(_is_folder(local) for _, _, local in _data_locations(side, config))
+        if folder or not _names_a_csv_file(config.path):
+            raise ConfigError(
+                f"The {side} path is a folder, or does not end in .csv, and the side reads it "
+                "as CSV. This server was started without --allow-row-values, and a tool returns "
+                "a CSV's first line as its column names, whatever the file holds. So a tool "
+                "reads as CSV only a file whose name ends in .csv, with no '?' or '#' in its "
+                "path, and the files of a folder only through a pattern that ends so, such as "
+                "data/*.csv. Set format to the file's own, ask the person who started the "
+                "server to add the flag, or run the configuration with veridelta run."
+            )
+
+
+def _names_a_csv_file(path: str) -> bool:
+    """Whether a path, read as a path here and as a URL, names a file whose name ends in `.csv`.
+
+    A reader opens a path on this machine as written, and a URL without its
+    query and its fragment. So `out.csv?/rows.json` is a pattern here that
+    matches `out.csvx/rows.json`, `x.csv#/../rows.json` leaves the folder
+    `x.csv#` for the file beside it, and `https://host/rows.json?x=.csv` is
+    `rows.json` on that host. The server cannot tell which reading a reader
+    takes, so the text must end in `.csv` as written, and `infer_format`, which
+    reads the path as a URL, must name CSV too. A path with a `?` or a `#`
+    before its last name passes neither way.
+    """
+    return path.lower().endswith(".csv") and infer_format(path) == "csv"
 
 
 def _refuse_queries(settings: Settings, source: SourceRef, target: SourceRef) -> None:
@@ -4001,7 +4152,34 @@ def _runnable(settings: Settings, path: str) -> tuple[DiffConfig, SourceRef, Sou
             "one of them, or ask the person who started the server to add the folder with "
             "--root."
         )
+    if diff.output_path is not None and not settings.allow_row_values:
+        _refuse_a_folder_named_as_csv(diff.output_path)
     return diff, source, target
+
+
+def _refuse_a_folder_named_as_csv(output_path: str) -> None:
+    """Refuse an `output_path` that makes a folder a CSV path could name, where rows may not come back.
+
+    A run makes each folder of `output_path` and writes the rows that differ
+    there, as JSON Lines if asked, whose first line is a row. A file side's
+    path that ends in `.csv` could name such a folder, which Polars reads as
+    every file under it. `_refuse_rows_as_names` refuses a folder it finds,
+    but tool calls run at once, so a run could make the folder after that
+    check and before the read. So no part of the path may hold `.csv`, in any
+    case and anywhere in it, since Windows drops a trailing dot or space from
+    a name, and what follows a `:` in one.
+
+    Raises:
+        ConfigError: If a part of the path holds `.csv`.
+    """
+    if any(".csv" in part.lower() for part in Path(output_path).parts):
+        raise ConfigError(
+            "output_path names a folder with '.csv' in its name, and this server was started "
+            "without --allow-row-values. A run writes the rows that differ under that folder, "
+            "and a tool reads as CSV a path that ends in .csv, so the two may not meet. Name "
+            "the folder without '.csv', or ask the person who started the server to add the "
+            "flag."
+        )
 
 
 def run_configuration(settings: Settings, path: str) -> RunReport:

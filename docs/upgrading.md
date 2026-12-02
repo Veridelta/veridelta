@@ -23,9 +23,10 @@ Then run a comparison whose verdict you already know, and confirm the new releas
 
 ## 0.44.0
 
-One thing changes:
+Two things change:
 
 - `veridelta mcp` refuses a file side whose `path` names a folder when a link under that folder, at any depth, leads outside the roots. Polars reads every file under a folder and follows each link there, so a tool read rows from outside the roots through such a link, though it refused the link named on its own or matched by a pattern. Remove the link, name the files with a pattern that does not match it, or start the server with `--root` for the folder the link leads to. `veridelta run` reads the folder as before; see [the MCP server](agents.md#mcp-server).
+- `veridelta mcp` started without `--allow-row-values` refuses a file side with a reader option that could make a row its column names. Before, `skip_rows`, `skip_lines`, `comment_prefix`, `eol_char`, `quote_char`, or an Excel reader's `read_options` made any row the header, and `describe_schema`, `run_comparison`, and `validate_config` with `schemas` returned it as column names. A tool now passes on only the options [the MCP server](agents.md#mcp-server) lists, and names the option it refuses. Such a server also reads a file as CSV only when its `path` ends in `.csv`, pattern or not, with no `?` or `#` in it, and reads no folder as CSV, so write a folder of CSV files as `data/*.csv`. Its runs refuse an `output_path` with `.csv` in the name of a folder. To read a file with another option or under another name, start the server with `--allow-row-values`, or run the configuration with `veridelta run`, which reads it as before.
 
 ## 0.43.0
 

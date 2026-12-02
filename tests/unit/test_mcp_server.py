@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import uuid
+import warnings
 import zlib
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -102,6 +103,7 @@ from veridelta.models import (
     SnowflakeConfig,
     SourceConfig,
     SourceRef,
+    SourceType,
 )
 from veridelta.outputs import FindingDetail
 
@@ -9811,6 +9813,369 @@ class TestSuggest:
             suggest(Settings((tmp_path,), allow_row_values=True), "veridelta.yaml")
 
         suggest_rules.assert_not_called()
+
+
+_ROW_WRITERS: dict[str, Callable[[pl.DataFrame, Path], object]] = {
+    "csv": lambda frame, path: frame.write_csv(path),
+    "parquet": lambda frame, path: frame.write_parquet(path),
+    "json": lambda frame, path: frame.write_json(path),
+    "ndjson": lambda frame, path: frame.write_ndjson(path),
+    "arrow": lambda frame, path: frame.write_ipc(path),
+    "avro": lambda frame, path: frame.write_avro(path),
+    "excel": lambda frame, path: frame.write_excel(path, table_name="rows"),
+}
+"""How to write a file of each format a file side reads, by the format's name."""
+
+_ROW_SUFFIXES = {"arrow": "arrow", "excel": "xlsx"}
+"""The suffix of each format whose name is not its suffix."""
+
+_OPTION_PROBES: dict[str, list[object]] = {
+    "glob": [True, False],
+    "hidden_file_prefix": ["_"],
+    "hive_partitioning": [True, False],
+    "try_parse_hive_dates": [True, False],
+    "storage_options": [{}],
+    "sheet_id": [1],
+    "sheet_name": ["Sheet1"],
+    "table_name": ["rows"],
+    "drop_empty_rows": [True, False],
+    "drop_empty_cols": [True, False],
+    "has_header": [True, False],
+    "separator": [";", "\t", "|", " ", "1", "i", "\n", "\r", '"'],
+    "encoding": ["utf8", "utf8-lossy"],
+    "new_columns": [["a", "b"]],
+    "row_index_name": ["row"],
+    "row_index_offset": [5],
+    "include_file_paths": ["file"],
+    "columns": [["id"], [0]],
+    "n_rows": [0, 1],
+    "skip_rows_after_header": [1, 5],
+    "null_values": ["id", ["id", "name"], {"name": "x"}],
+    "empty_string_is_null": [True, False],
+    "missing_utf8_is_empty_string": [True, False],
+    "ignore_errors": [True],
+    "truncate_ragged_lines": [True],
+    "raise_if_empty": [False],
+    "decimal_comma": [True],
+    "try_parse_dates": [True],
+    "infer_schema": [False],
+    "infer_schema_files": [1],
+    "infer_schema_length": [1, None],
+    "missing_columns": ["insert", "raise"],
+    "extra_columns": ["ignore", "raise"],
+    "allow_missing_columns": [True],
+    "batch_size": [1],
+    "cache": [False],
+    "file_cache_ttl": [1],
+    "low_memory": [True],
+    "memory_map": [False],
+    "parallel": ["none", "auto"],
+    "rechunk": [True],
+    "retries": [0],
+    "use_statistics": [False],
+}
+"""Values to ask the installed Polars about, for each reader option a server passes on.
+
+Each is one YAML can write. A reader that takes no such option, or not that
+value, refuses it, and the probe moves on."""
+
+_OPTIONS_A_POLARS_LACKS = {
+    1: {"empty_string_is_null", "infer_schema_files"},
+    2: {
+        "allow_missing_columns",
+        "file_cache_ttl",
+        "memory_map",
+        "missing_utf8_is_empty_string",
+        "rechunk",
+        "retries",
+    },
+}
+"""The reader options in `_OPTION_PROBES` that no reader of a Polars major version takes, by that version."""
+
+_ROWS_AS_NAMES: list[Any] = [
+    pytest.param("a.csv", {"skip_rows": 1}, "skip_rows", id="skip-rows"),
+    pytest.param("a.csv", {"skip_lines": 1}, "skip_lines", id="skip-lines"),
+    pytest.param("a.csv", {"comment_prefix": "id"}, "comment_prefix", id="comment-prefix"),
+    pytest.param("a.csv", {"eol_char": "\r"}, "eol_char", id="line-ending"),
+    pytest.param("a.csv", {"quote_char": "i"}, "quote_char", id="quote"),
+    pytest.param("a.xlsx", {"read_options": {"header_row": 1}}, "read_options", id="header-row"),
+]
+"""A file, reader options that make its second row its column names, and the option refused."""
+
+
+def _rows(folder: Path, name: str) -> None:
+    """Write a file of two rows under a header, whose first row holds `_CANARY`."""
+    frame = pl.DataFrame({"id": [1, 2], "name": [_CANARY, "other"]})
+    kind = {"xlsx": "excel", "arrow": "arrow"}.get(name.rsplit(".", 1)[-1], name.rsplit(".", 1)[-1])
+    if kind == "excel":
+        pytest.importorskip("xlsxwriter")
+    _ROW_WRITERS.get(kind, _ROW_WRITERS["csv"])(frame, folder / name)
+
+
+def _reading_rows(folder: Path, name: str, options: Mapping[str, object], kind: str = "") -> Path:
+    """Write a configuration whose source reads a file with reader options, as JSON, which YAML reads."""
+    source: dict[str, object] = {"path": name, "options": dict(options)}
+    if kind:
+        source["format"] = kind
+    (folder / "b.csv").write_text("id,name\n1,x\n")
+    body = {"source": source, "target": {"path": "b.csv"}, "primary_keys": ["id"]}
+    return _write(folder, json.dumps(body))
+
+
+def _names(side: SourceConfig) -> list[str] | None:
+    """Return the column names the installed Polars reads for a side, or None when it refuses it.
+
+    A warning counts as no refusal, since this suite turns one into an error.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            return DiffEngine.read_schema(side).names()
+        except (Exception, PanicException):
+            return None
+
+
+class TestRowsAsNames:
+    """Validate that a server without row values returns no row as a side's column names."""
+
+    _TOOLS: tuple[tuple[str, dict[str, Any]], ...] = (
+        ("validate_config", {"path": "veridelta.yaml", "schemas": True}),
+        ("run_comparison", {"path": "veridelta.yaml"}),
+        ("describe_schema", {"path": "veridelta.yaml", "side": "source"}),
+    )
+    """Each tool that returns column names on a server started without `--allow-row-values`."""
+
+    @pytest.mark.parametrize(("name", "options", "option"), _ROWS_AS_NAMES)
+    def test_it_refuses_each_option_polars_reads_a_row_as_names_with(
+        self, tmp_path: Path, name: str, options: dict[str, object], option: str
+    ) -> None:
+        """Ensure no tool passes on a reader option that makes a row of the file its header.
+
+        Polars is asked first, so a change in what an option does fails here.
+        """
+        _rows(tmp_path, name)
+        _reading_rows(tmp_path, name, options)
+        read = DiffEngine.read_schema(SourceConfig(path=name, options=options)).names()
+
+        assert any(_CANARY in column for column in read)
+        for tool, arguments in self._TOOLS:
+            result = _call(Settings((tmp_path,)), arguments, tool=tool)
+
+            assert result.is_error is True, tool
+            assert f"ConfigError: The source reader option '{option}'" in _text(result), tool
+            assert _CANARY not in _text(result), tool
+
+    @pytest.mark.parametrize(("name", "options", "option"), _ROWS_AS_NAMES)
+    def test_it_passes_such_an_option_on_where_rows_may_come_back(
+        self, tmp_path: Path, name: str, options: dict[str, object], option: str
+    ) -> None:
+        """Ensure a server started with `--allow-row-values` reads a file with any reader option."""
+        _rows(tmp_path, name)
+        _reading_rows(tmp_path, name, options)
+
+        report = describe_side(
+            Settings((tmp_path,), allow_row_values=True), "veridelta.yaml", "source"
+        )
+
+        assert any(_CANARY in column for column in report["columns"]), option
+
+    @pytest.mark.parametrize(
+        ("name", "path"),
+        [
+            pytest.param("rows.ndjson", "rows.ndjson", id="json-lines"),
+            pytest.param("rows.json", "rows.json", id="json"),
+            pytest.param("rows.txt", "rows.txt", id="suffix-of-no-format"),
+            pytest.param("rows", "rows", id="no-suffix"),
+            pytest.param("rows.json", "rows.jso[n]", id="pattern-in-the-suffix"),
+            pytest.param("rows.json", "rows.*", id="pattern-for-the-suffix"),
+            pytest.param("data/rows.json", "data", id="folder"),
+            pytest.param("data.csv/rows.json", "data.csv", id="folder-named-as-a-csv-file"),
+            pytest.param("rows.json", "rows.json#.csv", id="suffix-after-a-fragment"),
+            pytest.param("out.csvx/rows.json", "out.csv?/rows.json", id="pattern-after-the-suffix"),
+            pytest.param("x.csv#/rows.json", "x.csv#/../x.csv#/rows.json", id="climb-after-it"),
+        ],
+    )
+    def test_it_reads_as_csv_only_a_path_that_ends_so(
+        self, tmp_path: Path, name: str, path: str
+    ) -> None:
+        """Ensure no tool reads as CSV a folder, or a path that does not end in `.csv`, pattern or not.
+
+        The CSV reader takes the first line of any text as names, so a row of a
+        JSON file would come back. Polars is asked first, where it reads the path.
+        """
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(json.dumps({"id": 1, "name": _CANARY}) + "\n")
+        _reading_rows(tmp_path, path, {}, "csv")
+        read = _names(SourceConfig(path=path, format="csv"))
+
+        assert read is None or any(_CANARY in column for column in read)
+        assert read is not None or path == "rows.json#.csv"
+        for tool, arguments in self._TOOLS:
+            result = _call(Settings((tmp_path,)), arguments, tool=tool)
+
+            assert result.is_error is True, tool
+            assert "ConfigError: The source path is a folder, or does not end" in _text(result), (
+                tool
+            )
+            assert _CANARY not in _text(result), tool
+
+    @pytest.mark.parametrize("path", ["a.csv", "A.CSV", "*.csv", "data/**/*.csv"])
+    def test_it_reads_as_csv_a_path_that_ends_so(self, tmp_path: Path, path: str) -> None:
+        """Ensure a CSV path, or a pattern for one, in any case of its suffix, still reads."""
+        (tmp_path / "data" / "2026").mkdir(parents=True)
+        for name in ("a.csv", "A.CSV", "data/2026/a.csv"):
+            (tmp_path / name).write_text("id,name\n1,x\n")
+        _reading_rows(tmp_path, path, {"separator": ","})
+
+        report = describe_side(Settings((tmp_path,)), "veridelta.yaml", "source")
+
+        assert list(report["columns"]) == ["id", "name"]
+
+    @pytest.mark.parametrize(
+        ("url", "refused"),
+        [
+            pytest.param("https://lake.example/rows.json?x=.csv", True, id="suffix-in-a-query"),
+            pytest.param("https://lake.example/rows.json#.csv", True, id="suffix-in-a-fragment"),
+            pytest.param("https://lake.example/rows.csv?version=3", True, id="query-after-it"),
+            pytest.param("https://lake.example/rows.csv", False, id="csv"),
+        ],
+    )
+    def test_it_reads_a_url_as_csv_only_when_its_path_ends_so(
+        self, tmp_path: Path, mocker: MockerFixture, url: str, refused: bool
+    ) -> None:
+        """Ensure a URL's query or fragment cannot stand in for the suffix of the file it names."""
+        _reading_rows(tmp_path, url, {}, "csv")
+        read_schema = mocker.patch("veridelta.mcp_server.DiffEngine.read_schema")
+        read_schema.return_value = pl.Schema({"id": pl.Int64})
+        settings = Settings((tmp_path,), allowed_hosts=("lake.example",))
+
+        if refused:
+            with pytest.raises(ConfigError, match="The source path is a folder, or does not end"):
+                describe_side(settings, "veridelta.yaml", "source")
+            read_schema.assert_not_called()
+        else:
+            assert describe_side(settings, "veridelta.yaml", "source")["columns"] == {"id": "Int64"}
+
+    @pytest.mark.parametrize(
+        "output_path",
+        ["out.csv", "OUT.CSV", "runs/out.csv/latest", "out.csv.", "out.csv?x", "out.csvs"],
+    )
+    def test_it_makes_no_folder_a_csv_path_could_name(
+        self, tmp_path: Path, output_path: str
+    ) -> None:
+        """Ensure no run writes its rows under a folder that a path ending in `.csv` could name.
+
+        A run writes the rows that differ as JSON Lines if asked, whose first line
+        is a row, and Polars reads every file under a folder. A tool refuses a
+        folder it is asked to read as CSV, but a run in another call could make
+        one after that check. Polars is asked what it reads in such a folder.
+        """
+        _rows(tmp_path, "a.csv")
+        (tmp_path / "b.csv").write_text("id,name\n2,other\n")
+        _write(
+            tmp_path,
+            "source:\n  path: a.csv\ntarget:\n  path: b.csv\nprimary_keys: [id]\n"
+            f"output_path: {json.dumps(output_path)}\noutput_format: ndjson\n",
+        )
+
+        with pytest.raises(ConfigError, match=r"output_path names a folder with '\.csv'"):
+            run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+        written = run_configuration(Settings((tmp_path,), allow_row_values=True), "veridelta.yaml")
+        read = _names(SourceConfig(path=output_path, format="csv", options={"glob": False}))
+
+        assert written["artifacts_written"] is True
+        assert read is not None
+        assert any(_CANARY in column for column in read)
+
+    def test_it_writes_the_rows_that_differ_under_any_other_folder(self, tmp_path: Path) -> None:
+        """Ensure a run on a server without row values still writes its rows where no CSV path leads."""
+        _rows(tmp_path, "a.csv")
+        (tmp_path / "b.csv").write_text("id,name\n2,other\n")
+        _write(
+            tmp_path,
+            "source:\n  path: a.csv\ntarget:\n  path: b.csv\nprimary_keys: [id]\n"
+            "output_path: out\noutput_format: ndjson\n",
+        )
+
+        written = run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+
+        assert written["artifacts_written"] is True
+        assert (tmp_path / "out" / "removed_rows.ndjson").is_file()
+
+    def test_it_reads_a_file_of_another_format_at_any_path(self, tmp_path: Path) -> None:
+        """Ensure only the CSV reader is held to a suffix, since the others read no text as names."""
+        pl.DataFrame({"id": [1], "name": ["x"]}).write_parquet(tmp_path / "rows")
+        _reading_rows(tmp_path, "rows", {}, "parquet")
+
+        report = describe_side(Settings((tmp_path,)), "veridelta.yaml", "source")
+
+        assert list(report["columns"]) == ["id", "name"]
+
+    def test_it_checks_a_configuration_offline_whatever_its_options(self, tmp_path: Path) -> None:
+        """Ensure a check without `schemas` passes such a file, since it opens no data."""
+        _rows(tmp_path, "a.csv")
+        _reading_rows(tmp_path, "a.csv", {"skip_rows": 1})
+        settings = Settings((tmp_path,))
+
+        offline = check_configuration(settings, "veridelta.yaml")
+        with pytest.raises(ConfigError, match="The source reader option 'skip_rows'"):
+            check_configuration(settings, "veridelta.yaml", schemas=True)
+
+        assert offline["valid"] is True
+
+    def test_it_holds_the_target_to_the_same_rule(self, tmp_path: Path) -> None:
+        """Ensure the target's reader options are checked as the source's are."""
+        _rows(tmp_path, "a.csv")
+        (tmp_path / "b.csv").write_text("id,name\n1,x\n")
+        body = {
+            "source": {"path": "b.csv"},
+            "target": {"path": "a.csv", "options": {"skip_rows": 1}},
+            "primary_keys": ["id"],
+        }
+        _write(tmp_path, json.dumps(body))
+
+        with pytest.raises(ConfigError, match="The target reader option 'skip_rows'"):
+            describe_side(Settings((tmp_path,)), "veridelta.yaml", "target")
+
+    def test_it_asks_polars_about_each_option_it_passes_on(self, tmp_path: Path) -> None:
+        """Ensure no option a server passes on makes a row of any file its column names.
+
+        Each option is tried with each reader of the installed Polars, on a file
+        whose first row holds `_CANARY`. An option joins `_NO_ROW_OPTIONS` with
+        values here, and every option but those the installed Polars lacks is
+        one some reader takes, so no probe passes by asking nothing.
+        """
+        taken: set[str] = set()
+        for kind in get_args(SourceType):
+            name = f"a.{_ROW_SUFFIXES.get(kind, kind)}"
+            _rows(tmp_path, name)
+            for option, values in _OPTION_PROBES.items():
+                for value in values:
+                    read = _names(SourceConfig(path=name, format=kind, options={option: value}))
+                    if read is not None:
+                        taken.add(option)
+                        assert not any(_CANARY in column for column in read), (kind, option)
+
+        lacking = _OPTIONS_A_POLARS_LACKS[Version(pl.__version__).major]
+        assert set(_OPTION_PROBES) == mcp_server._NO_ROW_OPTIONS
+        assert taken == mcp_server._NO_ROW_OPTIONS - lacking
+
+    def test_it_passes_on_each_option_it_knows(self, tmp_path: Path) -> None:
+        """Ensure a server without row values reads a CSV with each option the reader takes."""
+        _rows(tmp_path, "a.csv")
+        settings = Settings((tmp_path,))
+
+        for option, values in _OPTION_PROBES.items():
+            for value in values:
+                if _names(SourceConfig(path="a.csv", options={option: value})) is None:
+                    continue
+                _reading_rows(tmp_path, "a.csv", {option: value})
+                # Polars 1.x warns that it no longer keeps a file cache, and still reads the file.
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    report = describe_side(settings, "veridelta.yaml", "source")
+
+                assert not any(_CANARY in column for column in report["columns"]), option
 
 
 class TestServer:
