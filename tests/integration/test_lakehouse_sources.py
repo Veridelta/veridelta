@@ -244,7 +244,8 @@ def _checkpointed(path: Path) -> DeltaLakeConfig:
 def _blanked(path: Path) -> DeltaLakeConfig:
     """Write a table partitioned by a text column, one of whose values is `''` and one null.
 
-    deltalake reads `''` as null, where Polars reads the folder `tier=` as `''`.
+    deltalake reads `''` as null, as Polars does from 2.2. A Polars before 2.2
+    reads the folder `tier=` as `''`.
     """
     pl.DataFrame({"id": [1, 2, 3, 4], "tier": ["", "gold", None, "a b"]}).write_delta(
         path, delta_write_options={"partition_by": ["tier"]}
