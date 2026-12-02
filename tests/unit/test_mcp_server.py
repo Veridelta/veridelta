@@ -2478,6 +2478,100 @@ class TestCheckDataPaths:
         assert opened.len() > 0
         assert all(Path(file).resolve().is_relative_to(tmp_path.resolve()) for file in opened)
 
+    @staticmethod
+    def _folder_with_a_link_out(root: Path, outside: Path, link: str) -> None:
+        """Put a link under a folder of the root: to a file outside it, or to a folder outside it.
+
+        A link whose name has a suffix leads to `secret.csv`, and any other to
+        the folder `dir`, which holds `data.csv`. The folder also holds `a.csv`,
+        a file of its own.
+        """
+        (outside / "dir").mkdir()
+        (outside / "dir" / "data.csv").write_text(f"id,note\n1,{_SECRET}\n")
+        (outside / "secret.csv").write_text(f"id,note\n2,{_SECRET}\n")
+        at = root / link
+        at.parent.mkdir(parents=True, exist_ok=True)
+        (root / Path(link).parts[0] / "a.csv").write_text("id,note\n3,inside\n")
+        if at.suffix:
+            at.symlink_to(outside / "secret.csv")
+        else:
+            at.symlink_to(outside / "dir", target_is_directory=True)
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="A link on Windows needs a privilege a runner may lack."
+    )
+    @pytest.mark.parametrize(
+        ("link", "path", "options"),
+        [
+            pytest.param("data/link.csv", "data", {}, id="link-to-a-file"),
+            pytest.param("data/link.csv", "data/", {}, id="folder-with-a-separator"),
+            pytest.param("data/.link.csv", "data", {}, id="hidden-link"),
+            pytest.param("data/2026/link.csv", "data", {}, id="link-in-a-folder-below"),
+            pytest.param("data/sub", "data", {}, id="link-to-a-folder"),
+            pytest.param("data/link.csv", "{uri}/data/", {}, id="file-uri"),
+            pytest.param("da[t]a/link.csv", "da[t]a", {"glob": False}, id="name-with-a-class"),
+        ],
+    )
+    def test_it_refuses_each_folder_polars_reads_out_through(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        link: str,
+        path: str,
+        options: dict[str, Any],
+    ) -> None:
+        """Ensure the check refuses each folder that the installed Polars reads out of a root.
+
+        Polars reads a folder as every file under it, through each link there,
+        to a file or to a folder. Polars is asked first, so a change in how it
+        reads a folder fails here.
+        """
+        self._folder_with_a_link_out(tmp_path, tmp_path_factory.mktemp("outside"), link)
+        location = path.format(uri=tmp_path.as_uri())
+        read = pl.scan_csv(location, **options).collect()
+
+        assert _SECRET in read["note"].to_list()
+        with pytest.raises(ConfigError, match="is a folder, and a link under it leads outside"):
+            check_data_paths(
+                Settings((tmp_path,)), SourceConfig(path=location, options=options), _snowflake()
+            )
+
+    @pytest.mark.parametrize("linked", [False, True], ids=["no-link", "link-inside"])
+    def test_it_accepts_a_folder_whose_entries_are_under_a_root(
+        self, tmp_path: Path, linked: bool
+    ) -> None:
+        """Ensure a folder passes when every entry under it, a link's included, resolves under a root.
+
+        Polars then reads it, and opens nothing outside the root.
+        """
+        (tmp_path / "data" / "2026").mkdir(parents=True)
+        (tmp_path / "data" / "2026" / "a.csv").write_text("id\n1\n")
+        (tmp_path / "data" / ".b.csv").write_text("id\n2\n")
+        if linked:
+            _link_folder(tmp_path / "data" / "latest", tmp_path / "data" / "2026")
+
+        check_data_paths(Settings((tmp_path,)), SourceConfig(path="data"), _snowflake())
+
+        opened = pl.scan_csv("data", include_file_paths="file").collect()["file"]
+        assert opened.len() > 0
+        assert all(Path(file).resolve().is_relative_to(tmp_path.resolve()) for file in opened)
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="A link on Windows needs a privilege a runner may lack."
+    )
+    def test_it_reads_nothing_under_a_folder_that_a_pattern_matches(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        """Ensure only a folder named as written is walked, since Polars reads none a pattern matches.
+
+        Polars is asked first, so a change in what it reads for such a match fails here.
+        """
+        self._folder_with_a_link_out(tmp_path, tmp_path_factory.mktemp("outside"), "data/link.csv")
+
+        with pytest.raises(pl.exceptions.ComputeError, match="expanded paths were empty"):
+            pl.scan_csv("da*").collect()
+        check_data_paths(Settings((tmp_path,)), SourceConfig(path="da*"), _snowflake())
+
     @pytest.mark.parametrize(
         "side",
         [
@@ -2913,6 +3007,26 @@ class TestLakehouseFiles:
         for version in (0, None):
             target = DeltaLakeConfig(table_uri="events", version=version)
             check_data_paths(settings, SourceConfig(path="a.csv"), target)
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="A link on Windows needs a privilege a runner may lack."
+    )
+    def test_it_walks_no_table_folder_for_links(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        """Ensure a link out of a table's folder that its log never names is no refusal.
+
+        A table's reader opens the files its log names, which the listing checks,
+        where a file side's reader opens every file under a folder.
+        """
+        _ROW.write_delta(tmp_path / "events")
+        notes = tmp_path_factory.mktemp("outside") / "notes.txt"
+        notes.write_text(_SECRET)
+        (tmp_path / "events" / "notes.txt").symlink_to(notes)
+
+        check_data_paths(
+            Settings((tmp_path,)), SourceConfig(path="a.csv"), DeltaLakeConfig(table_uri="events")
+        )
 
     @pytest.mark.skipif(
         sys.platform == "win32", reason="A link on Windows needs a privilege a runner may lack."
@@ -9898,6 +10012,37 @@ class TestServer:
 
             assert result.is_error is True, tool
             assert "ConfigError: The source path" in _text(result), tool
+            assert _SECRET not in _text(result), tool
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="A link on Windows needs a privilege a runner may lack."
+    )
+    def test_it_never_returns_a_row_through_a_link_under_a_folder(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        """Ensure no tool reads a file outside the roots through a link under a folder it names."""
+        secret = tmp_path_factory.mktemp("outside") / "secret.csv"
+        secret.write_text(f"id,note\n1,{_SECRET}\n")
+        (tmp_path / "data").mkdir()
+        (tmp_path / "data" / "a.csv").write_text("id,note\n2,inside\n")
+        (tmp_path / "data" / "link.csv").symlink_to(secret)
+        (tmp_path / "b.csv").write_text("id,note\n0,none\n")
+        _write(tmp_path, "source:\n  path: data\ntarget:\n  path: b.csv\nprimary_keys: [id]\n")
+        settings = Settings((tmp_path,), allow_row_values=True)
+        calls: list[tuple[str, dict[str, Any]]] = [
+            ("validate_config", {"path": "veridelta.yaml", "schemas": True}),
+            ("run_comparison", {"path": "veridelta.yaml"}),
+            ("describe_schema", {"path": "veridelta.yaml", "side": "source"}),
+            ("read_discrepancies", {"path": "veridelta.yaml", "kind": "removed"}),
+            ("propose_value_maps", {"path": "veridelta.yaml"}),
+            ("suggest_rules", {"path": "veridelta.yaml"}),
+        ]
+
+        for tool, arguments in calls:
+            result = _call(settings, arguments, tool=tool)
+
+            assert result.is_error is True, tool
+            assert "ConfigError: The source path 'data' is a folder" in _text(result), tool
             assert _SECRET not in _text(result), tool
 
     def test_it_fails_the_call_for_a_host_it_does_not_allow(

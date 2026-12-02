@@ -786,6 +786,23 @@ def _opened(location: str) -> list[str]:
     return [location, *glob.glob(pattern, recursive=True, include_hidden=True)]
 
 
+def _under(location: str) -> list[str]:
+    """List every file and folder under a folder, through its links, or none for any other path.
+
+    Polars reads a folder as every file under it, at any depth, hidden ones
+    included, and follows each link it meets there, to a file or to another
+    folder. A pattern that matches a folder reads nothing under it, so only a
+    folder named as written counts. The standard library lists the entries
+    here as `**` does, which follows links too, and each is resolved on its
+    own. A folder on another machine is not listed, since that would reach
+    the machine.
+    """
+    folder = os.path.expanduser(location)
+    if names_another_machine(folder) or not os.path.isdir(folder):
+        return []
+    return glob.glob(os.path.join(glob.escape(folder), "**"), recursive=True, include_hidden=True)
+
+
 def _climbs(location: str) -> bool:
     """Whether a pattern could reach `..`, which leaves the folder a matched link points to.
 
@@ -1506,6 +1523,7 @@ def _refuse_outside(
     *,
     quoted: bool = True,
     expanded: bool = False,
+    walked: bool = False,
     password: str | None = None,
 ) -> None:
     """Refuse a path on this machine that a side could read for a location, outside the roots.
@@ -1514,7 +1532,9 @@ def _refuse_outside(
     file is a value from it, and masks `password` in it. With `expanded`, the
     location is one Polars expands as a pattern, so each file it matches is
     checked, and a pattern that can match `..`, or one in a `file:` URI, is
-    refused.
+    refused. With `walked`, the location is one Polars reads every file under
+    when it is a folder, so each entry under it is checked too, as `_under`
+    lists them.
     """
     named = f"{setting} '{mask_secrets(local, password)}'" if quoted else setting
     pattern = expanded and bool(_GLOB_CHARACTERS.intersection(location + local))
@@ -1538,6 +1558,13 @@ def _refuse_outside(
             f"reads from: {_roots(settings)}. A tool reads data on this machine only "
             "from under them, so move the data into one, or ask the person who started "
             "the server to add its folder with --root."
+        )
+    if walked and not all(_opened_inside(settings, each) for each in _under(local)):
+        raise ConfigError(
+            f"The {side} {named} is a folder, and a link under it leads outside the folders "
+            f"this server reads from: {_roots(settings)}. A reader reads every file under a "
+            "folder, through its links, so remove the link, or name the files with a pattern "
+            "that does not match it."
         )
 
 
@@ -1604,7 +1631,9 @@ def check_data_paths(
     holds a glob character is a pattern, and every file it matches must
     resolve under a root. A pattern may not reach `..`, since a match can be a
     link that `..` then leaves from its target. A `file:` URI may not hold a
-    pattern at all, since Polars expands one with another matcher. A DuckDB
+    pattern at all, since Polars expands one with another matcher. A file
+    side's path that names a folder is read as every file under it, through
+    each link there, so every entry under it must resolve under a root too. A DuckDB
     file's path must resolve to an existing file, and the side returned names
     the file by that resolved path, so DuckDB opens the file checked and the
     logs beside it. A Delta Lake or Iceberg table, wherever it lies, has
@@ -1643,7 +1672,15 @@ def check_data_paths(
         password = config.password if isinstance(config, DatabaseConfig) else None
         for setting, location, local in _data_locations(side, config):
             _refuse_outside(
-                settings, side, setting, location, local, expanded=True, password=password
+                settings,
+                side,
+                setting,
+                location,
+                local,
+                expanded=True,
+                # Only a file side's reader walks a folder. A table's files are listed below.
+                walked=isinstance(config, SourceConfig),
+                password=password,
             )
         _refuse_key_file(settings, side, config)
         checked.append(_as_checked(settings, side, config))

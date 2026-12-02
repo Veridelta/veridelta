@@ -21,6 +21,12 @@ veridelta validate -c veridelta.yaml
 
 Then run a comparison whose verdict you already know, and confirm the new release agrees. In CI, move the GitHub Action's `@v` ref, and the tag in the GitLab template's `remote` URL, to the new release, as [CI integrations](ci.md) shows.
 
+## 0.44.0
+
+One thing changes:
+
+- `veridelta mcp` refuses a file side whose `path` names a folder when a link under that folder, at any depth, leads outside the roots. Polars reads every file under a folder and follows each link there, so a tool read rows from outside the roots through such a link, though it refused the link named on its own or matched by a pattern. Remove the link, name the files with a pattern that does not match it, or start the server with `--root` for the folder the link leads to. `veridelta run` reads the folder as before; see [the MCP server](agents.md#mcp-server).
+
 ## 0.43.0
 
 Fifteen things change:
