@@ -52,11 +52,12 @@ def _held(database: str, root: Path, statements: str) -> pl.DataFrame:
     hold what a view in the file runs, so these go straight to the connection.
     """
     with sandboxed([root]):
-        connection, spill = duckdb_connector._open(DuckDBConfig(database=database, table="t"), None)
+        held = DuckDBConfig(database=database, table="t")
+        connection, spill = duckdb_connector._open(held, None)  # pyright: ignore[reportPrivateUsage] - the connection is held as the server holds one
         try:
             return connection.sql(statements).pl()
         finally:
-            duckdb_connector._close(connection, spill)
+            duckdb_connector._close(connection, spill)  # pyright: ignore[reportPrivateUsage] - it removes the folder the connection spills into
 
 
 def _orders(path: Path) -> str:

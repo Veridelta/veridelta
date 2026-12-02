@@ -42,8 +42,10 @@ import pytest
 from pytest_mock import MockerFixture
 
 from veridelta import mcp_server
+from veridelta.connectors import duckdb as duckdb_connector
 from veridelta.connectors.base import names_another_machine
 from veridelta.connectors.database import sqlite_path
+from veridelta.connectors.duckdb import sandboxed
 from veridelta.exceptions import ConfigError, ConnectorError
 from veridelta.mcp_server import (
     RunReport,
@@ -355,6 +357,30 @@ def _query(root: Path, query: str) -> RunReport:
     _write(root, f"  type: duckdb\n  database: w.duckdb\n  query: {json.dumps(query)}\n")
     settings = Settings((root,), allow_queries=True, allow_row_values=True)
     return run_configuration(settings, "veridelta.yaml")
+
+
+def _refused_whole_or_by_duckdb(root: Path, query: str) -> None:
+    """Check that a query opens no file: a tool refuses it, and so does DuckDB under the tool.
+
+    A query on the server only selects, so a tool refuses an ATTACH before
+    DuckDB sees it. DuckDB's own refusal still holds under that rule, so the
+    same statements also go straight to a connection held as the server
+    holds one. A query of SELECT statements alone reaches DuckDB through the tool.
+    """
+    if not query.startswith("ATTACH"):
+        with pytest.raises(ConnectorError, match=_DISABLED):
+            _query(root, query)
+        return
+    with pytest.raises(ConnectorError, match="holds an ATTACH statement"):
+        _query(root, query)
+    held = DuckDBConfig(database=str(root / "w.duckdb"), table="t")
+    with sandboxed([root]):
+        connection, spill = duckdb_connector._open(held, None)  # pyright: ignore[reportPrivateUsage] - the connection is held as the server holds one
+        try:
+            with pytest.raises(duckdb.Error, match=_DISABLED):
+                connection.sql(query)
+        finally:
+            duckdb_connector._close(connection, spill)  # pyright: ignore[reportPrivateUsage] - it removes the folder the connection spills into
 
 
 def _read_csv(path: str) -> str:
@@ -1043,8 +1069,7 @@ class TestDuckDBSides:
         """
         for csv in (inside, outside):
             target = csv if statement is _read_csv else _duckdb(csv.with_suffix(".duckdb"))
-            with pytest.raises(ConnectorError, match=_DISABLED):
-                _query(tmp_path, statement(form(tmp_path, target)))
+            _refused_whole_or_by_duckdb(tmp_path, statement(form(tmp_path, target)))
 
     def test_it_runs_a_view_that_opens_no_file(
         self, tmp_path: Path, inside: Path, outside: Path
@@ -1092,5 +1117,4 @@ class TestDuckDBSides:
         that refusal.
         """
         target = outside if statement is _read_csv else _duckdb(outside.with_suffix(".duckdb"))
-        with pytest.raises(ConnectorError, match=_DISABLED):
-            _query(tmp_path, statement(form(target)))
+        _refused_whole_or_by_duckdb(tmp_path, statement(form(target)))

@@ -905,14 +905,14 @@ class TestRunConfiguration:
         settings = Settings((tmp_path,), allow_queries=True, allow_row_values=True)
         held = DuckDBConfig(database=str((tmp_path / "warehouse.duckdb").resolve()), table="t")
         with sandboxed(settings.roots):
-            connection, spill = duckdb_connector._open(held, None)
+            connection, spill = duckdb_connector._open(held, None)  # pyright: ignore[reportPrivateUsage] - the connection is held as the server holds one
             try:
                 # As the connector runs it: a statement with a result runs once that is read.
                 relation = connection.sql(statement)
                 if relation is not None:
                     relation.fetchall()
             finally:
-                duckdb_connector._close(connection, spill)
+                duckdb_connector._close(connection, spill)  # pyright: ignore[reportPrivateUsage] - it removes the folder the connection spills into
         made = tmp_path / written
 
         assert made.exists()
@@ -933,7 +933,8 @@ class TestRunConfiguration:
         with sqlite3.connect(tmp_path / "app.db") as connection:
             connection.execute("CREATE TABLE t (id INTEGER)")
         connection.close()
-        uri = f"sqlite://{(tmp_path / 'app.db').as_posix()}"
+        # The percent-encoded path is the form ConnectorX reads on every system.
+        uri = "sqlite://" + quote(str(tmp_path / "app.db"))
         query = f"VACUUM INTO '{copy.as_posix()}'"
         body = {
             "source": {"type": "database", "uri": uri, "query": query},
