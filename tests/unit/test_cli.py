@@ -1404,6 +1404,25 @@ class TestMCPCommand:
         assert "uv add 'veridelta[mcp]'" in captured.err
         assert captured.out == ""
 
+    def test_it_starts_no_server_that_runs_queries_without_row_values(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: MockerFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Ensure `--allow-queries` alone exits 3 and names the flag it needs, before it serves."""
+        monkeypatch.chdir(tmp_path)
+        serve = mocker.patch("veridelta.cli.serve")
+
+        exit_code = mcp(_serve_args(None, allow_queries=True))
+        captured = capsys.readouterr()
+
+        assert exit_code == 3
+        assert "--allow-queries needs --allow-row-values" in captured.err
+        assert captured.out == ""
+        serve.assert_not_called()
+
     def test_it_asks_for_the_options_alone_in_a_report_of_a_bug(
         self,
         tmp_path: Path,

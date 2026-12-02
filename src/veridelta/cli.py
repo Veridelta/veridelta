@@ -820,17 +820,19 @@ def _add_mcp_arguments(mcp_parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help=(
             "Let read_discrepancies, propose_value_maps, and suggest_rules return values "
-            "from the data, and let a file side set any reader option and read a file of "
-            "any name as CSV. Off by default."
+            "from the data. Also let a run write the rows that differ to output_path, and "
+            "let a file side set any reader option and read a file of any name as CSV. Off "
+            "by default."
         ),
     )
     mcp_parser.add_argument(
         "--allow-queries",
         action="store_true",
         help=(
-            "Let a tool run a side's query, which runs as written. A DuckDB file still "
-            "reads other files only from under the roots, and on Windows none at all. "
-            "Off by default."
+            "Let a tool run a side's query, which can name a column after a value, so it "
+            "needs --allow-row-values. A DuckDB file's query runs as SELECT statements "
+            "alone, and still reads other files only from under the roots, and on Windows "
+            "none at all. A SQLite or MotherDuck query never runs. Off by default."
         ),
     )
     mcp_parser.add_argument(

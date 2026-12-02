@@ -44,6 +44,21 @@ def _duckdb(path: Path, *statements: str) -> str:
     return str(path)
 
 
+def _held(database: str, root: Path, statements: str) -> pl.DataFrame:
+    """Run statements on a connection held as `sandboxed` holds one, and return the last one's rows.
+
+    A query inside `sandboxed` only selects, so the connector refuses any
+    other statement before DuckDB sees it. The settings under that rule still
+    hold what a view in the file runs, so these go straight to the connection.
+    """
+    with sandboxed([root]):
+        connection, spill = duckdb_connector._open(DuckDBConfig(database=database, table="t"), None)
+        try:
+            return connection.sql(statements).pl()
+        finally:
+            duckdb_connector._close(connection, spill)
+
+
 def _orders(path: Path) -> str:
     """Create `sales.orders`, with one row per type the tests read and one row of NULLs."""
     return _duckdb(
@@ -682,12 +697,16 @@ class TestDuckDBPushdown:
             table = read("SELECT * FROM t")
             with pytest.raises(ConnectorError, match="Permission Error") as refused:
                 read(f"SELECT content FROM read_text('{beside / 'secret.txt'}')")
-            # A lone SET is refused before it runs, so the lock is reached by a SET
-            # that a SELECT follows.
-            with pytest.raises(ConnectorError, match="returned no rows to compare"):
-                read("SET enable_external_access = true")
-            with pytest.raises(ConnectorError, match="lock"):
-                read("SET enable_external_access = true; SELECT 1 AS id")
+            # A query there only selects, so a SET is refused before it runs, alone
+            # or with a SELECT after it. Under that rule, the lock still holds.
+            for query in (
+                "SET enable_external_access = true",
+                "SET enable_external_access = true; SELECT 1 AS id",
+            ):
+                with pytest.raises(ConnectorError, match="holds a SET statement"):
+                    read(query)
+            with pytest.raises(duckdb.Error, match="lock"):
+                _held(database, root, "SET enable_external_access = true; SELECT 1 AS id")
 
         assert inside["id"].to_list() == [1]
         assert table["id"].to_list() == [1]
@@ -729,12 +748,18 @@ class TestDuckDBPushdown:
             for query in (
                 f"SELECT * FROM read_csv('{root / 'a.csv'}')",
                 f"SELECT * FROM glob('{root / '*'}')",
-                f"ATTACH '{root / 'other.duckdb'}' AS other; SELECT 1 AS id",
             ):
                 with pytest.raises(ConnectorError, match=disabled):
                     read(query=query)
-            with pytest.raises(ConnectorError, match="lock"):
-                read(query="SET disabled_filesystems = ''; SELECT 1 AS id")
+            # A query there only selects. Under that rule, DuckDB still attaches no
+            # file, and the lock still holds the setting.
+            attach = f"ATTACH '{root / 'other.duckdb'}' AS other; SELECT 1 AS id"
+            with pytest.raises(ConnectorError, match="holds an ATTACH statement"):
+                read(query=attach)
+            with pytest.raises(duckdb.Error, match=disabled):
+                _held(database, root, attach)
+            with pytest.raises(duckdb.Error, match="lock"):
+                _held(database, root, "SET disabled_filesystems = ''; SELECT 1 AS id")
         # Outside the block, a file still reads the files beside it.
         beside = read(table="csv")
 
@@ -787,17 +812,25 @@ class TestDuckDBPushdown:
 
         def read(table: str | None = None, query: str | None = None) -> pl.DataFrame:
             connector = DuckDBConnector(DuckDBConfig(database=database, table=table, query=query))
-            if held:
+            if not held:
+                connector.connect()
+            elif query is None:
                 with sandboxed([root]):
                     connector.connect()
             else:
-                connector.connect()
+                # A query there only selects, so these reach DuckDB on a connection held alike.
+                with (
+                    sandboxed([root]),
+                    pytest.raises(ConnectorError, match=r"holds an? (CREATE|DROP) statement"),
+                ):
+                    connector.connect()
+                return _held(database, root, query)
             return connector.lazyframe().collect()
 
         listed = read(table="listed")
-        with pytest.raises(ConnectorError, match="Persistent secrets are disabled"):
+        with pytest.raises((ConnectorError, duckdb.Error), match="Persistent secrets are disabled"):
             read(query="CREATE PERSISTENT SECRET planted (TYPE http, BEARER_TOKEN 'p'); SELECT 1")
-        with pytest.raises(ConnectorError, match="non-existent secret"):
+        with pytest.raises((ConnectorError, duckdb.Error), match="non-existent secret"):
             read(query="DROP PERSISTENT SECRET mine; SELECT 1 AS id")
         in_memory = read(
             query="CREATE SECRET kept (TYPE http, BEARER_TOKEN 'm'); "

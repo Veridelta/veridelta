@@ -353,7 +353,8 @@ def _query(root: Path, query: str) -> RunReport:
     if not (root / "w.duckdb").exists():
         _duckdb(root / "w.duckdb")
     _write(root, f"  type: duckdb\n  database: w.duckdb\n  query: {json.dumps(query)}\n")
-    return run_configuration(Settings((root,), allow_queries=True), "veridelta.yaml")
+    settings = Settings((root,), allow_queries=True, allow_row_values=True)
+    return run_configuration(settings, "veridelta.yaml")
 
 
 def _read_csv(path: str) -> str:

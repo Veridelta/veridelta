@@ -573,6 +573,38 @@ class TestDuckDBReadErrors:
 
         driver.connect.return_value.sql.assert_not_called()
 
+    @pytest.mark.parametrize("kind", ["COPY", "EXPORT", "EXPLAIN", "CALL", "ATTACH", "SET"])
+    def test_it_runs_only_select_statements_inside_the_sandbox(
+        self, mocker: MockerFixture, kind: str
+    ) -> None:
+        """Ensure a statement of another kind stops the whole query inside `sandboxed`.
+
+        A COPY writes a file of its own, which neither the read-only file nor
+        the locked configuration stops, and so do the statements an EXPLAIN
+        ANALYZE or a CALL can run. Outside the block, the query is the user's own.
+        """
+        driver = _driver(mocker)
+        other_kind = MagicMock()
+        other_kind.name = kind
+        driver.extract_statements.return_value = [
+            MagicMock(type=other_kind, expected_result_type=[driver.ExpectedResultType.NOTHING]),
+            MagicMock(
+                type=driver.StatementType.SELECT,
+                expected_result_type=[driver.ExpectedResultType.QUERY_RESULT],
+            ),
+        ]
+        side = DuckDBConfig(database="md:sales", query="...", motherduck_token=_SECRET)
+
+        with (
+            sandboxed([Path("/data")]),
+            pytest.raises(ConnectorError, match=f"holds an? {kind} statement"),
+        ):
+            DuckDBConnector(side).connect()
+        driver.connect.return_value.sql.assert_not_called()
+
+        DuckDBConnector(side).connect()
+        driver.connect.return_value.sql.assert_called_once()
+
     def test_it_refuses_a_query_that_parses_as_no_statement(self, mocker: MockerFixture) -> None:
         """Ensure a query of only a comment, which DuckDB answers with no relation, fails."""
         driver = _driver(mocker)

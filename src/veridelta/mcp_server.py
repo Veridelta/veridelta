@@ -592,9 +592,11 @@ class Settings:
         max_rows (int): The most rows, value map entries, or example keys one of
             those calls returns. At least 1. Defaults to 50.
         allow_queries (bool): Whether a tool may run a side's `query`, which
-            runs as written with the configuration's credentials. A DuckDB file
-            still reads other files only from under the roots, and on Windows
-            none at all. Defaults to False.
+            runs as written with the configuration's credentials. It needs
+            `allow_row_values`, since a query can name a column after a value.
+            A DuckDB file's query runs as SELECT statements alone, and still
+            reads other files only from under the roots, and on Windows none
+            at all. A SQLite or MotherDuck query never runs. Defaults to False.
         allowed_hosts (tuple[str, ...]): The hosts a side may connect to, each
             in lowercase, as `allowed_host` checks on creation. A side that names any other host, such as a
             database server, an object store's bucket, or a URL's host, is
@@ -615,13 +617,21 @@ class Settings:
         """Resolve every root, so a path compares with them as the filesystem does.
 
         Raises:
-            ConfigError: If no root is given, `max_rows` is below 1, or an
-                allowed host is not a host in lowercase.
+            ConfigError: If no root is given, `max_rows` is below 1, queries
+                are allowed where row values are not, or an allowed host is
+                not a host in lowercase.
         """
         if not self.roots:
             raise ConfigError("The MCP server needs at least one folder to read from.")
         if self.max_rows < 1:
             raise ConfigError(f"The MCP server's row cap must be at least 1, got {self.max_rows}.")
+        if self.allow_queries and not self.allow_row_values:
+            raise ConfigError(
+                "The MCP server runs a side's query only where a tool may return values from "
+                "the data, so --allow-queries needs --allow-row-values. A query names its own "
+                "columns, so it can name one after a value, and it can count the rows that "
+                "hold a value. Add --allow-row-values, or leave --allow-queries out."
+            )
         object.__setattr__(self, "roots", tuple(Path(root).resolve() for root in self.roots))
         object.__setattr__(
             self, "allowed_hosts", tuple(allowed_host(host) for host in self.allowed_hosts)
@@ -4066,8 +4076,9 @@ def _refuse_rows_as_names(settings: Settings, source: SourceRef, target: SourceR
     `_NO_ROW_OPTIONS`, and is read as CSV only at a path that names a CSV file,
     as `_names_a_csv_file` reads it. A pattern is held to the same ending, and
     so matches only such files. A folder is never read as CSV there, whatever
-    its name, since Polars reads every file under it, and `_runnable` lets no
-    run make a folder such a path could name. Each message names the option or
+    its name, since Polars reads every file under it. `_runnable` lets no run
+    on such a server write the rows that differ, so no call makes a folder or
+    a file that a later one could read back. Each message names the option or
     the setting, never a value.
 
     A CSV's first line and a sheet's first row still come back as names,
@@ -4129,20 +4140,49 @@ def _refuse_queries(settings: Settings, source: SourceRef, target: SourceRef) ->
 
     A query runs as written, with the configuration's credentials, so it can
     read anything they reach, or change a database that opens read-write.
+
+    Two kinds of query are refused on any server, since each reaches files on
+    this machine that the server cannot hold to the roots. SQLite writes a
+    copy of the database to any path with `VACUUM INTO`, and makes a new file
+    at any path with `ATTACH`, and the server sees no statement of a database
+    `query`. A MotherDuck connection is not held to the roots, as `sandboxed`
+    says, so a query there reads and writes any file its user can. A DuckDB
+    file's query runs, as SELECT statements alone, inside the roots.
+
+    Raises:
+        ConfigError: If a side reads through a query the server does not run.
     """
-    if settings.allow_queries:
-        return
     for side, config in (("source", source), ("target", target)):
-        if isinstance(config, (DatabaseConfig, DuckDBConfig)) and config.query is not None:
+        if not isinstance(config, (DatabaseConfig, DuckDBConfig)) or config.query is None:
+            continue
+        if not settings.allow_queries:
             raise ConfigError(
                 f"The {side} reads through a query, and this server was started without "
                 "--allow-queries. A query runs as written, so read a 'table' instead, or "
                 "ask the person who started the server to add the flag."
             )
+        sqlite = isinstance(config, DatabaseConfig) and sqlite_path(config) is not None
+        if sqlite or (isinstance(config, DuckDBConfig) and config.is_motherduck):
+            engine = "SQLite" if sqlite else "MotherDuck"
+            raise ConfigError(
+                f"The {side} reads {engine} through a query, which this server does not run. "
+                f"A {engine} query can read or write a file anywhere on this machine, and "
+                "the server cannot hold it to the folders it reads from. Read a 'table' "
+                "instead, or run the configuration with veridelta run."
+            )
 
 
 def _runnable(settings: Settings, path: str) -> tuple[DiffConfig, SourceRef, SourceRef]:
-    """Load a configuration a tool runs, refusing a `query` or an `output_path` the server does not allow."""
+    """Load a configuration a tool runs, refusing a `query` or an `output_path` the server does not allow.
+
+    A run writes the rows that differ to `output_path`, so it must lie under a
+    root, and a server started without `--allow-row-values` writes none at
+    all. Such a server returns no value from the data, and a file of rows
+    under the roots gives them to whoever reads the roots, such as an agent
+    with file tools of its own. It also leaves no file a later call could read
+    back: a folder named `out.csv` that held the rows as JSON Lines would be
+    read as CSV, first row as names.
+    """
     diff, source, target = _load(settings, path)
     _refuse_queries(settings, source, target)
     if diff.output_path is not None and not _opened_inside(settings, diff.output_path):
@@ -4153,33 +4193,13 @@ def _runnable(settings: Settings, path: str) -> tuple[DiffConfig, SourceRef, Sou
             "--root."
         )
     if diff.output_path is not None and not settings.allow_row_values:
-        _refuse_a_folder_named_as_csv(diff.output_path)
-    return diff, source, target
-
-
-def _refuse_a_folder_named_as_csv(output_path: str) -> None:
-    """Refuse an `output_path` that makes a folder a CSV path could name, where rows may not come back.
-
-    A run makes each folder of `output_path` and writes the rows that differ
-    there, as JSON Lines if asked, whose first line is a row. A file side's
-    path that ends in `.csv` could name such a folder, which Polars reads as
-    every file under it. `_refuse_rows_as_names` refuses a folder it finds,
-    but tool calls run at once, so a run could make the folder after that
-    check and before the read. So no part of the path may hold `.csv`, in any
-    case and anywhere in it, since Windows drops a trailing dot or space from
-    a name, and what follows a `:` in one.
-
-    Raises:
-        ConfigError: If a part of the path holds `.csv`.
-    """
-    if any(".csv" in part.lower() for part in Path(output_path).parts):
         raise ConfigError(
-            "output_path names a folder with '.csv' in its name, and this server was started "
-            "without --allow-row-values. A run writes the rows that differ under that folder, "
-            "and a tool reads as CSV a path that ends in .csv, so the two may not meet. Name "
-            "the folder without '.csv', or ask the person who started the server to add the "
-            "flag."
+            "output_path is set, and this server was started without --allow-row-values. A "
+            "run writes the rows that differ there, where whoever reads that folder reads "
+            "them. Remove output_path, ask the person who started the server to add the "
+            "flag, or run the configuration with veridelta run."
         )
+    return diff, source, target
 
 
 def run_configuration(settings: Settings, path: str) -> RunReport:

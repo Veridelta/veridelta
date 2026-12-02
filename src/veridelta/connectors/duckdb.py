@@ -729,24 +729,41 @@ def _read(connection: Any, statement: str, subject: str) -> pl.DataFrame:
 
     A statement whose last part returns no result, such as SET, or does not
     read, such as INSERT, is refused before it runs.
+
+    Inside `sandboxed`, every part must be a SELECT, as DuckDB's parser names
+    it, or nothing runs. The file opens read-only and the configuration is
+    locked, but neither stops a statement that writes a file of its own under
+    the folders the connection reads from: COPY and EXPORT DATABASE write
+    one, EXPLAIN ANALYZE runs the statement it explains, and CALL reaches
+    functions such as `enable_logging`, which writes its log to a folder. A
+    PIVOT with no IN list expands into a CREATE and a SELECT, so it is
+    refused there too.
     """
     no_result = ConnectorError(
         "The configured query returned no rows to compare. Write a statement that "
         "returns rows, such as a SELECT."
     )
     parsed_statements = duckdb.extract_statements(statement)
+    if _sandbox.get() is not None:
+        for parsed_statement in parsed_statements:
+            if parsed_statement.type != duckdb.StatementType.SELECT:
+                raise ConnectorError(
+                    f"The configured query holds {_a(parsed_statement.type.name)} statement, "
+                    "and this server runs only SELECT statements. Any other kind can write a "
+                    "file under the folders the server reads from, as COPY does. Write the "
+                    "query as SELECT statements alone, with the IN list of a PIVOT written "
+                    "out, or run the configuration with veridelta run."
+                )
     if parsed_statements:
         last_statement = parsed_statements[-1]
         expected_result_types = list(last_statement.expected_result_type)
         if expected_result_types == [duckdb.ExpectedResultType.NOTHING]:
             raise no_result
         if not _reads_rows(last_statement):
-            kind_name = last_statement.type.name
-            article = "an" if kind_name[:1] in "AEIOU" else "a"
             raise ConnectorError(
-                f"The configured query ends with {article} {kind_name} statement, which "
-                "Veridelta does not run: a source is read, never written. Write a query "
-                "whose last statement reads rows, such as a SELECT."
+                f"The configured query ends with {_a(last_statement.type.name)} statement, "
+                "which Veridelta does not run: a source is read, never written. Write a "
+                "query whose last statement reads rows, such as a SELECT."
             )
     relation = connection.sql(statement)
     if relation is None:
@@ -760,6 +777,11 @@ def _read(connection: Any, statement: str, subject: str) -> pl.DataFrame:
                 "Cast it in a view or a 'query', such as to VARCHAR."
             )
     return cast("pl.DataFrame", relation.pl())
+
+
+def _a(kind_name: str) -> str:
+    """Write a statement kind after its article, as in `an INSERT` or `a COPY`."""
+    return f"{'an' if kind_name[:1] in 'AEIOU' else 'a'} {kind_name}"
 
 
 def _reads_rows(parsed_statement: Any) -> bool:

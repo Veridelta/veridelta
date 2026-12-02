@@ -436,6 +436,13 @@ class TestSettings:
         with pytest.raises(ConfigError, match="--allow-host takes a host name"):
             Settings((tmp_path,), allowed_hosts=(host,))
 
+    def test_it_allows_queries_only_where_row_values_may_come_back(self, tmp_path: Path) -> None:
+        """Ensure no server runs queries without row values, since a query can name a column after one."""
+        with pytest.raises(ConfigError, match="--allow-queries needs --allow-row-values"):
+            Settings((tmp_path,), allow_queries=True)
+
+        assert Settings((tmp_path,), allow_queries=True, allow_row_values=True).allow_queries
+
 
 class TestResolvePath:
     """Validate the guard that keeps every tool inside the roots."""
@@ -723,10 +730,27 @@ class TestRunConfiguration:
         monkeypatch.chdir(tmp_path)
         _project(tmp_path, "modern_drift.csv", "output_path: out\n")
 
-        report = run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+        report = run_configuration(Settings((tmp_path,), allow_row_values=True), "veridelta.yaml")
 
         assert report["artifacts_written"] is True
         assert any((tmp_path / "out").iterdir())
+
+    def test_it_writes_no_rows_where_row_values_are_not_allowed(
+        self, tmp_path: Path, mocker: MockerFixture
+    ) -> None:
+        """Ensure a run with an `output_path` is refused before it reads, without row values.
+
+        The rows that differ would lie under the roots, where an agent with
+        file tools of its own reads them.
+        """
+        _project(tmp_path, "modern_drift.csv", "output_path: out\n")
+        compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
+
+        with pytest.raises(ConfigError, match="output_path is set, and this server was started"):
+            run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+
+        compare.assert_not_called()
+        assert not (tmp_path / "out").exists()
 
     def test_it_checks_a_relative_output_path_where_it_is_written(
         self,
@@ -806,7 +830,9 @@ class TestRunConfiguration:
         (tmp_path / "a.csv").write_text("id\n1\n")
         _queried(tmp_path, f"SELECT t.id FROM t JOIN read_csv('{tmp_path / 'a.csv'}') USING (id)")
 
-        report = run_configuration(Settings((tmp_path,), allow_queries=True), "veridelta.yaml")
+        report = run_configuration(
+            Settings((tmp_path,), allow_queries=True, allow_row_values=True), "veridelta.yaml"
+        )
 
         assert report["verdict"] == "match"
 
@@ -819,7 +845,9 @@ class TestRunConfiguration:
         _queried(tmp_path, f"SELECT 1 AS id, content FROM read_text('{secret}')")
 
         with pytest.raises(ConnectorError, match="Permission Error") as refused:
-            run_configuration(Settings((tmp_path,), allow_queries=True), "veridelta.yaml")
+            run_configuration(
+                Settings((tmp_path,), allow_queries=True, allow_row_values=True), "veridelta.yaml"
+            )
 
         assert _SECRET not in str(refused.value)
 
@@ -831,7 +859,7 @@ class TestRunConfiguration:
         The server cannot see the paths a query names, so DuckDB opens none.
         """
         monkeypatch.setattr(duckdb_connector, "_FOLDERS_HOLD", False)
-        settings = Settings((tmp_path,), allow_queries=True)
+        settings = Settings((tmp_path,), allow_queries=True, allow_row_values=True)
         (tmp_path / "a.csv").write_text("id\n1\n")
         _queried(tmp_path, f"SELECT t.id FROM t JOIN read_csv('{tmp_path / 'a.csv'}') USING (id)")
         _write(
@@ -846,6 +874,99 @@ class TestRunConfiguration:
         assert report["verdict"] == "match"
         with pytest.raises(ConnectorError, match="File system LocalFileSystem has been disabled"):
             run_configuration(settings, "veridelta.yaml")
+
+    @pytest.mark.parametrize(
+        ("statement", "written"),
+        [
+            pytest.param("COPY (SELECT 'x') TO 'planted.txt'", "planted.txt", id="copy"),
+            pytest.param("EXPORT DATABASE 'dump'", "dump", id="export"),
+            pytest.param(
+                "EXPLAIN ANALYZE COPY (SELECT 'x') TO 'planted.txt'",
+                "planted.txt",
+                id="explain-analyze",
+            ),
+            pytest.param(
+                "CALL enable_logging(storage = 'file', storage_path = 'logs')", "logs", id="call"
+            ),
+        ],
+    )
+    def test_it_lets_an_allowed_query_write_no_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statement: str, written: str
+    ) -> None:
+        """Ensure a query writes no file under the roots, though DuckDB would let it.
+
+        DuckDB is asked first, on a connection held as the server holds one,
+        so a change in what it lets a statement write fails here. The file
+        opens read-only and its configuration is locked, and neither stops
+        such a statement, so the server runs SELECT statements alone.
+        """
+        monkeypatch.setattr(duckdb_connector, "_FOLDERS_HOLD", True)
+        _queried(tmp_path, f"{statement}; SELECT * FROM t")
+        settings = Settings((tmp_path,), allow_queries=True, allow_row_values=True)
+        held = DuckDBConfig(database=str((tmp_path / "warehouse.duckdb").resolve()), table="t")
+        with sandboxed(settings.roots):
+            connection, spill = duckdb_connector._open(held, None)
+            try:
+                # As the connector runs it: a statement with a result runs once that is read.
+                relation = connection.sql(statement)
+                if relation is not None:
+                    relation.fetchall()
+            finally:
+                duckdb_connector._close(connection, spill)
+        made = tmp_path / written
+
+        assert made.exists()
+        shutil.rmtree(made) if made.is_dir() else made.unlink()
+        with pytest.raises(ConnectorError, match="this server runs only SELECT statements"):
+            run_configuration(settings, "veridelta.yaml")
+        assert not made.exists()
+
+    def test_it_runs_no_sqlite_query(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, mocker: MockerFixture
+    ) -> None:
+        """Ensure a SQLite side's query never runs, since it can write a file anywhere.
+
+        ConnectorX is asked first: `VACUUM INTO` writes a copy of the database
+        outside the roots, though the read itself fails.
+        """
+        copy = tmp_path_factory.mktemp("outside") / "copy.db"
+        with sqlite3.connect(tmp_path / "app.db") as connection:
+            connection.execute("CREATE TABLE t (id INTEGER)")
+        connection.close()
+        uri = f"sqlite://{(tmp_path / 'app.db').as_posix()}"
+        query = f"VACUUM INTO '{copy.as_posix()}'"
+        body = {
+            "source": {"type": "database", "uri": uri, "query": query},
+            "target": {"path": "b.csv"},
+            "primary_keys": ["id"],
+        }
+        _write(tmp_path, json.dumps(body))
+        compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
+        settings = Settings((tmp_path,), allow_queries=True, allow_row_values=True)
+
+        with pytest.raises(ConfigError, match="The source reads SQLite through a query"):
+            run_configuration(settings, "veridelta.yaml")
+        compare.assert_not_called()
+        assert not copy.exists()
+        with pytest.raises(RuntimeError):
+            pl.read_database_uri(query, uri)
+        assert copy.read_bytes().startswith(b"SQLite format 3")
+
+    def test_it_runs_no_motherduck_query(self, tmp_path: Path, mocker: MockerFixture) -> None:
+        """Ensure a MotherDuck side's query never runs, since its connection is not held to the roots."""
+        _write(
+            tmp_path,
+            "source:\n  type: duckdb\n  database: md:sales\n  motherduck_token: a-token\n"
+            "  query: SELECT content FROM read_text('/etc/hostname')\n"
+            "target:\n  path: b.csv\nprimary_keys: [id]\n",
+        )
+        compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
+        settings = Settings((tmp_path,), allow_queries=True, allow_row_values=True)
+
+        with pytest.raises(ConfigError, match="The source reads MotherDuck through a query"):
+            run_configuration(settings, "veridelta.yaml")
+
+        compare.assert_not_called()
 
     def test_it_fails_on_a_configuration_that_cannot_run(self, tmp_path: Path) -> None:
         """Ensure a broken file stops the run, as `run` exits 3, instead of becoming a finding."""
@@ -1653,7 +1774,7 @@ class TestCheckDataPaths:
 
         with pytest.raises(ConfigError, match="reads only one that starts with sqlite://"):
             check_data_paths(
-                Settings((tmp_path,), allow_queries=True),
+                Settings((tmp_path,), allow_queries=True, allow_row_values=True),
                 SourceConfig(path=str(tmp_path / "a.csv")),
                 side,
             )
@@ -10056,51 +10177,40 @@ class TestRowsAsNames:
         else:
             assert describe_side(settings, "veridelta.yaml", "source")["columns"] == {"id": "Int64"}
 
-    @pytest.mark.parametrize(
-        "output_path",
-        ["out.csv", "OUT.CSV", "runs/out.csv/latest", "out.csv.", "out.csv?x", "out.csvs"],
-    )
-    def test_it_makes_no_folder_a_csv_path_could_name(
-        self, tmp_path: Path, output_path: str
+    def test_it_returns_no_row_a_run_wrote_to_a_folder_named_as_a_csv_file(
+        self, tmp_path: Path
     ) -> None:
-        """Ensure no run writes its rows under a folder that a path ending in `.csv` could name.
+        """Ensure a run's own files give no row back through a folder a CSV path could name.
 
-        A run writes the rows that differ as JSON Lines if asked, whose first line
-        is a row, and Polars reads every file under a folder. A tool refuses a
-        folder it is asked to read as CSV, but a run in another call could make
-        one after that check. Polars is asked what it reads in such a folder.
+        A run writes the rows that differ as JSON Lines if asked, whose first
+        line is a row, and Polars reads every file under a folder. A server
+        without row values writes no such file, and refuses the folder one
+        with them wrote. Polars is asked what it reads there.
         """
         _rows(tmp_path, "a.csv")
         (tmp_path / "b.csv").write_text("id,name\n2,other\n")
         _write(
             tmp_path,
             "source:\n  path: a.csv\ntarget:\n  path: b.csv\nprimary_keys: [id]\n"
-            f"output_path: {json.dumps(output_path)}\noutput_format: ndjson\n",
+            "output_path: out.csv\noutput_format: ndjson\n",
         )
+        settings = Settings((tmp_path,))
 
-        with pytest.raises(ConfigError, match=r"output_path names a folder with '\.csv'"):
-            run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+        with pytest.raises(ConfigError, match="output_path is set"):
+            run_configuration(settings, "veridelta.yaml")
         written = run_configuration(Settings((tmp_path,), allow_row_values=True), "veridelta.yaml")
-        read = _names(SourceConfig(path=output_path, format="csv", options={"glob": False}))
+        read = _names(SourceConfig(path="out.csv"))
+        _reading_rows(tmp_path, "out.csv", {})
 
         assert written["artifacts_written"] is True
         assert read is not None
         assert any(_CANARY in column for column in read)
+        for tool, arguments in self._TOOLS:
+            result = _call(settings, arguments, tool=tool)
 
-    def test_it_writes_the_rows_that_differ_under_any_other_folder(self, tmp_path: Path) -> None:
-        """Ensure a run on a server without row values still writes its rows where no CSV path leads."""
-        _rows(tmp_path, "a.csv")
-        (tmp_path / "b.csv").write_text("id,name\n2,other\n")
-        _write(
-            tmp_path,
-            "source:\n  path: a.csv\ntarget:\n  path: b.csv\nprimary_keys: [id]\n"
-            "output_path: out\noutput_format: ndjson\n",
-        )
-
-        written = run_configuration(Settings((tmp_path,)), "veridelta.yaml")
-
-        assert written["artifacts_written"] is True
-        assert (tmp_path / "out" / "removed_rows.ndjson").is_file()
+            assert result.is_error is True, tool
+            assert "ConfigError: The source path is a folder" in _text(result), tool
+            assert _CANARY not in _text(result), tool
 
     def test_it_reads_a_file_of_another_format_at_any_path(self, tmp_path: Path) -> None:
         """Ensure only the CSV reader is held to a suffix, since the others read no text as names."""

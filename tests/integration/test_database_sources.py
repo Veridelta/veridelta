@@ -282,7 +282,7 @@ class TestDatabaseSources:
         assert pl.read_database_uri("SELECT v FROM t", uri)["v"].to_list() == ["outside"]
         with pytest.raises(ConfigError, match="reads only one that starts with sqlite://"):
             check_data_paths(
-                Settings((root,), allow_queries=True),
+                Settings((root,), allow_queries=True, allow_row_values=True),
                 SourceConfig(path=str(root / "a.csv")),
                 config,
             )
