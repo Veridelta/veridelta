@@ -389,7 +389,7 @@ _EDIT_DISTANCE_REFUSALS: Final[dict[SQLDialect, str]] = {
     ),
     SQLDialect.DUCKDB: (
         "its levenshtein counts UTF-8 bytes, not characters, so an accented letter counts "
-        "as two edits"
+        "as two edits, and MotherDuck has counted such a letter as one edit and as two"
     ),
     SQLDialect.TSQL: ("Synapse and SQL Server before 2025 have no edit distance function"),
     SQLDialect.REDSHIFT: "it has no edit distance function",

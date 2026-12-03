@@ -1599,8 +1599,9 @@ class TestEditDistanceCompilation:
         """Ensure each dialect either computes an edit distance or says why it refuses to.
 
         Postgres' `levenshtein` needs an extension and refuses text over 255
-        characters, DuckDB's counts bytes rather than characters, T-SQL has
-        none before SQL Server 2025, and Redshift has none.
+        characters, DuckDB's counts bytes rather than characters and
+        MotherDuck's service has counted both ways, T-SQL has none before SQL
+        Server 2025, and Redshift has none.
         """
         functions, refusals = set(_EDIT_DISTANCE_FUNCTIONS), set(_EDIT_DISTANCE_REFUSALS)
 
@@ -1618,6 +1619,7 @@ class TestEditDistanceCompilation:
         [
             pytest.param(SQLDialect.POSTGRES, "fuzzystrmatch", id="postgres"),
             pytest.param(SQLDialect.DUCKDB, "counts UTF-8 bytes", id="duckdb"),
+            pytest.param(SQLDialect.DUCKDB, "MotherDuck has counted", id="motherduck"),
             pytest.param(SQLDialect.REDSHIFT, "no edit distance function", id="redshift"),
         ],
     )
