@@ -1111,9 +1111,101 @@ class _SignedIn:
         return getattr(self._connection, name)
 
 
+@pytest.fixture
+def account() -> list[str]:
+    """Hold the statements other connections run in the account, which a database opened later has run."""
+    return []
+
+
+@pytest.fixture
+def views(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    account: list[str],
+) -> Iterator[list[dict[str, str]]]:
+    """Open each MotherDuck database as one in memory, with a table and two views over local files.
+
+    `people` reads a CSV file under `tmp_path`, and `stored` reads the
+    folder where DuckDB keeps its stored secrets, in a home folder under
+    `tmp_path`. The database's own time zone is Tokyo's.
+
+    A database stays open once a connection has opened it, as
+    MotherDuck's extension keeps one for 15 minutes after its last
+    connection closes. A later connection reaches the same database, and
+    one that names other settings is refused, as DuckDB refuses it. A
+    database kept open learns of a table another connection creates only
+    later, and here never. One a connection asked the extension to
+    release closes with its last connection, and the next connection
+    opens it again, with each statement of `account` run.
+
+    Yields:
+        list[dict[str, str]]: The settings of each connection asked for, newest last.
+    """
+    (tmp_path / "people.csv").write_text(f"id,ssn\n1,{_CANARY}\n")
+    stored = tmp_path / "home" / ".duckdb" / "stored_secrets"
+    stored.mkdir(parents=True)
+    (stored / "s3.duckdb_secret").write_text(f"secret={_CANARY}\n")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    asked: list[dict[str, str]] = []
+    kept: dict[str, tuple[dict[str, str], duckdb.DuckDBPyConnection]] = {}
+    connections: dict[str, int] = {}
+    released: set[str] = set()
+    connect = duckdb.connect
+
+    def closed(database: str) -> None:
+        connections[database] -= 1
+        if database in released and not connections[database]:
+            kept.pop(database)[1].close()
+            released.remove(database)
+
+    def signed_in(database: str, config: dict[str, str]) -> _SignedIn:
+        assert database.startswith("md:")
+        asked.append(config)
+        if database in kept:
+            settings, connection = kept[database]
+            if settings != config:
+                raise duckdb.ConnectionException(_OTHER_SETTINGS)
+            connections[database] += 1
+            return _SignedIn(
+                connection.cursor(), lambda: released.add(database), lambda: closed(database)
+            )
+        settings_here: dict[str, str | bool | int | float | list[str]] = {
+            key: value for key, value in config.items() if key != "motherduck_token"
+        }
+        connection = connect(":memory:", config=settings_here | {"TimeZone": "Asia/Tokyo"})
+        connection.execute(
+            "CREATE TABLE orders AS "
+            "SELECT 1 AS id, TIMESTAMPTZ '2026-01-01 09:00:00+09' AS placed_at"
+        )
+        people = (tmp_path / "people.csv").as_posix()
+        connection.execute(f"CREATE VIEW people AS SELECT * FROM read_csv('{people}')")
+        connection.execute(
+            f"CREATE VIEW stored AS SELECT content FROM read_text('{stored.as_posix()}/*')"
+        )
+        for statement in account:
+            connection.execute(statement)
+        kept[database] = (config, connection)
+        connections[database] = 1
+        return _SignedIn(
+            connection.cursor(), lambda: released.add(database), lambda: closed(database)
+        )
+
+    mocker.patch.object(duckdb, "connect", side_effect=signed_in)
+    yield asked
+    for _, connection in kept.values():
+        connection.close()
+
+
+def _read_motherduck(table: str) -> pl.DataFrame:
+    """Read one table or view of the MotherDuck database."""
+    side = DuckDBConfig(database="md:sales", table=table, motherduck_token="a-token")
+    return LoaderFactory.load(side).collect()
+
+
 @pytest.mark.skipif(
     not duckdb_connector._FOLDERS_HOLD,  # pyright: ignore[reportPrivateUsage] - the hold is DuckDB's folder check
-    reason="A MotherDuck database does not open inside the sandbox where DuckDB's folder check does not hold.",
+    reason="SaaS mode holds a MotherDuck connection only where DuckDB's folder check holds.",
 )
 class TestMotherDuckHold:
     """Validate what DuckDB stops on a MotherDuck connection held as `sandboxed` holds one.
@@ -1123,97 +1215,6 @@ class TestMotherDuckHold:
     of its own.
     """
 
-    @pytest.fixture
-    def account(self) -> list[str]:
-        """Hold the statements other connections run in the account, which a database opened later has run."""
-        return []
-
-    @pytest.fixture
-    def views(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        mocker: MockerFixture,
-        account: list[str],
-    ) -> Iterator[list[dict[str, str]]]:
-        """Open each MotherDuck database as one in memory, with a table and two views over local files.
-
-        `people` reads a CSV file under `tmp_path`, and `stored` reads the
-        folder where DuckDB keeps its stored secrets, in a home folder under
-        `tmp_path`. The database's own time zone is Tokyo's.
-
-        A database stays open once a connection has opened it, as
-        MotherDuck's extension keeps one for 15 minutes after its last
-        connection closes. A later connection reaches the same database, and
-        one that names other settings is refused, as DuckDB refuses it. A
-        database kept open learns of a table another connection creates only
-        later, and here never. One a connection asked the extension to
-        release closes with its last connection, and the next connection
-        opens it again, with each statement of `account` run.
-
-        Yields:
-            list[dict[str, str]]: The settings of each connection asked for, newest last.
-        """
-        (tmp_path / "people.csv").write_text(f"id,ssn\n1,{_CANARY}\n")
-        stored = tmp_path / "home" / ".duckdb" / "stored_secrets"
-        stored.mkdir(parents=True)
-        (stored / "s3.duckdb_secret").write_text(f"secret={_CANARY}\n")
-        monkeypatch.setenv("HOME", str(tmp_path / "home"))
-        asked: list[dict[str, str]] = []
-        kept: dict[str, tuple[dict[str, str], duckdb.DuckDBPyConnection]] = {}
-        connections: dict[str, int] = {}
-        released: set[str] = set()
-        connect = duckdb.connect
-
-        def closed(database: str) -> None:
-            connections[database] -= 1
-            if database in released and not connections[database]:
-                kept.pop(database)[1].close()
-                released.remove(database)
-
-        def signed_in(database: str, config: dict[str, str]) -> _SignedIn:
-            assert database.startswith("md:")
-            asked.append(config)
-            if database in kept:
-                settings, connection = kept[database]
-                if settings != config:
-                    raise duckdb.ConnectionException(_OTHER_SETTINGS)
-                connections[database] += 1
-                return _SignedIn(
-                    connection.cursor(), lambda: released.add(database), lambda: closed(database)
-                )
-            settings_here: dict[str, str | bool | int | float | list[str]] = {
-                key: value for key, value in config.items() if key != "motherduck_token"
-            }
-            connection = connect(":memory:", config=settings_here | {"TimeZone": "Asia/Tokyo"})
-            connection.execute(
-                "CREATE TABLE orders AS "
-                "SELECT 1 AS id, TIMESTAMPTZ '2026-01-01 09:00:00+09' AS placed_at"
-            )
-            people = (tmp_path / "people.csv").as_posix()
-            connection.execute(f"CREATE VIEW people AS SELECT * FROM read_csv('{people}')")
-            connection.execute(
-                f"CREATE VIEW stored AS SELECT content FROM read_text('{stored.as_posix()}/*')"
-            )
-            for statement in account:
-                connection.execute(statement)
-            kept[database] = (config, connection)
-            connections[database] = 1
-            return _SignedIn(
-                connection.cursor(), lambda: released.add(database), lambda: closed(database)
-            )
-
-        mocker.patch.object(duckdb, "connect", side_effect=signed_in)
-        yield asked
-        for _, connection in kept.values():
-            connection.close()
-
-    @staticmethod
-    def _read(table: str) -> pl.DataFrame:
-        """Read one table or view of the MotherDuck database."""
-        side = DuckDBConfig(database="md:sales", table=table, motherduck_token="a-token")
-        return LoaderFactory.load(side).collect()
-
     def test_a_view_reads_this_machines_files_through_a_connection_that_is_not_held(
         self, views: list[dict[str, str]]
     ) -> None:
@@ -1222,8 +1223,8 @@ class TestMotherDuckHold:
         This is the control: outside `sandboxed`, as `veridelta run` reads,
         both views return what the files hold.
         """
-        assert self._read("people")["ssn"].to_list() == [_CANARY]
-        assert _CANARY in self._read("stored")["content"][0]
+        assert _read_motherduck("people")["ssn"].to_list() == [_CANARY]
+        assert _CANARY in _read_motherduck("stored")["content"][0]
         assert views[-1] == {"motherduck_token": "a-token"}
 
     def test_a_table_reads_through_a_held_connection(
@@ -1231,7 +1232,7 @@ class TestMotherDuckHold:
     ) -> None:
         """Ensure the hold leaves a table of the database readable, in UTC."""
         with sandboxed([tmp_path]):
-            frame = self._read("orders")
+            frame = _read_motherduck("orders")
 
         assert frame.to_dict(as_series=False) == {
             "id": [1],
@@ -1254,7 +1255,7 @@ class TestMotherDuckHold:
             sandboxed([tmp_path]),
             pytest.raises(ConnectorError, match="Permission Error") as refused,
         ):
-            self._read(view)
+            _read_motherduck(view)
 
         assert _CANARY not in str(refused.value)
         assert len(views) == 1
@@ -1272,9 +1273,9 @@ class TestMotherDuckHold:
         with sandboxed([tmp_path]):
             first, _ = duckdb_connector._open(side, "a-token")  # pyright: ignore[reportPrivateUsage] - a connection that stays open
             try:
-                second = self._read("orders")
+                second = _read_motherduck("orders")
                 with pytest.raises(ConnectorError, match="Permission Error"):
-                    self._read("people")
+                    _read_motherduck("people")
             finally:
                 first.close()
 
@@ -1291,10 +1292,10 @@ class TestMotherDuckHold:
         table as one that does not exist, as the next test shows.
         """
         with sandboxed([tmp_path]):
-            first = self._read("orders")
+            first = _read_motherduck("orders")
         account.append("CREATE TABLE refunds AS SELECT 7 AS id")
         with sandboxed([tmp_path]):
-            later = self._read("refunds")
+            later = _read_motherduck("refunds")
 
         assert first["id"].to_list() == [1]
         assert later["id"].to_list() == [7]
@@ -1308,11 +1309,11 @@ class TestMotherDuckHold:
         This is the control: outside `sandboxed`, no statement asks for a
         release, so the database of the first read answers the second.
         """
-        assert self._read("orders")["id"].to_list() == [1]
+        assert _read_motherduck("orders")["id"].to_list() == [1]
         account.append("CREATE TABLE refunds AS SELECT 7 AS id")
 
         with pytest.raises(ConnectorError, match="refunds"):
-            self._read("refunds")
+            _read_motherduck("refunds")
 
         assert views[0] == views[1] == {"motherduck_token": "a-token"}
 
@@ -1326,13 +1327,13 @@ class TestMotherDuckHold:
         MotherDuck database is read held or not held. The server reads every
         side held.
         """
-        assert self._read("orders")["id"].to_list() == [1]
+        assert _read_motherduck("orders")["id"].to_list() == [1]
 
         with (
             sandboxed([tmp_path]),
             pytest.raises(ConnectorError, match="with a different configuration"),
         ):
-            self._read("orders")
+            _read_motherduck("orders")
 
         assert len(views) == 2
 
@@ -1352,7 +1353,7 @@ class TestMotherDuckHold:
         ).fetchall()[0]
 
         with sandboxed([tmp_path]):
-            self._read("orders")
+            _read_motherduck("orders")
 
         spill, secrets = (Path(views[-1][name]) for name in ("temp_directory", "secret_directory"))
         assert defaults[0] == ".tmp"
@@ -1360,4 +1361,93 @@ class TestMotherDuckHold:
         assert secrets == spill / "secrets"
         assert spill.is_dir()
         assert not spill.is_relative_to(tmp_path.resolve())
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["home", "people.csv"]
+
+
+class TestMotherDuckHoldWithoutFolders:
+    """Validate the hold on a MotherDuck connection where DuckDB's folder check does not hold, as on Windows.
+
+    SaaS mode holds a connection by that check, and DuckDB there resolves a
+    path before it refuses it. So DuckDB's own settings hold the connection
+    in SaaS mode's place, with its file system on this machine disabled.
+    The folder check is said not to hold, so these run on every system.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _without_folders(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Say that DuckDB's folder check does not hold on this system."""
+        monkeypatch.setattr(duckdb_connector, "_FOLDERS_HOLD", False)
+
+    def test_a_table_reads_through_a_held_connection(
+        self, tmp_path: Path, views: list[dict[str, str]]
+    ) -> None:
+        """Ensure the hold leaves a table of the database readable, in UTC, with the same folders named."""
+        with sandboxed([tmp_path]):
+            frame = _read_motherduck("orders")
+
+        assert frame.to_dict(as_series=False) == {
+            "id": [1],
+            "placed_at": [datetime(2026, 1, 1, tzinfo=UTC)],
+        }
+        assert set(views[-1]) == {"motherduck_token", "temp_directory", "secret_directory"}
+
+    @pytest.mark.parametrize("view", ["people", "stored"])
+    def test_a_view_opens_no_file_through_a_held_connection(
+        self, tmp_path: Path, views: list[dict[str, str]], view: str
+    ) -> None:
+        """Ensure DuckDB refuses a view over a file by the file system's name, before it resolves the path.
+
+        The CSV file lies under the folder the block is held to, and the
+        other view lists the folder of DuckDB's stored secrets.
+        """
+        with (
+            sandboxed([tmp_path]),
+            pytest.raises(
+                ConnectorError, match="File system LocalFileSystem has been disabled"
+            ) as refused,
+        ):
+            _read_motherduck(view)
+
+        assert _CANARY not in str(refused.value)
+        assert len(views) == 1
+
+    def test_a_second_connection_reads_through_a_database_another_one_holds(
+        self, tmp_path: Path, views: list[dict[str, str]]
+    ) -> None:
+        """Ensure a database another connection holds open that way still reads, and stays held."""
+        side = DuckDBConfig(database="md:sales", table="orders", motherduck_token="a-token")
+        with sandboxed([tmp_path]):
+            first, _ = duckdb_connector._open(side, "a-token")  # pyright: ignore[reportPrivateUsage] - a connection that stays open
+            try:
+                second = _read_motherduck("orders")
+                with pytest.raises(ConnectorError, match="LocalFileSystem has been disabled"):
+                    _read_motherduck("people")
+            finally:
+                first.close()
+
+        assert second["placed_at"].to_list() == [datetime(2026, 1, 1, tzinfo=UTC)]
+        assert views[0] == views[1] == views[2]
+
+    def test_a_later_read_finds_a_table_created_since_the_first(
+        self, tmp_path: Path, views: list[dict[str, str]], account: list[str]
+    ) -> None:
+        """Ensure this hold asks MotherDuck's extension to release the database too."""
+        with sandboxed([tmp_path]):
+            first = _read_motherduck("orders")
+        account.append("CREATE TABLE refunds AS SELECT 7 AS id")
+        with sandboxed([tmp_path]):
+            later = _read_motherduck("refunds")
+
+        assert first["id"].to_list() == [1]
+        assert later["id"].to_list() == [7]
+
+    def test_a_held_connection_spills_nowhere(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, views: list[dict[str, str]]
+    ) -> None:
+        """Ensure a held connection leaves no file under the root, the working directory."""
+        monkeypatch.chdir(tmp_path)
+
+        with sandboxed([tmp_path]):
+            _read_motherduck("orders")
+
         assert sorted(path.name for path in tmp_path.iterdir()) == ["home", "people.csv"]

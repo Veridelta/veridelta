@@ -15,7 +15,9 @@ so is one that Python 3.11's `Path` would fold to a path on this machine, such
 as `\\\localhost\C$\x.csv`. So is a `file:` URI that names a host, one whose
 path starts with `//`, and one whose path Python cannot convert, as Windows
 before Python 3.14 cannot one with a second `:`. A DuckDB file's connection
-opens no other file there, however a query or a view writes the path.
+opens no other file there, however a query or a view writes the path, and
+neither does a MotherDuck connection, which a database in memory stands in
+for.
 
 A `subst` drive stands in for a mapped network drive, since mapping one, even
 to a share on this machine, needs administrator rights. Each path is built
@@ -1118,3 +1120,131 @@ class TestDuckDBSides:
         """
         target = outside if statement is _read_csv else _duckdb(outside.with_suffix(".duckdb"))
         _refused_whole_or_by_duckdb(tmp_path, statement(form(target)))
+
+
+class _MotherDuck:
+    """Stand in for a signed-in MotherDuck connection: a database in memory.
+
+    MotherDuck's extension needs an account to connect. On Windows the hold
+    sets DuckDB's own settings and one of the extension's, the release of the
+    database, which DuckDB does not know without the extension. So this
+    passes over that one, and DuckDB itself answers the rest.
+    """
+
+    def __init__(self, connection: duckdb.DuckDBPyConnection) -> None:
+        """Wrap a connection that is not held yet."""
+        self._connection = connection
+
+    def execute(self, statement: str) -> Any:
+        """Run a statement, unless it sets a setting of MotherDuck's extension."""
+        if statement.startswith("SET GLOBAL motherduck_"):
+            return None
+        return self._connection.execute(statement)
+
+    def __getattr__(self, name: str) -> Any:
+        """Pass every other call to the connection."""
+        return getattr(self._connection, name)
+
+
+@_ON_WINDOWS
+class TestMotherDuckSides:
+    r"""Validate what a statement reaches on Windows through a MotherDuck connection the server holds.
+
+    A view in a MotherDuck database runs partly on this machine, as its
+    author wrote it. MotherDuck's SaaS mode would leave DuckDB's check of the
+    folders to refuse a path, which reads `c:..` as a name under the working
+    directory and resolves a share path before it refuses it. So on Windows
+    DuckDB's own settings hold the connection, with its file system on this
+    machine disabled, and `_DISABLED` is its refusal, before any resolving.
+    """
+
+    @pytest.fixture
+    def held(self, tmp_path: Path, outside: Path, mocker: MockerFixture) -> Iterator[Any]:
+        r"""Open a database in memory in MotherDuck's place, held as the server holds one.
+
+        It holds a table `t` and a view `o` over the CSV file outside the
+        root, written drive-relative with a lowercase letter, as in
+        `c:..\outside0\x.csv`. Any other database opens as it is.
+
+        Yields:
+            Any: The held connection.
+        """
+        lowercase = f"{outside.drive.lower()}..\\{outside.parent.name}\\{outside.name}"
+        connect = duckdb.connect
+
+        def signed_in(database: str, config: dict[str, str] | None = None) -> Any:
+            if database != "md:sales":
+                return connect(database)
+            settings: dict[str, str | bool | int | float | list[str]] = {
+                key: value for key, value in (config or {}).items() if key != "motherduck_token"
+            }
+            connection = connect(":memory:", config=settings)
+            connection.execute("CREATE TABLE t AS SELECT 1 AS id")
+            connection.execute(f"CREATE VIEW o AS SELECT id, v FROM read_csv('{lowercase}')")
+            return _MotherDuck(connection)
+
+        mocker.patch.object(duckdb, "connect", side_effect=signed_in)
+        side = DuckDBConfig(database="md:sales", table="t", motherduck_token="a-token")
+        with sandboxed([tmp_path]):
+            connection, spill = duckdb_connector._open(side, "a-token")  # pyright: ignore[reportPrivateUsage] - the connection is held as the server holds one
+            try:
+                yield connection
+            finally:
+                duckdb_connector._close(connection, spill)  # pyright: ignore[reportPrivateUsage] - it closes the connection as the connector does
+
+    def test_it_reads_a_table_of_the_database(self, held: Any) -> None:
+        """Ensure the hold leaves the database's own table readable, so each refusal here is about files."""
+        assert held.sql("SELECT id FROM t").fetchall() == [(1,)]
+
+    def test_it_runs_a_view_that_opens_no_file(self, held: Any) -> None:
+        r"""Ensure a view over `c:..\`, which DuckDB's own check reads as under the working directory, opens no file."""
+        with pytest.raises(duckdb.Error, match=_DISABLED):
+            held.sql("SELECT * FROM o").fetchall()
+
+    @pytest.mark.parametrize("statement", [_read_csv, _attach])
+    @pytest.mark.parametrize(
+        "form",
+        [
+            pytest.param(lambda root, path: str(path), id="as-written"),
+            pytest.param(
+                lambda root, path: f"{path.drive}..\\{path.parent.name}\\{path.name}",
+                id="drive-relative-and-dot-dot",
+            ),
+            pytest.param(
+                lambda root, path: f"{path.drive.lower()}..\\{path.parent.name}\\{path.name}",
+                id="lowercase-drive-relative-and-dot-dot",
+            ),
+            pytest.param(
+                lambda root, path: f"{root.as_posix()}/../{path.parent.name}/{path.name}",
+                id="root-and-dot-dot",
+            ),
+        ],
+    )
+    def test_it_opens_no_file_however_windows_writes_the_path(
+        self,
+        tmp_path: Path,
+        inside: Path,
+        outside: Path,
+        held: Any,
+        form: Callable[[Path, Path], str],
+        statement: Callable[[str], str],
+    ) -> None:
+        """Ensure a statement reads or attaches no file, under the root or outside it, however it writes the path."""
+        for csv in (inside, outside):
+            target = csv if statement is _read_csv else _duckdb(csv.with_suffix(".duckdb"))
+            with pytest.raises(duckdb.Error, match=_DISABLED):
+                held.sql(statement(form(tmp_path, target)))
+
+    @pytest.mark.parametrize("statement", [_read_csv, _attach])
+    @pytest.mark.parametrize("form", _ELSEWHERE)
+    def test_it_reaches_no_machine_or_device_a_statement_names(
+        self,
+        outside: Path,
+        held: Any,
+        form: Callable[[Path], str],
+        statement: Callable[[str], str],
+    ) -> None:
+        """Ensure a statement over a share or a device path fails before DuckDB resolves the path."""
+        target = outside if statement is _read_csv else _duckdb(outside.with_suffix(".duckdb"))
+        with pytest.raises(duckdb.Error, match=_DISABLED):
+            held.sql(statement(form(target)))

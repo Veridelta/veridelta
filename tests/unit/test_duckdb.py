@@ -13,7 +13,7 @@ import traceback
 from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import cast
-from unittest.mock import MagicMock, call
+from unittest.mock import DEFAULT, MagicMock, call
 
 import polars as pl
 import pytest
@@ -24,6 +24,7 @@ from veridelta.connectors.duckdb import DuckDBConnector, DuckDBPushdownSession, 
 from veridelta.connectors.sql import (
     SQLDialect,
     compile_duckdb_access_check,
+    compile_duckdb_files_check,
     compile_duckdb_sandbox,
 )
 from veridelta.exceptions import ConfigError, ConnectorError
@@ -117,6 +118,47 @@ def _held_motherduck(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(duckdb_connector, "_HELD_FOLDERS", [_HELD_FOLDER])
     driver = _driver(mocker)
     driver.connect.return_value.execute.return_value.fetchone.side_effect = [_FRESH, _HELD]
+    return driver
+
+
+_FILES_OFF = "Permission Error: File system LocalFileSystem has been disabled by configuration"
+"""What DuckDB 1.5 answers a statement that names a file once its file system on this machine is disabled."""
+
+_ACCESS_OFF = (
+    'Permission Error: Cannot access file "" - file system operations are disabled by configuration'
+)
+"""What DuckDB 1.5 answers the same statement with external access off alone, after it resolved the path."""
+
+
+def _held_without_folders(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, files: str | None = _FILES_OFF
+) -> MagicMock:
+    """Replace the DuckDB module with one whose MotherDuck connection is held as on Windows.
+
+    The folder check is said not to hold, so the test runs on every system.
+    The connection answers the settings as a database not yet held, then as
+    one DuckDB's own settings hold, which allow the folder DuckDB spills
+    into. It answers the query that names a file with `files`, or with no
+    error for None.
+
+    Returns:
+        MagicMock: The module mock. `connect.return_value` is the connection.
+    """
+    monkeypatch.setattr(duckdb_connector, "_FOLDERS_HOLD", False)
+    monkeypatch.setattr(duckdb_connector, "_HELD_FOLDERS", [_HELD_FOLDER])
+    driver = _driver(mocker)
+    connection = driver.connect.return_value
+    connection.execute.return_value.fetchone.side_effect = [
+        _FRESH,
+        (False, True, [os.path.join(_HELD_FOLDER, "")], "UTC"),
+    ]
+
+    def execute(statement: str) -> object:
+        if statement == compile_duckdb_files_check() and files is not None:
+            raise RuntimeError(files)
+        return DEFAULT
+
+    connection.execute.side_effect = execute
     return driver
 
 
@@ -635,24 +677,86 @@ class TestMotherDuckToken:
         connection.sql.assert_not_called()
         connection.close.assert_called_once_with()
 
-    def test_it_opens_no_motherduck_database_inside_the_sandbox_where_duckdbs_folders_do_not_hold(
+    def test_it_holds_motherduck_with_duckdbs_own_settings_where_its_folders_do_not_hold(
         self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Ensure a system such as Windows, where DuckDB's folder check lets paths out, opens none.
+        """Ensure a system such as Windows, where DuckDB's folder check lets paths out, disables its file system.
 
-        SaaS mode holds a connection by that check, and cannot follow a
-        disabled file system, so the database is refused before it connects.
+        SaaS mode holds a connection by that check, and fails once the file
+        system is disabled. So DuckDB's own settings take its place, after
+        the time zone and the release, and the connector asks DuckDB for a
+        file, which it must refuse by the file system's name.
         """
-        monkeypatch.setattr(duckdb_connector, "_FOLDERS_HOLD", False)
-        driver = _driver(mocker)
+        driver = _held_without_folders(mocker, monkeypatch)
+        connection = driver.connect.return_value
+
+        with sandboxed([Path("/data")]):
+            DuckDBConnector(_MOTHERDUCK).connect()
+
+        driver.connect.assert_called_once_with(
+            "md:sales",
+            config={
+                "motherduck_token": _SECRET,
+                "temp_directory": _HELD_FOLDER,
+                "secret_directory": os.path.join(_HELD_FOLDER, "secrets"),
+            },
+        )
+        assert connection.execute.call_args_list == [
+            call(compile_duckdb_access_check()),
+            call("SET GLOBAL TimeZone = 'UTC'"),
+            call("SET GLOBAL motherduck_dbinstance_inactivity_ttl = '0s'"),
+            *(call(each) for each in compile_duckdb_sandbox((), other_files=False)),
+            call(compile_duckdb_access_check()),
+            call(compile_duckdb_files_check()),
+        ]
+        connection.sql.assert_called_once_with('SELECT * FROM "orders"')
+
+    def test_it_reads_through_a_motherduck_database_found_held_where_duckdbs_folders_do_not_hold(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ensure a database another connection holds that way is read without a statement of the hold."""
+        connection = _held_without_folders(mocker, monkeypatch).connect.return_value
+        connection.execute.return_value.fetchone.side_effect = [
+            (False, True, [os.path.join(_HELD_FOLDER, "")], "UTC")
+        ]
+
+        with sandboxed([Path("/data")]):
+            DuckDBConnector(_MOTHERDUCK).connect()
+
+        assert connection.execute.call_args_list == [
+            call(compile_duckdb_access_check()),
+            call(compile_duckdb_files_check()),
+        ]
+        connection.sql.assert_called_once_with('SELECT * FROM "orders"')
+
+    @pytest.mark.parametrize(
+        "files",
+        [
+            pytest.param(None, id="a-file-system-still-on"),
+            pytest.param(_ACCESS_OFF, id="refused-after-the-path-resolved"),
+        ],
+    )
+    def test_it_reads_no_motherduck_table_while_duckdb_still_resolves_a_path_where_its_folders_do_not_hold(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, files: str | None
+    ) -> None:
+        """Ensure a connection whose file system is not disabled is closed before any read.
+
+        With external access off alone, DuckDB on Windows resolves a share
+        path, which reaches the machine it names, before it refuses it. Only
+        the refusal by the file system's name comes before any resolving.
+        """
+        connection = _held_without_folders(mocker, monkeypatch, files).connect.return_value
+        held = (False, True, [os.path.join(_HELD_FOLDER, "")], "UTC")
+        connection.execute.return_value.fetchone.side_effect = [held, held]
 
         with (
             sandboxed([Path("/data")]),
-            pytest.raises(ConnectorError, match=r"^MotherDuck database 'md:sales' was not opened"),
+            pytest.raises(ConnectorError, match=r"^MotherDuck database 'md:sales' was not read"),
         ):
             DuckDBConnector(_MOTHERDUCK).connect()
 
-        driver.connect.assert_not_called()
+        connection.sql.assert_not_called()
+        connection.close.assert_called_once_with()
 
     @pytest.mark.parametrize("variable", ["MOTHERDUCK_TOKEN", "motherduck_token"])
     def test_it_reads_the_token_from_the_environment(
