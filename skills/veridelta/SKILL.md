@@ -2,7 +2,7 @@
 name: veridelta
 description: Compares two datasets with the Veridelta command line and reports what differs, keeping row values out of the reply. Use when a task compares two tables or files, checks a data migration or pipeline change, or writes or fixes a veridelta.yaml file.
 metadata:
-  version: "1.18.0"
+  version: "1.19.0"
 ---
 
 # Compare two datasets with Veridelta
@@ -50,6 +50,14 @@ Veridelta compares two datasets, such as two files or two warehouse tables, unde
 ## As MCP tools
 
 Where the `mcp` extra is installed, `veridelta mcp` serves steps 1, 2, 5, and 6 as Model Context Protocol tools: `validate_config`, `run_comparison`, `propose_value_maps`, and `suggest_rules`. They return what `veridelta validate --json`, `veridelta run --json`, `veridelta crosswalk --json`, and `veridelta suggest --json` print. Another tool, `describe_schema`, lists one side's columns and their types, and reads no rows, which helps when a rule must name a column. `read_discrepancies` returns the rows that differ. It, `propose_value_maps`, and `suggest_rules` return values from the data, so they work only on a server started with `--allow-row-values`. Keep those values out of a reply unless the user asks. A side on another machine, such as a database or a bucket, opens only on a server started with `--allow-host` for its host. The guide for AI agents shows how to register the server with a host.
+
+A server started without `--allow-row-values` holds back more than rows, and each refusal says what to change:
+
+- A CSV, Excel, or JSON file whose first row holds data needs `has_header: false` in the side's `options`. A tool names a file's columns only when no name could be a value, so it also refuses a real header such as `2024`.
+- `run_comparison` refuses a configuration that sets `output_path`, unless the path lies under the folder the server was started with as `--output-dir`. Remove the setting, or ask the user for that folder.
+- A side's `query` runs only on a server started with `--allow-queries`, and on a DuckDB file only as `SELECT` statements. A SQLite or MotherDuck `query` never runs, so read a `table` instead.
+
+When a tool refuses, tell the user what it refused and why. Ask before reading the same data another way, since the person who started the server chose what an agent sees.
 
 ## Writing a configuration
 
