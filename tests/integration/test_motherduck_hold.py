@@ -16,10 +16,17 @@ connection closes, and DuckDB opens no connection to an open database with
 other settings. The harness loads its tables through `MOTHERDUCK_DATABASE`
 without the hold. So each held side names the same database by MotherDuck's
 other prefix, `motherduck:` for `md:`, which DuckDB opens as a database apart.
+
+A database that is already open learns of a table another connection loads
+only a moment later, and until then reads it as a table that does not exist.
+So the tables every test reads load once, before the first test holds the
+database, and one test loads a table afterwards and waits for it.
 """
 
 import os
+import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -32,10 +39,14 @@ from tests.integration.warehouse_harness import SCHEMA, SERVICES, WarehouseBacke
 from veridelta.connectors import duckdb as duckdb_connector
 from veridelta.connectors.duckdb import sandboxed
 from veridelta.engine import DiffEngine, LoaderFactory
+from veridelta.exceptions import ConnectorError
 from veridelta.models import DiffConfig, DuckDBConfig
 
 _CANARY = "CANARY-123-45-6789"
 """A value that must reach no result through a held connection."""
+
+_CATALOG_WAIT = 60.0
+"""Seconds a held database has to learn of a table another connection loads."""
 
 
 def _live() -> bool:
@@ -58,8 +69,8 @@ pytestmark = [
 ]
 
 
-@pytest.fixture
-def sides() -> Iterator[tuple[DuckDBConfig, DuckDBConfig]]:
+@contextmanager
+def _loaded() -> Iterator[tuple[DuckDBConfig, DuckDBConfig]]:
     """Load one small table twice into the account's database, and describe each as a side read locally."""
     backend = WarehouseBackend(SERVICES["motherduck"]())
     frame = pl.DataFrame({"id": [1, 2], "amount": [10.0, 20.0]})
@@ -69,6 +80,13 @@ def sides() -> Iterator[tuple[DuckDBConfig, DuckDBConfig]]:
             DuckDBConfig(database=database, table=source),
             DuckDBConfig(database=database, table=target),
         )
+
+
+@pytest.fixture(scope="module")
+def sides() -> Iterator[tuple[DuckDBConfig, DuckDBConfig]]:
+    """Load the two tables every test reads, once, before any test holds the database."""
+    with _loaded() as loaded:
+        yield loaded
 
 
 @pytest.fixture
@@ -120,6 +138,32 @@ class TestMotherDuckHoldLive:
 
         for frame in frames:
             assert frame.sort("id")["id"].to_list() == [1, 2]
+
+    def test_a_held_database_learns_of_a_table_loaded_after_it_was_held(
+        self, tmp_path: Path, side: DuckDBConfig
+    ) -> None:
+        """Ensure a table another connection loads reads through a database the server already holds.
+
+        MotherDuck tells an open database of such a table a moment after it
+        loads. Until then the read fails as on a table that does not exist,
+        so it is tried again, as an agent would, for up to a minute.
+        """
+        with sandboxed([tmp_path]):
+            LoaderFactory.load(_held(side)).collect()
+
+        with _loaded() as (later, _):
+            deadline = time.monotonic() + _CATALOG_WAIT
+            while True:
+                try:
+                    with sandboxed([tmp_path]):
+                        frame = LoaderFactory.load(_held(later)).collect()
+                    break
+                except ConnectorError as error:
+                    if "does not exist" not in str(error) or time.monotonic() > deadline:
+                        raise
+                    time.sleep(1)
+
+        assert frame.sort("id")["id"].to_list() == [1, 2]
 
     def test_a_comparison_in_place_runs_through_a_held_connection(
         self, tmp_path: Path, sides: tuple[DuckDBConfig, DuckDBConfig]
