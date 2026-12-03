@@ -24,11 +24,20 @@ hold asks the extension to release the database as its last connection
 closes, so each held read opens it again. One test loads a table after a
 held read and reads it at the first try, and one opens the released database
 with other settings.
+
+A connection reads in UTC because the connector sets its time zone, and the
+machines these tests have run on are in UTC already. So the last tests ask a
+process started in another time zone, through
+`tests/integration/motherduck_zone_probe.py`.
 """
 
+import json
 import os
+import subprocess
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +57,12 @@ _CANARY = "CANARY-123-45-6789"
 
 _RELEASE = "SET GLOBAL motherduck_dbinstance_inactivity_ttl = '0s'"
 """The statement that asks MotherDuck's extension to release a database as its last connection closes."""
+
+_ZONE = "Asia/Tokyo"
+"""A time zone nine hours ahead of UTC the whole year, which the probe's process starts in."""
+
+_ROOT = Path(__file__).resolve().parents[2]
+"""The repository's folder, which the probe's process starts in to find `tests`."""
 
 
 def _live() -> bool:
@@ -70,11 +85,14 @@ pytestmark = [
 ]
 
 
+_ROWS = pl.DataFrame({"id": [1, 2], "amount": [10.0, 20.0]})
+"""The rows of the table most tests read."""
+
+
 @contextmanager
-def _loaded() -> Iterator[tuple[DuckDBConfig, DuckDBConfig]]:
+def _loaded(frame: pl.DataFrame = _ROWS) -> Iterator[tuple[DuckDBConfig, DuckDBConfig]]:
     """Load one small table twice into the account's database, and describe each as a side read locally."""
     backend = WarehouseBackend(SERVICES["motherduck"]())
-    frame = pl.DataFrame({"id": [1, 2], "amount": [10.0, 20.0]})
     database = os.environ.get("MOTHERDUCK_DATABASE", f"md:{SCHEMA}")
     with backend.loaded_tables(frame, frame) as (source, target):
         yield (
@@ -101,6 +119,37 @@ def _held(side: DuckDBConfig) -> DuckDBConfig:
     prefix, name = side.database.split(":", 1)
     other = "motherduck" if prefix.lower() == "md" else "md"
     return side.model_copy(update={"database": f"{other}:{name}"})
+
+
+@pytest.fixture(scope="module")
+def counted(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
+    """Ask a process started in another time zone what three connections count in one table.
+
+    The table holds one row, placed half an hour into a day in UTC, which is
+    half past nine in the morning in `_ZONE`. So a connection that reads in
+    UTC counts one row in the first hour of a day, and one that reads in
+    `_ZONE` counts none.
+    """
+    placed = pl.DataFrame({"id": [1], "placed_at": [datetime(2026, 1, 1, 0, 30, tzinfo=UTC)]})
+    with _loaded(placed) as (side, _):
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "tests.integration.motherduck_zone_probe",
+                side.database,
+                _held(side).database,
+                str(side.table),
+                str(tmp_path_factory.mktemp("held")),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=_ROOT,
+            env=os.environ | {"TZ": _ZONE},
+        )
+    found: dict[str, object] = json.loads(probe.stdout)
+    return found
 
 
 def _opened(side: DuckDBConfig) -> Any:
@@ -301,3 +350,36 @@ class TestMotherDuckHoldLive:
             "md_drop_database",
             "md_update_database_share",
         ]
+
+
+class TestMotherDuckTimeZoneLive:
+    """Validate, from a process started in another time zone, that MotherDuck reads a timestamp in UTC."""
+
+    def test_the_probe_starts_in_another_time_zone(self, counted: dict[str, object]) -> None:
+        """Ensure a connection that sets no time zone reads in the machine's, so the counts below mean something."""
+        assert counted["zone"] == _ZONE
+
+    def test_a_held_connection_counts_in_utc(self, counted: dict[str, object]) -> None:
+        """Ensure the time zone the hold sets for the database is the one a statement runs in."""
+        assert counted["held"] == 1
+
+    def test_a_connection_that_is_not_held_counts_in_utc(self, counted: dict[str, object]) -> None:
+        """Ensure the time zone the connector sets on its connection is the one a statement runs in."""
+        assert counted["not_held"] == 1
+
+    def test_a_connection_that_sets_no_time_zone_counts_in_the_machines(
+        self, counted: dict[str, object]
+    ) -> None:
+        """Ensure the machine's time zone would decide the count, so the setting is what the two tests above show.
+
+        This is the control. MotherDuck runs part of a statement in its own
+        service, and documents no rule for the time zone that part reads in.
+        Where it counts in UTC whatever the machine's zone, the tests above
+        hold without the setting, and this one says so and skips.
+        """
+        if counted["unset"] == 1:
+            pytest.skip(
+                "MotherDuck counted in UTC through a connection that set no time zone, "
+                "so this run does not show that the setting is what reaches it."
+            )
+        assert counted["unset"] == 0
