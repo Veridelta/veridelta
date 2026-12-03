@@ -481,8 +481,10 @@ class TestMotherDuckToken:
         creates. SaaS mode allows the secrets folder, so the one in the home
         directory would stay readable, and DuckDB would spill beside the
         working directory. The time zone is set first, since SaaS mode locks
-        the configuration, and for the database, since a later connection
-        finds it locked.
+        the configuration, and for the database, since a second connection
+        finds it locked. MotherDuck's extension is asked, before the lock,
+        to release the database as its last connection closes, so the next
+        read opens it again and finds a table created since.
         """
         driver = _held_motherduck(mocker, monkeypatch)
         connection = driver.connect.return_value
@@ -501,20 +503,20 @@ class TestMotherDuckToken:
         assert connection.execute.call_args_list == [
             call(compile_duckdb_access_check()),
             call("SET GLOBAL TimeZone = 'UTC'"),
+            call("SET GLOBAL motherduck_dbinstance_inactivity_ttl = '0s'"),
             call("SET motherduck_saas_mode = true"),
             call(compile_duckdb_access_check()),
         ]
         connection.sql.assert_called_once_with('SELECT * FROM "orders"')
 
-    def test_it_reads_through_a_motherduck_database_an_earlier_connection_held(
+    def test_it_reads_through_a_motherduck_database_another_connection_holds(
         self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Ensure a database found held already is read without a statement of the hold.
 
-        MotherDuck's extension keeps a database open for 15 minutes after its
-        last connection closes, so a second read reaches the one the first
-        held. Its configuration is locked, and DuckDB refuses each statement
-        of the hold there.
+        A read running at the same time keeps the database open, so a second
+        connection reaches the one the first held. Its configuration is
+        locked, and DuckDB refuses each statement of the hold there.
         """
         driver = _held_motherduck(mocker, monkeypatch)
         connection = driver.connect.return_value
@@ -532,9 +534,8 @@ class TestMotherDuckToken:
         """Ensure each block opens MotherDuck with the same folders, removed as the process exits.
 
         DuckDB opens no connection to an open database with other settings,
-        and MotherDuck's extension keeps a database open after its last
-        connection closes, so a folder for each block would fail the second
-        read.
+        and two reads running at the same time reach one database, so a
+        folder for each block would fail the second read.
         """
         driver = _held_motherduck(mocker, monkeypatch)
         driver.connect.return_value.execute.return_value.fetchone.side_effect = [
@@ -627,6 +628,7 @@ class TestMotherDuckToken:
         assert connection.execute.call_args_list == [
             call(compile_duckdb_access_check()),
             call("SET GLOBAL TimeZone = 'UTC'"),
+            call("SET GLOBAL motherduck_dbinstance_inactivity_ttl = '0s'"),
             call("SET motherduck_saas_mode = true"),
             call(compile_duckdb_access_check()),
         ]

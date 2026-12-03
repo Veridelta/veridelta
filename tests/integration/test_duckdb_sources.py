@@ -12,7 +12,7 @@ for a signed-in one where a test needs DuckDB's own answer, and
 import os
 import sqlite3
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -1050,6 +1050,9 @@ _OTHER_SETTINGS = (
 )
 """What DuckDB 1.5.6 answers a connection to an open database that names other settings."""
 
+_RELEASE = "SET GLOBAL motherduck_dbinstance_inactivity_ttl = '0s'"
+"""The statement that asks MotherDuck's extension to release a database as its last connection closes."""
+
 
 class _SignedIn:
     """Stand in for a signed-in MotherDuck connection: a database in memory that takes SaaS mode.
@@ -1060,14 +1063,29 @@ class _SignedIn:
     loading of extensions, and locked the configuration. This runs those
     DuckDB statements at the same point, so DuckDB itself answers what they
     hold.
+
+    Asked the same way, the extension kept a database for 15 minutes after
+    its last connection closed, and released it at once after `_RELEASE`.
+    DuckDB knows no such setting without the extension, so the statement is
+    passed to `released`, and each close to `closed`.
     """
 
-    def __init__(self, connection: duckdb.DuckDBPyConnection) -> None:
-        """Wrap a connection that has not taken SaaS mode yet."""
+    def __init__(
+        self,
+        connection: duckdb.DuckDBPyConnection,
+        released: Callable[[], None],
+        closed: Callable[[], None],
+    ) -> None:
+        """Wrap a connection that has not taken SaaS mode yet, with what to call on a release and on a close."""
         self._connection = connection
+        self._released = released
+        self._closed = closed
 
     def execute(self, statement: str) -> Any:
-        """Run a statement, or what SaaS mode sets in its place."""
+        """Run a statement, or what the extension does in its place."""
+        if statement == _RELEASE:
+            self._released()
+            return None
         if statement != "SET motherduck_saas_mode = true":
             return self._connection.execute(statement)
         (folder,) = self._connection.execute(
@@ -1082,6 +1100,11 @@ class _SignedIn:
         ):
             self._connection.execute(each)
         return None
+
+    def close(self) -> None:
+        """Close the connection, and say so, as the extension learns of a database's last connection."""
+        self._connection.close()
+        self._closed()
 
     def __getattr__(self, name: str) -> Any:
         """Pass every other call to the connection."""
@@ -1101,8 +1124,17 @@ class TestMotherDuckHold:
     """
 
     @pytest.fixture
+    def account(self) -> list[str]:
+        """Hold the statements other connections run in the account, which a database opened later has run."""
+        return []
+
+    @pytest.fixture
     def views(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: MockerFixture,
+        account: list[str],
     ) -> Iterator[list[dict[str, str]]]:
         """Open each MotherDuck database as one in memory, with a table and two views over local files.
 
@@ -1113,7 +1145,11 @@ class TestMotherDuckHold:
         A database stays open once a connection has opened it, as
         MotherDuck's extension keeps one for 15 minutes after its last
         connection closes. A later connection reaches the same database, and
-        one that names other settings is refused, as DuckDB refuses it.
+        one that names other settings is refused, as DuckDB refuses it. A
+        database kept open learns of a table another connection creates only
+        later, and here never. One a connection asked the extension to
+        release closes with its last connection, and the next connection
+        opens it again, with each statement of `account` run.
 
         Yields:
             list[dict[str, str]]: The settings of each connection asked for, newest last.
@@ -1125,7 +1161,15 @@ class TestMotherDuckHold:
         monkeypatch.setenv("HOME", str(tmp_path / "home"))
         asked: list[dict[str, str]] = []
         kept: dict[str, tuple[dict[str, str], duckdb.DuckDBPyConnection]] = {}
+        connections: dict[str, int] = {}
+        released: set[str] = set()
         connect = duckdb.connect
+
+        def closed(database: str) -> None:
+            connections[database] -= 1
+            if database in released and not connections[database]:
+                kept.pop(database)[1].close()
+                released.remove(database)
 
         def signed_in(database: str, config: dict[str, str]) -> _SignedIn:
             assert database.startswith("md:")
@@ -1134,7 +1178,10 @@ class TestMotherDuckHold:
                 settings, connection = kept[database]
                 if settings != config:
                     raise duckdb.ConnectionException(_OTHER_SETTINGS)
-                return _SignedIn(connection.cursor())
+                connections[database] += 1
+                return _SignedIn(
+                    connection.cursor(), lambda: released.add(database), lambda: closed(database)
+                )
             settings_here: dict[str, str | bool | int | float | list[str]] = {
                 key: value for key, value in config.items() if key != "motherduck_token"
             }
@@ -1148,8 +1195,13 @@ class TestMotherDuckHold:
             connection.execute(
                 f"CREATE VIEW stored AS SELECT content FROM read_text('{stored.as_posix()}/*')"
             )
+            for statement in account:
+                connection.execute(statement)
             kept[database] = (config, connection)
-            return _SignedIn(connection.cursor())
+            connections[database] = 1
+            return _SignedIn(
+                connection.cursor(), lambda: released.add(database), lambda: closed(database)
+            )
 
         mocker.patch.object(duckdb, "connect", side_effect=signed_in)
         yield asked
@@ -1207,26 +1259,62 @@ class TestMotherDuckHold:
         assert _CANARY not in str(refused.value)
         assert len(views) == 1
 
-    def test_a_later_read_goes_through_the_database_the_first_one_held(
+    def test_a_second_connection_reads_through_a_database_another_one_holds(
         self, tmp_path: Path, views: list[dict[str, str]]
     ) -> None:
-        """Ensure a database that stayed open, held and locked, still reads, in UTC, and stays held.
+        """Ensure a database another connection holds open, held and locked, still reads, in UTC, and stays held.
 
-        A second side of one comparison reaches it, and so does a later
-        call. DuckDB refuses each statement of the hold on a locked
-        configuration, the time zone included, so the connector reads the
-        settings before it sets any.
+        A read running at the same time keeps it open. DuckDB refuses each
+        statement of the hold on a locked configuration, the time zone
+        included, so the connector reads the settings before it sets any.
+        """
+        side = DuckDBConfig(database="md:sales", table="orders", motherduck_token="a-token")
+        with sandboxed([tmp_path]):
+            first, _ = duckdb_connector._open(side, "a-token")  # pyright: ignore[reportPrivateUsage] - a connection that stays open
+            try:
+                second = self._read("orders")
+                with pytest.raises(ConnectorError, match="Permission Error"):
+                    self._read("people")
+            finally:
+                first.close()
+
+        assert second["placed_at"].to_list() == [datetime(2026, 1, 1, tzinfo=UTC)]
+        assert views[0] == views[1] == views[2]
+
+    def test_a_later_read_finds_a_table_created_since_the_first(
+        self, tmp_path: Path, views: list[dict[str, str]], account: list[str]
+    ) -> None:
+        """Ensure each read opens the database again, so a table created in between is there.
+
+        The hold asks MotherDuck's extension to release the database as its
+        last connection closes. Left open, the database would read the new
+        table as one that does not exist, as the next test shows.
         """
         with sandboxed([tmp_path]):
-            source, target = self._read("orders"), self._read("orders")
+            first = self._read("orders")
+        account.append("CREATE TABLE refunds AS SELECT 7 AS id")
         with sandboxed([tmp_path]):
-            later = self._read("orders")
-            with pytest.raises(ConnectorError, match="Permission Error"):
-                self._read("people")
+            later = self._read("refunds")
 
-        for frame in (source, target, later):
-            assert frame["placed_at"].to_list() == [datetime(2026, 1, 1, tzinfo=UTC)]
-        assert views[0] == views[1] == views[2] == views[3]
+        assert first["id"].to_list() == [1]
+        assert later["id"].to_list() == [7]
+        assert views[0] == views[1]
+
+    def test_a_database_kept_open_does_not_find_a_table_created_since(
+        self, views: list[dict[str, str]], account: list[str]
+    ) -> None:
+        """Ensure the stand-in keeps a database open unless a connection asks otherwise.
+
+        This is the control: outside `sandboxed`, no statement asks for a
+        release, so the database of the first read answers the second.
+        """
+        assert self._read("orders")["id"].to_list() == [1]
+        account.append("CREATE TABLE refunds AS SELECT 7 AS id")
+
+        with pytest.raises(ConnectorError, match="refunds"):
+            self._read("refunds")
+
+        assert views[0] == views[1] == {"motherduck_token": "a-token"}
 
     def test_a_database_open_outside_the_block_is_not_read_inside_it(
         self, tmp_path: Path, views: list[dict[str, str]]

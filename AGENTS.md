@@ -124,5 +124,6 @@ Each of these choices has a record in `decisions/`, with what it was chosen over
 - [On the MCP server, a query only reads, and SQLite and MotherDuck run none](decisions/mcp-query-only-reads.md)
 - [The MCP server writes rows where its operator names a folder, and has no default one](decisions/mcp-writes-rows-where-its-operator-names-a-folder.md)
 - [The MCP server holds a MotherDuck connection with SaaS mode, and reads back what it set](decisions/mcp-holds-a-motherduck-connection-with-saas-mode.md)
+- [The MCP server has MotherDuck release a database as its last connection closes](decisions/mcp-has-motherduck-release-a-database-as-its-connection-closes.md)
 
 Write a record with the `defend-decision` skill, in `.claude/skills/`, when a choice is non-obvious, likely to be questioned again, or made by an agent. A small choice needs none, and an old one is not backfilled.

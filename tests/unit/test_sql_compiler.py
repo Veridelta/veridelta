@@ -1875,11 +1875,14 @@ class TestDuckDBSelect:
     def test_it_holds_an_open_motherduck_connection_with_saas_mode(self) -> None:
         """Ensure the hold is MotherDuck's own switch, after the time zone, since it locks the configuration.
 
-        The time zone is set for the database, so a later connection to a
-        database MotherDuck's extension kept open reads in UTC too.
+        The time zone is set for the database, so a second connection to a
+        database that is still open reads in UTC too. MotherDuck's extension
+        is asked to release the database as its last connection closes, so
+        the next read opens it again.
         """
         assert compile_motherduck_hold() == (
             "SET GLOBAL TimeZone = 'UTC'",
+            "SET GLOBAL motherduck_dbinstance_inactivity_ttl = '0s'",
             "SET motherduck_saas_mode = true",
         )
 
