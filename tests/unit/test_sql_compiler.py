@@ -35,8 +35,10 @@ from veridelta.connectors.sql import (
     compile_database_partition_range,
     compile_database_probe,
     compile_database_select,
+    compile_duckdb_access_check,
     compile_duckdb_sandbox,
     compile_duckdb_select,
+    compile_motherduck_hold,
     compile_mssql_utc_select,
     compile_postgres_columns_query,
     compile_postgres_text_select,
@@ -1866,6 +1868,25 @@ class TestDuckDBSelect:
             "SET allow_persistent_secrets = false",
             "SET disabled_filesystems = 'LocalFileSystem'",
             "SET lock_configuration = true",
+        )
+
+    def test_it_holds_an_open_motherduck_connection_with_saas_mode(self) -> None:
+        """Ensure the hold is MotherDuck's own switch, after the time zone, since it locks the configuration.
+
+        The time zone is set for the database, so a later connection to a
+        database MotherDuck's extension kept open reads in UTC too.
+        """
+        assert compile_motherduck_hold() == (
+            "SET GLOBAL TimeZone = 'UTC'",
+            "SET motherduck_saas_mode = true",
+        )
+
+    def test_it_reads_back_the_settings_that_hold_a_connection(self) -> None:
+        """Ensure the check asks DuckDB for external access, the lock, the folders allowed, and the time zone."""
+        assert compile_duckdb_access_check() == (
+            "SELECT current_setting('enable_external_access'), "
+            "current_setting('lock_configuration'), current_setting('allowed_directories'), "
+            "current_setting('TimeZone')"
         )
 
 

@@ -46,7 +46,7 @@ sqlserver:
 
 live:
 	@case "$$VERIDELTA_PARITY_BACKEND" in bigquery|databricks|motherduck|redshift|snowflake|synapse) ;; *) echo "Set VERIDELTA_PARITY_BACKEND to bigquery, databricks, motherduck, redshift, snowflake, or synapse; see 'Live warehouse tests' in CONTRIBUTING.md."; exit 1;; esac
-	uv run pytest tests/integration/test_pushdown_parity.py tests/integration/test_seeded_drift.py --no-cov -rs
+	uv run pytest tests/integration/test_pushdown_parity.py tests/integration/test_seeded_drift.py tests/integration/test_motherduck_hold.py --no-cov -rs
 
 databases:
 	@test -n "$$VERIDELTA_MYSQL_URI$$VERIDELTA_MARIADB_URI$$VERIDELTA_MSSQL_URI$$VERIDELTA_CLICKHOUSE_URI" || { echo "Set VERIDELTA_MYSQL_URI, VERIDELTA_MARIADB_URI, VERIDELTA_MSSQL_URI, or VERIDELTA_CLICKHOUSE_URI to a server the tests may create tables on."; exit 1; }

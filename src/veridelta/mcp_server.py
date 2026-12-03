@@ -4337,13 +4337,16 @@ def _refuse_queries(settings: Settings, source: SourceRef, target: SourceRef) ->
     A query runs as written, with the configuration's credentials, so it can
     read anything they reach, or change a database that opens read-write.
 
-    Two kinds of query are refused on any server, since each reaches files on
-    this machine that the server cannot hold to the roots. SQLite writes a
-    copy of the database to any path with `VACUUM INTO`, and makes a new file
-    at any path with `ATTACH`, and the server sees no statement of a database
-    `query`. A MotherDuck connection is not held to the roots, as `sandboxed`
-    says, so a query there reads and writes any file its user can. A DuckDB
-    file's query runs, as SELECT statements alone, inside the roots.
+    Two kinds of query are refused on any server, since the server cannot
+    hold either to reading. SQLite writes a copy of the database to any path
+    with `VACUUM INTO`, and makes a new file at any path with `ATTACH`, and
+    the server sees no statement of a database `query`. A MotherDuck
+    connection opens read-write, and MotherDuck's extension adds table
+    functions a SELECT can call, such as `md_drop_database`, so the check
+    that a query holds SELECT statements alone holds none there to reading.
+    `sandboxed` keeps that connection off this machine's files, which stops
+    none of those functions. A DuckDB file's query runs, as SELECT
+    statements alone, inside the roots.
 
     Raises:
         ConfigError: If a side reads through a query the server does not run.
@@ -4357,14 +4360,20 @@ def _refuse_queries(settings: Settings, source: SourceRef, target: SourceRef) ->
                 "--allow-queries. A query runs as written, so read a 'table' instead, or "
                 "ask the person who started the server to add the flag."
             )
-        sqlite = isinstance(config, DatabaseConfig) and sqlite_path(config) is not None
-        if sqlite or (isinstance(config, DuckDBConfig) and config.is_motherduck):
-            engine = "SQLite" if sqlite else "MotherDuck"
+        if isinstance(config, DatabaseConfig) and sqlite_path(config) is not None:
             raise ConfigError(
-                f"The {side} reads {engine} through a query, which this server does not run. "
-                f"A {engine} query can read or write a file anywhere on this machine, and "
+                f"The {side} reads SQLite through a query, which this server does not run. "
+                "A SQLite query can read or write a file anywhere on this machine, and "
                 "the server cannot hold it to the folders it reads from. Read a 'table' "
                 "instead, or run the configuration with veridelta run."
+            )
+        if isinstance(config, DuckDBConfig) and config.is_motherduck:
+            raise ConfigError(
+                f"The {side} reads MotherDuck through a query, which this server does not run. "
+                "A MotherDuck connection opens read-write, and a SELECT there can call the "
+                "functions MotherDuck's extension adds, such as md_drop_database, so the "
+                "server cannot hold a query to reading. Read a 'table' instead, or run the "
+                "configuration with veridelta run."
             )
 
 

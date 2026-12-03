@@ -1144,17 +1144,25 @@ class TestRunConfiguration:
         assert copy.read_bytes().startswith(b"SQLite format 3")
 
     def test_it_runs_no_motherduck_query(self, tmp_path: Path, mocker: MockerFixture) -> None:
-        """Ensure a MotherDuck side's query never runs, since its connection is not held to the roots."""
+        """Ensure a MotherDuck side's query never runs, though each statement is a SELECT.
+
+        The connection opens read-write, and MotherDuck's extension adds
+        table functions a SELECT calls, so SELECT statements alone do not
+        hold a query there to reading.
+        """
         _write(
             tmp_path,
             "source:\n  type: duckdb\n  database: md:sales\n  motherduck_token: a-token\n"
-            "  query: SELECT content FROM read_text('/etc/hostname')\n"
+            "  query: SELECT * FROM md_drop_database('sales')\n"
             "target:\n  path: b.csv\nprimary_keys: [id]\n",
         )
         compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
         settings = Settings((tmp_path,), allow_queries=True, allow_row_values=True)
 
-        with pytest.raises(ConfigError, match="The source reads MotherDuck through a query"):
+        with pytest.raises(
+            ConfigError,
+            match=r"The source reads MotherDuck through a query.*opens read-write.*md_drop_database",
+        ):
             run_configuration(settings, "veridelta.yaml")
 
         compare.assert_not_called()
