@@ -36,6 +36,7 @@ from veridelta.connectors.sql import (
     compile_database_probe,
     compile_database_select,
     compile_duckdb_access_check,
+    compile_duckdb_files_check,
     compile_duckdb_sandbox,
     compile_duckdb_select,
     compile_motherduck_hold,
@@ -1885,6 +1886,31 @@ class TestDuckDBSelect:
             "SET GLOBAL motherduck_dbinstance_inactivity_ttl = '0s'",
             "SET motherduck_saas_mode = true",
         )
+
+    def test_it_holds_a_motherduck_connection_with_duckdbs_own_settings_in_place_of_saas_mode(
+        self,
+    ) -> None:
+        """Ensure the hold without SaaS mode disables DuckDB's file system on this machine, and allows no folder.
+
+        SaaS mode fails once that file system is disabled, so the two do not
+        combine. The time zone and the release come first here too, since
+        the last statement locks the configuration.
+        """
+        assert compile_motherduck_hold(saas_mode=False) == (
+            "SET GLOBAL TimeZone = 'UTC'",
+            "SET GLOBAL motherduck_dbinstance_inactivity_ttl = '0s'",
+            "SET autoinstall_known_extensions = false",
+            "SET autoload_known_extensions = false",
+            "SET allowed_directories = []",
+            "SET enable_external_access = false",
+            "SET allow_persistent_secrets = false",
+            "SET disabled_filesystems = 'LocalFileSystem'",
+            "SET lock_configuration = true",
+        )
+
+    def test_it_asks_duckdb_for_a_file_that_names_no_path(self) -> None:
+        """Ensure the query that shows a disabled file system lists an empty pattern, so it reaches no file."""
+        assert compile_duckdb_files_check() == "SELECT count(*) FROM glob('')"
 
     def test_it_reads_back_the_settings_that_hold_a_connection(self) -> None:
         """Ensure the check asks DuckDB for external access, the lock, the folders allowed, and the time zone."""

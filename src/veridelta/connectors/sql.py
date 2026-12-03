@@ -860,7 +860,7 @@ def compile_duckdb_sandbox(
     )
 
 
-def compile_motherduck_hold() -> tuple[str, ...]:
+def compile_motherduck_hold(*, saas_mode: bool = True) -> tuple[str, ...]:
     """Compile the statements that keep an open MotherDuck connection off this machine's files.
 
     MotherDuck's SaaS mode turns off DuckDB's external access, and with it
@@ -870,6 +870,12 @@ def compile_motherduck_hold() -> tuple[str, ...]:
     names as it runs, so the caller points that at an empty folder before
     the connection opens. It runs once MotherDuck's extension has loaded and
     signed in, which both need what it turns off.
+
+    Without `saas_mode`, DuckDB's own settings hold the connection in its
+    place, as `compile_duckdb_sandbox` writes them for no folder and no
+    other file. They disable DuckDB's file system on this machine, which
+    SaaS mode leaves on. The two do not combine: SaaS mode fails once that
+    file system is disabled, and its lock refuses the setting afterwards.
 
     The time zone is set first, since the lock refuses every later setting.
     It is set for the database and not for the connection: a second
@@ -883,14 +889,37 @@ def compile_motherduck_hold() -> tuple[str, ...]:
     and for the database, to release it as its last connection closes. The
     next connection then opens the database again, with the tables it has.
 
+    Args:
+        saas_mode (bool): Whether MotherDuck's SaaS mode holds the connection.
+            Defaults to True.
+
     Returns:
         tuple[str, ...]: The statements, in the order they must run.
     """
+    hold = (
+        ("SET motherduck_saas_mode = true",)
+        if saas_mode
+        else compile_duckdb_sandbox((), other_files=False)
+    )
     return (
         "SET GLOBAL TimeZone = 'UTC'",
         "SET GLOBAL motherduck_dbinstance_inactivity_ttl = '0s'",
-        "SET motherduck_saas_mode = true",
+        *hold,
     )
+
+
+def compile_duckdb_files_check() -> str:
+    """Compile a query that DuckDB refuses by name once its file system on this machine is disabled.
+
+    DuckDB reports no value for `disabled_filesystems`, so the setting
+    cannot be read back. The query lists the files that match an empty
+    pattern, which names no file. With the file system disabled, DuckDB
+    refuses it as it looks the file system up, before it resolves any path.
+
+    Returns:
+        str: The query.
+    """
+    return "SELECT count(*) FROM glob('')"
 
 
 def compile_duckdb_access_check() -> str:

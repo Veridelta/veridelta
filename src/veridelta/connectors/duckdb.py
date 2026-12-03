@@ -69,6 +69,7 @@ from veridelta.connectors.sql import (
     SQLDialect,
     SQLPushdownCompiler,
     compile_duckdb_access_check,
+    compile_duckdb_files_check,
     compile_duckdb_sandbox,
     compile_duckdb_select,
     compile_motherduck_hold,
@@ -213,18 +214,15 @@ _NO_SECRETS: Final = "secrets"
 """The name, under that folder, of the folder a held MotherDuck connection keeps its
 secrets in. Nothing writes there, so it stays empty or absent."""
 
-_NO_HOLD: Final = (
-    "MotherDuck database '{database}' was not opened. Inside the sandbox, a MotherDuck "
-    "connection is kept off this machine's files by DuckDB's check of the folders a "
-    "statement may read, which does not hold on this system, and a view there runs as its "
-    "author wrote it. Read it with veridelta run."
-)
+_FILES_OFF: Final = "File system LocalFileSystem has been disabled"
+"""What DuckDB answers a statement that names a file once its file system on this machine is disabled."""
 
 _NOT_HELD: Final = (
-    "MotherDuck database '{database}' was not read: its connection opened, but MotherDuck's "
-    "SaaS mode did not keep it off this machine's files. DuckDB's external access is "
-    "still on, its configuration is not locked, a folder is allowed outside the one this "
-    "process created, or it does not read in UTC. A view there runs as its author wrote "
+    "MotherDuck database '{database}' was not read: its connection opened, but the hold "
+    "did not keep it off this machine's files. DuckDB's external access is still on, its "
+    "configuration is not locked, a folder is allowed outside the one this process "
+    "created, its file system on this machine is on where DuckDB's check of the folders "
+    "does not hold, or it does not read in UTC. A view there runs as its author wrote "
     "it, so the server reads no table through such a connection. Read it with veridelta run."
 )
 
@@ -271,7 +269,10 @@ def sandboxed(directories: Iterable[Path]) -> Generator[None]:
     on this machine, whatever a view there asks. Its extension loads and signs
     in first, which need the network and the extension's file. Then
     MotherDuck's SaaS mode turns off DuckDB's external access and locks the
-    configuration, and `_open` reads both back. SaaS mode allows the folder
+    configuration, and `_open` reads both back. On Windows, where the folder
+    check does not hold, DuckDB's own settings do the same in SaaS mode's
+    place, and disable DuckDB's file system on this machine as well, which
+    `_open` asks DuckDB about. SaaS mode allows the folder
     of DuckDB's stored secrets, and DuckDB spills beside the working
     directory, so both are moved under a folder this process creates before
     the connection opens. Two connections open at once, as two reads running
@@ -286,8 +287,7 @@ def sandboxed(directories: Iterable[Path]) -> Generator[None]:
     the database as its last connection closes, and the next read opens it
     again, with the tables it has then. A database opened outside the block stays
     open those 15 minutes, with other settings, and does not open inside the
-    block until then. On Windows, where the folder check does not hold, a
-    MotherDuck database does not open inside the block.
+    block until then.
 
     Inside the block, a file and the logs beside it open only by a path with
     no link in it, so hand the path resolved. DuckDB must then hold open the
@@ -622,9 +622,8 @@ def _open_motherduck(config: DuckDBConfig, token: str) -> Any:
     open, as `sandboxed` says, and what holds it is read back.
 
     Raises:
-        ConnectorError: Inside `sandboxed`, if DuckDB's folder check does not
-            hold on this system, or the open connection is not held off this
-            machine's files.
+        ConnectorError: Inside `sandboxed`, if the open connection is not held
+            off this machine's files.
     """
     settings = {"motherduck_token": token}
     if _sandbox.get() is None:
@@ -636,8 +635,6 @@ def _open_motherduck(config: DuckDBConfig, token: str) -> Any:
             connection.close()
             raise
         return connection
-    if not _FOLDERS_HOLD:
-        raise ConnectorError(_NO_HOLD.format(database=config.database))
     with _HOLDING:
         folder = _held_folder()
         settings |= {
@@ -679,12 +676,17 @@ def _hold(connection: Any, database: str, folder: str) -> None:
     DuckDB installs MotherDuck's extension as the connection opens, at the
     version its repository serves that day.
 
+    MotherDuck's SaaS mode is the hold where DuckDB's folder check holds.
+    Where it does not, on Windows, SaaS mode would leave DuckDB resolving a
+    path before it refuses it, so DuckDB's own settings are the hold, with
+    its file system on this machine disabled.
+
     Raises:
         ConnectorError: If the connection is not held once the hold has run.
     """
     if _is_held(connection, folder):
         return
-    for statement in compile_motherduck_hold():
+    for statement in compile_motherduck_hold(saas_mode=_FOLDERS_HOLD):
         connection.execute(statement)
     if not _is_held(connection, folder):
         raise ConnectorError(_NOT_HELD.format(database=database))
@@ -702,13 +704,18 @@ def _is_held(connection: Any, folder: str) -> bool:
     A held connection also reads in UTC, which the hold sets for its
     database before the lock.
 
+    Where DuckDB's folder check does not hold, on Windows, the connection
+    must also open no file at all, as `_opens_no_file` asks.
+
     Args:
         connection (Any): The open connection.
         folder (str): The folder the process created, resolved.
 
     Returns:
         bool: True when external access is off, the configuration is locked,
-            no folder outside `folder` is allowed, and the time zone is UTC.
+            no folder outside `folder` is allowed, the time zone is UTC, and
+            DuckDB's file system on this machine is disabled where its folder
+            check does not hold.
     """
     external, locked, allowed, zone = connection.execute(compile_duckdb_access_check()).fetchone()
     return (
@@ -716,7 +723,25 @@ def _is_held(connection: Any, folder: str) -> bool:
         and locked is True
         and all(Path(os.path.realpath(each)).is_relative_to(folder) for each in allowed)
         and zone == "UTC"
+        and (_FOLDERS_HOLD or _opens_no_file(connection))
     )
+
+
+def _opens_no_file(connection: Any) -> bool:
+    """Say whether DuckDB refuses a statement that names a file before it resolves the path.
+
+    DuckDB reports no value for the setting that disables a file system. So
+    it is asked for the files that match an empty pattern, which names none.
+    With its file system on this machine disabled, DuckDB refuses the
+    statement as it looks the file system up, and `_FILES_OFF` is that
+    refusal. With external access off alone, it refuses in other words,
+    after it has resolved the path.
+    """
+    try:
+        connection.execute(compile_duckdb_files_check())
+    except Exception as error:
+        return _FILES_OFF in str(error)
+    return False
 
 
 def _close(connection: Any, spill: str | None) -> None:

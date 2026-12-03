@@ -25,6 +25,12 @@ closes, so each held read opens it again. One test loads a table after a
 held read and reads it at the first try, and one opens the released database
 with other settings.
 
+On Windows, where DuckDB's check of the folders does not hold, the server
+holds the connection with DuckDB's own settings in SaaS mode's place, and
+disables DuckDB's file system on this machine. No live run has a Windows
+machine, so one class says the check does not hold here, and asks the account
+whether a table still reads that way.
+
 A connection reads in UTC because the connector sets its time zone, and the
 machines these tests have run on are in UTC already. So the last tests ask a
 process started in another time zone, through
@@ -80,7 +86,7 @@ pytestmark = [
     ),
     pytest.mark.skipif(
         not duckdb_connector._FOLDERS_HOLD,  # pyright: ignore[reportPrivateUsage] - the hold is DuckDB's folder check
-        reason="A MotherDuck database does not open inside the sandbox where DuckDB's folder check does not hold.",
+        reason="SaaS mode holds a MotherDuck connection only where DuckDB's folder check holds.",
     ),
 ]
 
@@ -350,6 +356,62 @@ class TestMotherDuckHoldLive:
             "md_drop_database",
             "md_update_database_share",
         ]
+
+
+class TestMotherDuckHoldWithoutFoldersLive:
+    """Validate, on a real MotherDuck database, the hold the server takes where DuckDB's folder check does not hold."""
+
+    @pytest.fixture(autouse=True)
+    def _without_folders(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Say that DuckDB's folder check does not hold on this system, as on Windows."""
+        monkeypatch.setattr(duckdb_connector, "_FOLDERS_HOLD", False)
+
+    def test_a_table_reads_through_a_held_connection(
+        self, tmp_path: Path, side: DuckDBConfig
+    ) -> None:
+        """Ensure MotherDuck still reads a table with DuckDB's file system on this machine disabled."""
+        with sandboxed([tmp_path]):
+            frame = LoaderFactory.load(_held(side)).collect()
+
+        assert frame.sort("id").to_dict(as_series=False) == {"id": [1, 2], "amount": [10.0, 20.0]}
+
+    def test_a_comparison_in_place_runs_through_a_held_connection(
+        self, tmp_path: Path, sides: tuple[DuckDBConfig, DuckDBConfig]
+    ) -> None:
+        """Ensure two tables that set `pushdown` still compare inside MotherDuck, held that way."""
+        source, target = (_held(each).model_copy(update={"pushdown": True}) for each in sides)
+
+        with sandboxed([tmp_path]):
+            result = DiffEngine.run_from_configs(DiffConfig(primary_keys=["id"]), source, target)
+
+        counts = result.summary
+        assert (counts.added_count, counts.removed_count, counts.changed_count) == (0, 0, 0)
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "SELECT ssn FROM read_csv('{folder}/people.csv')",
+            "SELECT * FROM glob('{home}/.duckdb/stored_secrets/*')",
+            "COPY (SELECT 1 AS id) TO '{folder}/written.csv'",
+            "ATTACH '{folder}/other.duckdb' AS other",
+        ],
+    )
+    def test_a_held_connection_opens_no_file(
+        self, tmp_path: Path, side: DuckDBConfig, statement: str
+    ) -> None:
+        """Ensure DuckDB refuses each statement by its file system's name, before it resolves a path."""
+        (tmp_path / "people.csv").write_text(f"id,ssn\n1,{_CANARY}\n")
+        asked = statement.format(folder=tmp_path.as_posix(), home=Path.home().as_posix())
+
+        with sandboxed([tmp_path]):
+            connection = _opened(_held(side))
+            try:
+                with pytest.raises(duckdb.Error, match="LocalFileSystem has been disabled"):
+                    connection.execute(asked).fetchall()
+            finally:
+                connection.close()
+
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["people.csv"]
 
 
 class TestMotherDuckTimeZoneLive:
