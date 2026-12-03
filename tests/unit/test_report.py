@@ -891,6 +891,11 @@ class TestMarkdownSummary:
             pytest.param("<!-- veridelta:x -->", "`<!-- veridelta:x -->`", id="marker"),
             pytest.param("__bold__", "`__bold__`", id="emphasis"),
             pytest.param("line\nbreak", "`line break`", id="newline"),
+            pytest.param(
+                "a\x1b[2K\x1b[32mmatch\x1b[0m", r"`a\x1b[2K\x1b[32mmatch\x1b[0m`", id="escapes"
+            ),
+            pytest.param("bell\x07back\x08tab\t", r"`bell\x07back\x08tab\t`", id="control"),
+            pytest.param("left\u202eright", r"`left\u202eright`", id="direction-override"),
         ],
     )
     def test_it_keeps_column_names_from_breaking_the_markdown(self, column: str, cell: str) -> None:
@@ -898,7 +903,10 @@ class TestMarkdownSummary:
 
         Column names come from the data, and the summary is posted to pull
         requests, so a name must never close the table, start a comment that
-        could spoof the sticky-comment marker, or turn into formatting.
+        could spoof the sticky-comment marker, or turn into formatting. A CI
+        job can also print the summary to its log, as the GitLab template
+        does, so a control character is written as its escape, which no
+        terminal acts on.
         """
         document = render_markdown(_with_summary(_summary(column_mismatches={column: 2})))
 

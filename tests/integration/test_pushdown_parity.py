@@ -1732,7 +1732,7 @@ class TestSimilarityParity:
 
         assert summary.changed_count == expected_changed
 
-    @pytest.mark.only_on("duckdb", "motherduck", reason="It pins how DuckDB itself counts edits.")
+    @pytest.mark.only_on("duckdb", reason="It pins how DuckDB itself counts edits.")
     def test_it_counts_bytes_on_the_duckdb_stand_in(self) -> None:
         """Pin why DuckDB pushdown refuses edit distances.
 
@@ -1741,6 +1741,11 @@ class TestSimilarityParity:
         and BigQuery, which count characters. That is why DuckDB pushdown
         refuses `max_levenshtein_distance`, and why the parity data above is
         ASCII. If this starts failing, DuckDB counts characters, and both can go.
+
+        MotherDuck's service runs the statement for a database there. It
+        counted bytes on 2026-11-25 and characters on 2026-12-03, with DuckDB
+        1.5.6 on the machine that sent it both times. So the case runs on
+        DuckDB alone, and pushdown to MotherDuck refuses the rule as before.
         """
         src = pl.DataFrame({"id": [1], "name": ["café"]})
         tgt = pl.DataFrame({"id": [1], "name": ["cafe"]})

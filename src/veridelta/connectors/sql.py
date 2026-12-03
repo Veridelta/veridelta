@@ -860,6 +860,43 @@ def compile_duckdb_sandbox(
     )
 
 
+def compile_motherduck_hold() -> tuple[str, ...]:
+    """Compile the statements that keep an open MotherDuck connection off this machine's files.
+
+    MotherDuck's SaaS mode turns off DuckDB's external access, and with it
+    reads and writes of files here, attaching a file, and installing or
+    loading an extension. It then locks the configuration, so no later
+    statement undoes it. It allows one folder, the one `secret_directory`
+    names as it runs, so the caller points that at an empty folder before
+    the connection opens. It runs once MotherDuck's extension has loaded and
+    signed in, which both need what it turns off.
+
+    The time zone is set first, since the lock refuses every later setting.
+    It is set for the database and not for the connection: MotherDuck's
+    extension keeps a database open after its last connection closes, so a
+    later connection to it finds the lock on and must read in UTC too.
+
+    Returns:
+        tuple[str, ...]: The statements, in the order they must run.
+    """
+    return ("SET GLOBAL TimeZone = 'UTC'", "SET motherduck_saas_mode = true")
+
+
+def compile_duckdb_access_check() -> str:
+    """Compile the query that reads back what files a DuckDB connection may reach, and its time zone.
+
+    Returns:
+        str: A query of one row: whether external access is on, whether the
+            configuration is locked, the folders files may be read from, and
+            the time zone the connection reads in.
+    """
+    return (
+        "SELECT current_setting('enable_external_access'), "
+        "current_setting('lock_configuration'), current_setting('allowed_directories'), "
+        "current_setting('TimeZone')"
+    )
+
+
 def _string_literal(dialect: SQLDialect, value: str) -> str:
     """Render a single-quoted SQL string literal for a dialect.
 

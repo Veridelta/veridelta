@@ -6,6 +6,7 @@
 import errno
 import logging
 import os
+import shutil
 import sys
 import tempfile
 import traceback
@@ -20,7 +21,11 @@ from pytest_mock import MockerFixture
 
 from veridelta.connectors import duckdb as duckdb_connector
 from veridelta.connectors.duckdb import DuckDBConnector, DuckDBPushdownSession, sandboxed
-from veridelta.connectors.sql import SQLDialect, compile_duckdb_sandbox
+from veridelta.connectors.sql import (
+    SQLDialect,
+    compile_duckdb_access_check,
+    compile_duckdb_sandbox,
+)
 from veridelta.exceptions import ConfigError, ConnectorError
 from veridelta.models import DuckDBConfig
 
@@ -78,6 +83,41 @@ def _driver(
     module.connect.return_value.sql.return_value = relation
     mocker.patch("veridelta.connectors.duckdb.duckdb", module)
     return module
+
+
+_HELD_FOLDER = os.path.realpath("/held")
+"""The folder the tests give the process's held MotherDuck connections, so none is created.
+
+It is resolved, as the connector resolves the one it creates, so it carries a drive on Windows.
+"""
+
+_HELD_SECRETS = os.path.join(_HELD_FOLDER, "secrets", "")
+"""The folder under it that SaaS mode allows, as DuckDB reads it back, with its last separator."""
+
+_FRESH: tuple[bool, bool, list[str], str] = (True, False, [], "Europe/Paris")
+"""What DuckDB reads back on a MotherDuck database that no connection has held yet."""
+
+_HELD: tuple[bool, bool, list[str], str] = (False, True, [_HELD_SECRETS], "UTC")
+"""What DuckDB reads back once MotherDuck's SaaS mode holds a database, as its extension v1.5.6 sets it."""
+
+
+def _held_motherduck(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """Replace the DuckDB module with one whose MotherDuck connection takes the hold.
+
+    Inside `sandboxed`, a MotherDuck connection is read only once DuckDB says
+    its external access is off, its configuration locked, no folder allowed
+    outside the process's own, and its time zone UTC. This one answers as a
+    database not yet held, then as a held one. The folder check is said to
+    hold, as on Linux and macOS, so the test runs on Windows too.
+
+    Returns:
+        MagicMock: The module mock. `connect.return_value` is the connection.
+    """
+    monkeypatch.setattr(duckdb_connector, "_FOLDERS_HOLD", True)
+    monkeypatch.setattr(duckdb_connector, "_HELD_FOLDERS", [_HELD_FOLDER])
+    driver = _driver(mocker)
+    driver.connect.return_value.execute.return_value.fetchone.side_effect = [_FRESH, _HELD]
+    return driver
 
 
 def _settings(spill: str) -> dict[str, object]:
@@ -407,14 +447,210 @@ class TestMotherDuckToken:
 
         driver.connect.assert_called_once_with("md:sales", config={"motherduck_token": _SECRET})
 
-    def test_it_leaves_motherduck_out_of_the_folders(self, mocker: MockerFixture) -> None:
-        """Ensure `sandboxed` sets nothing on MotherDuck, whose extension needs the network."""
+    def test_it_leaves_motherduck_as_it_is_outside_the_sandbox(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ensure `veridelta run` sets the time zone alone on MotherDuck, on Windows too."""
+        monkeypatch.setattr(duckdb_connector, "_FOLDERS_HOLD", False)
         connection = _driver(mocker).connect.return_value
+
+        DuckDBConnector(_MOTHERDUCK).connect()
+
+        assert connection.execute.call_args_list == [call("SET TimeZone = 'UTC'")]
+
+    def test_it_closes_a_motherduck_connection_whose_time_zone_does_not_set(
+        self, mocker: MockerFixture
+    ) -> None:
+        """Ensure a connection that fails its first statement is closed, outside the sandbox too."""
+        connection = _driver(mocker).connect.return_value
+        connection.execute.side_effect = RuntimeError("the configuration has been locked")
+
+        with pytest.raises(ConnectorError, match="the configuration has been locked"):
+            DuckDBConnector(_MOTHERDUCK).connect()
+
+        connection.sql.assert_not_called()
+        connection.close.assert_called_once_with()
+
+    def test_it_holds_motherduck_off_this_machines_files_inside_the_sandbox(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ensure a MotherDuck connection inside `sandboxed` takes SaaS mode, and the hold is read back.
+
+        The folders DuckDB spills into and keeps its stored secrets in are
+        named before the connection opens, under a folder the process
+        creates. SaaS mode allows the secrets folder, so the one in the home
+        directory would stay readable, and DuckDB would spill beside the
+        working directory. The time zone is set first, since SaaS mode locks
+        the configuration, and for the database, since a later connection
+        finds it locked.
+        """
+        driver = _held_motherduck(mocker, monkeypatch)
+        connection = driver.connect.return_value
 
         with sandboxed([Path("/data")]):
             DuckDBConnector(_MOTHERDUCK).connect()
 
-        assert connection.execute.call_args_list == [call("SET TimeZone = 'UTC'")]
+        driver.connect.assert_called_once_with(
+            "md:sales",
+            config={
+                "motherduck_token": _SECRET,
+                "temp_directory": _HELD_FOLDER,
+                "secret_directory": os.path.join(_HELD_FOLDER, "secrets"),
+            },
+        )
+        assert connection.execute.call_args_list == [
+            call(compile_duckdb_access_check()),
+            call("SET GLOBAL TimeZone = 'UTC'"),
+            call("SET motherduck_saas_mode = true"),
+            call(compile_duckdb_access_check()),
+        ]
+        connection.sql.assert_called_once_with('SELECT * FROM "orders"')
+
+    def test_it_reads_through_a_motherduck_database_an_earlier_connection_held(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ensure a database found held already is read without a statement of the hold.
+
+        MotherDuck's extension keeps a database open for 15 minutes after its
+        last connection closes, so a second read reaches the one the first
+        held. Its configuration is locked, and DuckDB refuses each statement
+        of the hold there.
+        """
+        driver = _held_motherduck(mocker, monkeypatch)
+        connection = driver.connect.return_value
+        connection.execute.return_value.fetchone.side_effect = [_HELD]
+
+        with sandboxed([Path("/data")]):
+            DuckDBConnector(_MOTHERDUCK).connect()
+
+        assert connection.execute.call_args_list == [call(compile_duckdb_access_check())]
+        connection.sql.assert_called_once_with('SELECT * FROM "orders"')
+
+    def test_it_creates_one_folder_for_the_held_motherduck_connections_of_the_process(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ensure each block opens MotherDuck with the same folders, removed as the process exits.
+
+        DuckDB opens no connection to an open database with other settings,
+        and MotherDuck's extension keeps a database open after its last
+        connection closes, so a folder for each block would fail the second
+        read.
+        """
+        driver = _held_motherduck(mocker, monkeypatch)
+        driver.connect.return_value.execute.return_value.fetchone.side_effect = [
+            _FRESH,
+            (False, True, [], "UTC"),
+            (False, True, [], "UTC"),
+        ]
+        monkeypatch.setattr(duckdb_connector, "_HELD_FOLDERS", [])
+        created = mocker.patch(
+            "veridelta.connectors.duckdb.tempfile.mkdtemp", return_value="/tmp/veridelta-duckdb-x"
+        )
+        at_exit = mocker.patch("veridelta.connectors.duckdb.atexit.register")
+        folder = os.path.realpath("/tmp/veridelta-duckdb-x")
+
+        for _ in range(2):
+            with sandboxed([Path("/data")]):
+                DuckDBConnector(_MOTHERDUCK).connect()
+
+        created.assert_called_once_with(prefix="veridelta-duckdb-")
+        at_exit.assert_called_once_with(shutil.rmtree, folder, ignore_errors=True)
+        settings = {
+            "motherduck_token": _SECRET,
+            "temp_directory": folder,
+            "secret_directory": os.path.join(folder, "secrets"),
+        }
+        assert driver.connect.call_args_list == [call("md:sales", config=settings)] * 2
+
+    @pytest.mark.parametrize(
+        "allowed",
+        [
+            [],
+            [os.path.join(_HELD_FOLDER, "")],
+            [os.path.join(_HELD_FOLDER, ""), _HELD_SECRETS],
+            [os.path.join(_HELD_FOLDER, "secrets")],
+        ],
+        ids=["no-folder", "the-folder", "the-folder-and-its-secrets", "no-last-separator"],
+    )
+    def test_it_takes_a_hold_that_allows_only_the_processs_own_folder(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, allowed: list[str]
+    ) -> None:
+        """Ensure a connection counts as held when it allows no folder, or only the process's own.
+
+        MotherDuck's extension allows the secrets folder, and DuckDB's own
+        setting also allows the folder it spills into. Both hold the spills
+        of this process's held connections and nothing else.
+        """
+        connection = _held_motherduck(mocker, monkeypatch).connect.return_value
+        connection.execute.return_value.fetchone.side_effect = [
+            _FRESH,
+            (False, True, allowed, "UTC"),
+        ]
+
+        with sandboxed([Path("/data")]):
+            DuckDBConnector(_MOTHERDUCK).connect()
+
+        connection.sql.assert_called_once_with('SELECT * FROM "orders"')
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            pytest.param((True, True, [], "UTC"), id="external-access-on"),
+            pytest.param((False, False, [], "UTC"), id="configuration-unlocked"),
+            pytest.param((False, True, ["/home/ada/"], "UTC"), id="another-folder-allowed"),
+            pytest.param((False, True, ["/held-too/"], "UTC"), id="a-folder-named-alike"),
+            pytest.param((False, True, [], "Europe/Paris"), id="another-time-zone"),
+            pytest.param((None, None, [], None), id="no-answer"),
+        ],
+    )
+    def test_it_reads_no_motherduck_table_through_a_connection_the_hold_did_not_take(
+        self,
+        mocker: MockerFixture,
+        monkeypatch: pytest.MonkeyPatch,
+        answer: tuple[object, object, list[str], object],
+    ) -> None:
+        """Ensure a connection SaaS mode left able to reach a file is closed before any read.
+
+        DuckDB installs MotherDuck's extension as the connection opens, at
+        whatever version is served that day, so the server reads the hold
+        back and does not assume it. A view there runs as its author wrote it.
+        """
+        connection = _held_motherduck(mocker, monkeypatch).connect.return_value
+        connection.execute.return_value.fetchone.side_effect = [answer, answer]
+
+        with (
+            sandboxed([Path("/data")]),
+            pytest.raises(ConnectorError, match=r"^MotherDuck database 'md:sales' was not read"),
+        ):
+            DuckDBConnector(_MOTHERDUCK).connect()
+
+        assert connection.execute.call_args_list == [
+            call(compile_duckdb_access_check()),
+            call("SET GLOBAL TimeZone = 'UTC'"),
+            call("SET motherduck_saas_mode = true"),
+            call(compile_duckdb_access_check()),
+        ]
+        connection.sql.assert_not_called()
+        connection.close.assert_called_once_with()
+
+    def test_it_opens_no_motherduck_database_inside_the_sandbox_where_duckdbs_folders_do_not_hold(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ensure a system such as Windows, where DuckDB's folder check lets paths out, opens none.
+
+        SaaS mode holds a connection by that check, and cannot follow a
+        disabled file system, so the database is refused before it connects.
+        """
+        monkeypatch.setattr(duckdb_connector, "_FOLDERS_HOLD", False)
+        driver = _driver(mocker)
+
+        with (
+            sandboxed([Path("/data")]),
+            pytest.raises(ConnectorError, match=r"^MotherDuck database 'md:sales' was not opened"),
+        ):
+            DuckDBConnector(_MOTHERDUCK).connect()
+
+        driver.connect.assert_not_called()
 
     @pytest.mark.parametrize("variable", ["MOTHERDUCK_TOKEN", "motherduck_token"])
     def test_it_reads_the_token_from_the_environment(
@@ -572,6 +808,38 @@ class TestDuckDBReadErrors:
             ).connect()
 
         driver.connect.return_value.sql.assert_not_called()
+
+    @pytest.mark.parametrize("kind", ["COPY", "EXPORT", "EXPLAIN", "CALL", "ATTACH", "SET"])
+    def test_it_runs_only_select_statements_inside_the_sandbox(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, kind: str
+    ) -> None:
+        """Ensure a statement of another kind stops the whole query inside `sandboxed`.
+
+        A COPY writes a file of its own, which neither the read-only file nor
+        the locked configuration stops, and so do the statements an EXPLAIN
+        ANALYZE or a CALL can run. Outside the block, the query is the user's own.
+        """
+        driver = _held_motherduck(mocker, monkeypatch)
+        other_kind = MagicMock()
+        other_kind.name = kind
+        driver.extract_statements.return_value = [
+            MagicMock(type=other_kind, expected_result_type=[driver.ExpectedResultType.NOTHING]),
+            MagicMock(
+                type=driver.StatementType.SELECT,
+                expected_result_type=[driver.ExpectedResultType.QUERY_RESULT],
+            ),
+        ]
+        side = DuckDBConfig(database="md:sales", query="...", motherduck_token=_SECRET)
+
+        with (
+            sandboxed([Path("/data")]),
+            pytest.raises(ConnectorError, match=f"holds an? {kind} statement"),
+        ):
+            DuckDBConnector(side).connect()
+        driver.connect.return_value.sql.assert_not_called()
+
+        DuckDBConnector(side).connect()
+        driver.connect.return_value.sql.assert_called_once()
 
     def test_it_refuses_a_query_that_parses_as_no_statement(self, mocker: MockerFixture) -> None:
         """Ensure a query of only a comment, which DuckDB answers with no relation, fails."""

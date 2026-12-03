@@ -181,6 +181,8 @@ VERIDELTA_PARITY_BACKEND=motherduck MOTHERDUCK_DATABASE=/tmp/live.duckdb make li
 
 A case whose rule a service refuses skips once the refusal is raised. A case whose data it cannot store carries a `skip_on` marker with the reason.
 
+On MotherDuck, `make live` also runs `tests/integration/test_motherduck_hold.py`. It opens the account's database as `veridelta mcp` does, and checks that a table still reads and that the connection reaches no file on this machine. Those tests skip on every other service, and on a DuckDB file that stands in for MotherDuck.
+
 ## Releasing
 
 A release is a pull request that changes the version. Merging it does the rest.

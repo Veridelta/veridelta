@@ -37,6 +37,7 @@ connection setting, never in the connection string, and a failed read is
 reported with the token replaced and without the driver's exception attached.
 """
 
+import atexit
 import errno
 import logging
 import os
@@ -67,8 +68,10 @@ from veridelta.connectors.base import (
 from veridelta.connectors.sql import (
     SQLDialect,
     SQLPushdownCompiler,
+    compile_duckdb_access_check,
     compile_duckdb_sandbox,
     compile_duckdb_select,
+    compile_motherduck_hold,
 )
 from veridelta.exceptions import ConfigError, ConnectorError, missing_extra
 from veridelta.models import DuckDBConfig
@@ -197,6 +200,34 @@ _BUSY: Final = (
     "it never does."
 )
 
+_UTC: Final = "SET TimeZone = 'UTC'"
+"""The statement that makes a connection read in UTC."""
+
+_HOLDING: Final = threading.Lock()
+"""Held while a MotherDuck connection opens inside `sandboxed`, so no two take the hold at once."""
+
+_HELD_FOLDERS: Final[list[str]] = []
+"""The folder this process's held MotherDuck connections spill into, once one has opened."""
+
+_NO_SECRETS: Final = "secrets"
+"""The name, under that folder, of the folder a held MotherDuck connection keeps its
+secrets in. Nothing writes there, so it stays empty or absent."""
+
+_NO_HOLD: Final = (
+    "MotherDuck database '{database}' was not opened. Inside the sandbox, a MotherDuck "
+    "connection is kept off this machine's files by DuckDB's check of the folders a "
+    "statement may read, which does not hold on this system, and a view there runs as its "
+    "author wrote it. Read it with veridelta run."
+)
+
+_NOT_HELD: Final = (
+    "MotherDuck database '{database}' was not read: its connection opened, but MotherDuck's "
+    "SaaS mode did not keep it off this machine's files. DuckDB's external access is "
+    "still on, its configuration is not locked, a folder is allowed outside the one this "
+    "process created, or it does not read in UTC. A view there runs as its author wrote "
+    "it, so the server reads no table through such a connection. Read it with veridelta run."
+)
+
 
 @dataclass
 class _Sandbox:
@@ -234,8 +265,22 @@ def sandboxed(directories: Iterable[Path]) -> Generator[None]:
     only from under `directories`, whatever its statements ask. On Windows,
     where DuckDB's folder check does not hold, a connection opened inside the
     block opens no other file at all. The MCP server opens every side inside
-    this block. A MotherDuck connection is not held, since its extension
-    loads and reaches MotherDuck over the network.
+    this block.
+
+    A MotherDuck connection opened inside the block reads and writes no file
+    on this machine, whatever a view there asks. Its extension loads and signs
+    in first, which need the network and the extension's file. Then
+    MotherDuck's SaaS mode turns off DuckDB's external access and locks the
+    configuration, and `_open` reads both back. SaaS mode allows the folder
+    of DuckDB's stored secrets, and DuckDB spills beside the working
+    directory, so both are moved under a folder this process creates before
+    the connection opens. MotherDuck's extension keeps a database open for
+    some minutes after its last connection closes, so that folder is one for
+    the process, removed as it exits, and a later connection may find the
+    database held already. DuckDB opens no connection to an open database
+    with other settings, so in one process a MotherDuck database opens either
+    inside the block or outside it. On Windows, where the folder check does
+    not hold, a MotherDuck database does not open inside the block.
 
     Inside the block, a file and the logs beside it open only by a path with
     no link in it, so hand the path resolved. DuckDB must then hold open the
@@ -511,6 +556,8 @@ def _open(config: DuckDBConfig, token: str | None) -> tuple[Any, str | None]:
     one this process creates: for this connection alone, or inside
     `sandboxed`, the folder the block created.
 
+    A MotherDuck database opens as `_open_motherduck` says.
+
     Returns:
         tuple[Any, str | None]: The connection, and the folder to remove once
             it closes, which `_close` does, or None for none.
@@ -522,35 +569,34 @@ def _open(config: DuckDBConfig, token: str | None) -> tuple[Any, str | None]:
             whose name starts with `duckdb:` instead, by its first bytes.
             Also if a log lies outside the file's folder or leads out of it,
             or inside `sandboxed`, if the path holds a link or DuckDB opened
-            another file than the path named.
+            another file than the path named. For MotherDuck inside
+            `sandboxed`, as `_open_motherduck` raises.
     """
-    setup = ["SET TimeZone = 'UTC'"]
+    if token is not None:
+        return _open_motherduck(config, token), None
+    setup = [_UTC]
     spill: str | None = None
-    if token is None:
-        path = os.path.expanduser(config.database)
-        if path.startswith("~"):
-            raise ConnectorError(_NO_HOME)
-        if path.startswith("//"):
-            raise ConnectorError(_TWO_SLASHES)
-        sandbox = _sandbox.get()
-        if sandbox is None:
-            # A view in the file runs as its author wrote it, so it reads only beside the file.
-            resolved = Path(path).resolve()
-            _kept_beside(resolved)
-            spill = tempfile.mkdtemp(prefix=_SPILL_PREFIX)
-            try:
-                connection = _connect(path, spill)
-            except BaseException:
-                shutil.rmtree(spill, ignore_errors=True)
-                raise
-            folders: tuple[str, ...] = (_folder(resolved.parent),)
-        else:
-            connection = _open_checked(path, sandbox)
-            folders = sandbox.folders
-        setup += compile_duckdb_sandbox(folders, other_files=sandbox is None or _FOLDERS_HOLD)
+    path = os.path.expanduser(config.database)
+    if path.startswith("~"):
+        raise ConnectorError(_NO_HOME)
+    if path.startswith("//"):
+        raise ConnectorError(_TWO_SLASHES)
+    sandbox = _sandbox.get()
+    if sandbox is None:
+        # A view in the file runs as its author wrote it, so it reads only beside the file.
+        resolved = Path(path).resolve()
+        _kept_beside(resolved)
+        spill = tempfile.mkdtemp(prefix=_SPILL_PREFIX)
+        try:
+            connection = _connect(path, spill)
+        except BaseException:
+            shutil.rmtree(spill, ignore_errors=True)
+            raise
+        folders: tuple[str, ...] = (_folder(resolved.parent),)
     else:
-        # A read-only MotherDuck connection needs a read-scaling token, so it opens read-write.
-        connection = duckdb.connect(config.database, config={"motherduck_token": token})
+        connection = _open_checked(path, sandbox)
+        folders = sandbox.folders
+    setup += compile_duckdb_sandbox(folders, other_files=sandbox is None or _FOLDERS_HOLD)
     try:
         for statement in setup:
             connection.execute(statement)
@@ -558,6 +604,113 @@ def _open(config: DuckDBConfig, token: str | None) -> tuple[Any, str | None]:
         _close(connection, spill)
         raise
     return connection, spill
+
+
+def _open_motherduck(config: DuckDBConfig, token: str) -> Any:
+    """Open a MotherDuck database with its token, to read in UTC, held off this machine's files inside `sandboxed`.
+
+    A view in a MotherDuck database runs partly on this machine, as its
+    author wrote it, and a configuration can name any database with a token
+    of its own. So inside `sandboxed` the connection is held once it is
+    open, as `sandboxed` says, and what holds it is read back.
+
+    Raises:
+        ConnectorError: Inside `sandboxed`, if DuckDB's folder check does not
+            hold on this system, or the open connection is not held off this
+            machine's files.
+    """
+    settings = {"motherduck_token": token}
+    if _sandbox.get() is None:
+        # A read-only MotherDuck connection needs a read-scaling token, so it opens read-write.
+        connection = duckdb.connect(config.database, config=settings)
+        try:
+            connection.execute(_UTC)
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+    if not _FOLDERS_HOLD:
+        raise ConnectorError(_NO_HOLD.format(database=config.database))
+    with _HOLDING:
+        folder = _held_folder()
+        settings |= {
+            "temp_directory": folder,
+            "secret_directory": os.path.join(folder, _NO_SECRETS),
+        }
+        connection = duckdb.connect(config.database, config=settings)
+        try:
+            _hold(connection, config.database, folder)
+        except BaseException:
+            connection.close()
+            raise
+    return connection
+
+
+def _held_folder() -> str:
+    """Return the folder each held MotherDuck connection of this process spills into, creating it once.
+
+    MotherDuck's extension keeps a database open for 15 minutes after its
+    last connection closes, and DuckDB opens no connection to an open
+    database with other settings. So the folder is one for the process, not
+    one for each `sandboxed` block, and it is removed as the process exits.
+    The caller holds `_HOLDING`.
+    """
+    if not _HELD_FOLDERS:
+        # DuckDB matches a folder it allows as resolved text, so the folder is resolved here.
+        folder = os.path.realpath(tempfile.mkdtemp(prefix=_SPILL_PREFIX))
+        atexit.register(shutil.rmtree, folder, ignore_errors=True)
+        _HELD_FOLDERS.append(folder)
+    return _HELD_FOLDERS[0]
+
+
+def _hold(connection: Any, database: str, folder: str) -> None:
+    """Keep an open MotherDuck connection off this machine's files, unless its database is held already.
+
+    The database may be one an earlier connection of this process held,
+    which MotherDuck's extension kept open. Its configuration is then
+    locked, and every statement of the hold would fail, so the settings are
+    read first. They are read again after the hold, and never assumed:
+    DuckDB installs MotherDuck's extension as the connection opens, at the
+    version its repository serves that day.
+
+    Raises:
+        ConnectorError: If the connection is not held once the hold has run.
+    """
+    if _is_held(connection, folder):
+        return
+    for statement in compile_motherduck_hold():
+        connection.execute(statement)
+    if not _is_held(connection, folder):
+        raise ConnectorError(_NOT_HELD.format(database=database))
+
+
+def _is_held(connection: Any, folder: str) -> bool:
+    """Say whether a MotherDuck connection reaches no file on this machine but in the process's own folder.
+
+    DuckDB's own settings are what hold a statement: with external access
+    off, it reads, writes, and attaches no file outside the folders it
+    allows, and loads no extension, and a locked configuration cannot turn
+    access back on. SaaS mode allows the folder of stored secrets, and
+    DuckDB may allow the one it spills into. Both lie under `folder`, which
+    holds the spills of this process's held connections and nothing else.
+    A held connection also reads in UTC, which the hold sets for its
+    database before the lock.
+
+    Args:
+        connection (Any): The open connection.
+        folder (str): The folder the process created, resolved.
+
+    Returns:
+        bool: True when external access is off, the configuration is locked,
+            no folder outside `folder` is allowed, and the time zone is UTC.
+    """
+    external, locked, allowed, zone = connection.execute(compile_duckdb_access_check()).fetchone()
+    return (
+        external is False
+        and locked is True
+        and all(Path(os.path.realpath(each)).is_relative_to(folder) for each in allowed)
+        and zone == "UTC"
+    )
 
 
 def _close(connection: Any, spill: str | None) -> None:
@@ -729,24 +882,41 @@ def _read(connection: Any, statement: str, subject: str) -> pl.DataFrame:
 
     A statement whose last part returns no result, such as SET, or does not
     read, such as INSERT, is refused before it runs.
+
+    Inside `sandboxed`, every part must be a SELECT, as DuckDB's parser names
+    it, or nothing runs. The file opens read-only and the configuration is
+    locked, but neither stops a statement that writes a file of its own under
+    the folders the connection reads from: COPY and EXPORT DATABASE write
+    one, EXPLAIN ANALYZE runs the statement it explains, and CALL reaches
+    functions such as `enable_logging`, which writes its log to a folder. A
+    PIVOT with no IN list expands into a CREATE and a SELECT, so it is
+    refused there too.
     """
     no_result = ConnectorError(
         "The configured query returned no rows to compare. Write a statement that "
         "returns rows, such as a SELECT."
     )
     parsed_statements = duckdb.extract_statements(statement)
+    if _sandbox.get() is not None:
+        for parsed_statement in parsed_statements:
+            if parsed_statement.type != duckdb.StatementType.SELECT:
+                raise ConnectorError(
+                    f"The configured query holds {_a(parsed_statement.type.name)} statement, "
+                    "and this server runs only SELECT statements. Any other kind can write a "
+                    "file under the folders the server reads from, as COPY does. Write the "
+                    "query as SELECT statements alone, with the IN list of a PIVOT written "
+                    "out, or run the configuration with veridelta run."
+                )
     if parsed_statements:
         last_statement = parsed_statements[-1]
         expected_result_types = list(last_statement.expected_result_type)
         if expected_result_types == [duckdb.ExpectedResultType.NOTHING]:
             raise no_result
         if not _reads_rows(last_statement):
-            kind_name = last_statement.type.name
-            article = "an" if kind_name[:1] in "AEIOU" else "a"
             raise ConnectorError(
-                f"The configured query ends with {article} {kind_name} statement, which "
-                "Veridelta does not run: a source is read, never written. Write a query "
-                "whose last statement reads rows, such as a SELECT."
+                f"The configured query ends with {_a(last_statement.type.name)} statement, "
+                "which Veridelta does not run: a source is read, never written. Write a "
+                "query whose last statement reads rows, such as a SELECT."
             )
     relation = connection.sql(statement)
     if relation is None:
@@ -760,6 +930,11 @@ def _read(connection: Any, statement: str, subject: str) -> pl.DataFrame:
                 "Cast it in a view or a 'query', such as to VARCHAR."
             )
     return cast("pl.DataFrame", relation.pl())
+
+
+def _a(kind_name: str) -> str:
+    """Write a statement kind after its article, as in `an INSERT` or `a COPY`."""
+    return f"{'an' if kind_name[:1] in 'AEIOU' else 'a'} {kind_name}"
 
 
 def _reads_rows(parsed_statement: Any) -> bool:

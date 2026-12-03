@@ -114,7 +114,7 @@ write_markdown(result, "reports/summary.md")
 
 ## Markdown summary
 
-`write_markdown` writes the short summary that CI posts to a job summary or a pull request, and `render_markdown` returns it as text. It holds the verdict, the report's sentence on how many rows differ against the `threshold`, a table of counts, a line naming the [run record](#run-record)'s hashes, commit, and CI run, and the drifting columns, up to `report_top_columns_limit`. Column names are written as code, so a name from the data cannot break the table or the page it lands on.
+`write_markdown` writes the short summary that CI posts to a job summary or a pull request, and `render_markdown` returns it as text. It holds the verdict, the report's sentence on how many rows differ against the `threshold`, a table of counts, a line naming the [run record](#run-record)'s hashes, commit, and CI run, and the drifting columns, up to `report_top_columns_limit`. Column names are written as code, so a name from the data cannot break the table or the page it lands on. A control character in a name, such as an escape sequence, is written as its escape, such as `\x1b`, since a CI job can print the summary to its log, where a terminal would act on it.
 
 The summary ends with the same counts as JSON, inside an HTML comment that GitHub and GitLab hide from readers. Its first line names the [run schema](schema/run.schema.json) the JSON follows:
 

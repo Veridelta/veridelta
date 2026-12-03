@@ -1448,6 +1448,10 @@ def _markdown_code(name: str) -> str:
     # Names and values come from the data, and a code span keeps one from opening an HTML
     # comment that can spoof the sticky-comment marker.
     flat = " ".join(name.splitlines())
+    # A CI job can print the summary to its log, as the GitLab template does, where a
+    # terminal acts on a control character. So each is written as its escape, as `repr`
+    # writes it and as the command line prints one.
+    flat = "".join(char if char.isprintable() else repr(char)[1:-1] for char in flat)
     longest = max((len(run) for run in _BACKTICK_RUN.findall(flat)), default=0)
     fence = "`" * (longest + 1)
     pad = " " if flat.startswith("`") or flat.endswith("`") else ""

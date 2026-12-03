@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import uuid
+import warnings
 import zlib
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -74,7 +75,7 @@ from veridelta.connectors.lakehouse import (
     deletion_vector_files,
     delta_log_vectors,
 )
-from veridelta.engine import DiffEngine
+from veridelta.engine import DiffEngine, LoaderFactory
 from veridelta.exceptions import ConfigError, ConnectorError, VerideltaError
 from veridelta.mcp_server import (
     DEFAULT_ROW_CAP,
@@ -102,6 +103,7 @@ from veridelta.models import (
     SnowflakeConfig,
     SourceConfig,
     SourceRef,
+    SourceType,
 )
 from veridelta.outputs import FindingDetail
 
@@ -434,6 +436,60 @@ class TestSettings:
         with pytest.raises(ConfigError, match="--allow-host takes a host name"):
             Settings((tmp_path,), allowed_hosts=(host,))
 
+    def test_it_allows_queries_only_where_row_values_may_come_back(self, tmp_path: Path) -> None:
+        """Ensure no server runs queries without row values, since a query can name a column after one."""
+        with pytest.raises(ConfigError, match="--allow-queries needs --allow-row-values"):
+            Settings((tmp_path,), allow_queries=True)
+
+        assert Settings((tmp_path,), allow_queries=True, allow_row_values=True).allow_queries
+
+    def test_it_names_no_output_folder_by_default_and_resolves_the_one_given(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure a run writes rows nowhere unless a folder is named, and the folder compares resolved."""
+        (tmp_path / "rows").mkdir()
+
+        settings = Settings(
+            (tmp_path,), output_dir=tmp_path / "rows" / ".." / "rows", allow_row_values=True
+        )
+
+        assert Settings((tmp_path,)).output_dir is None
+        assert settings.output_dir == (tmp_path / "rows").resolve()
+
+    @pytest.mark.parametrize(
+        ("root", "output_dir"),
+        [
+            pytest.param("project", "project", id="the-root"),
+            pytest.param("project", "project/rows", id="under-the-root"),
+            pytest.param("project", ".", id="holds-the-root"),
+            pytest.param("project", "rows/../project/rows", id="under-the-root-once-resolved"),
+        ],
+    )
+    def test_it_keeps_the_output_folder_apart_from_the_roots_without_row_values(
+        self, tmp_path: Path, root: str, output_dir: str
+    ) -> None:
+        """Ensure a server without row values writes rows nowhere a tool reads.
+
+        A folder under a root, or one that holds a root, would let a run
+        write the rows that differ where a later call, or the agent's own
+        file tools, read them. With row values the server already writes
+        under its roots, so any folder passes.
+        """
+        (tmp_path / "project" / "rows").mkdir(parents=True)
+        (tmp_path / "rows").mkdir()
+
+        with pytest.raises(ConfigError, match=r"--output-dir names .* Name a folder apart"):
+            Settings((tmp_path / root,), output_dir=tmp_path / output_dir)
+
+        allowed = Settings(
+            (tmp_path / root,), output_dir=tmp_path / output_dir, allow_row_values=True
+        )
+        assert allowed.output_dir == (tmp_path / output_dir).resolve()
+        assert (
+            Settings((tmp_path / root,), output_dir=tmp_path / "rows").output_dir
+            == (tmp_path / "rows").resolve()
+        )
+
 
 class TestResolvePath:
     """Validate the guard that keeps every tool inside the roots."""
@@ -721,10 +777,27 @@ class TestRunConfiguration:
         monkeypatch.chdir(tmp_path)
         _project(tmp_path, "modern_drift.csv", "output_path: out\n")
 
-        report = run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+        report = run_configuration(Settings((tmp_path,), allow_row_values=True), "veridelta.yaml")
 
         assert report["artifacts_written"] is True
         assert any((tmp_path / "out").iterdir())
+
+    def test_it_writes_no_rows_where_row_values_are_not_allowed(
+        self, tmp_path: Path, mocker: MockerFixture
+    ) -> None:
+        """Ensure a run with an `output_path` is refused before it reads, without row values.
+
+        The rows that differ would lie under the roots, where an agent with
+        file tools of its own reads them.
+        """
+        _project(tmp_path, "modern_drift.csv", "output_path: out\n")
+        compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
+
+        with pytest.raises(ConfigError, match="output_path is set, and this server was started"):
+            run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+
+        compare.assert_not_called()
+        assert not (tmp_path / "out").exists()
 
     def test_it_checks_a_relative_output_path_where_it_is_written(
         self,
@@ -743,7 +816,7 @@ class TestRunConfiguration:
         compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
 
         with pytest.raises(ConfigError, match="output_path 'out' is outside"):
-            run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+            run_configuration(Settings((tmp_path,), allow_row_values=True), "veridelta.yaml")
 
         compare.assert_not_called()
 
@@ -761,10 +834,153 @@ class TestRunConfiguration:
         compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
 
         with pytest.raises(ConfigError, match="is outside the folders this server writes to"):
-            run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+            run_configuration(Settings((tmp_path,), allow_row_values=True), "veridelta.yaml")
 
         compare.assert_not_called()
         assert list(outside.iterdir()) == []
+
+    @pytest.mark.parametrize("allow_row_values", [False, True])
+    def test_it_writes_the_rows_that_differ_under_the_output_folder(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        allow_row_values: bool,
+    ) -> None:
+        """Ensure a run writes rows under the folder its operator named, with row values or without.
+
+        The folder lies outside the roots, so no tool reads the rows back,
+        and nothing is written under the root.
+        """
+        monkeypatch.chdir(tmp_path)
+        rows = tmp_path_factory.mktemp("rows")
+        _project(tmp_path, "modern_drift.csv", f"output_path: '{rows / 'run'}'\n")
+        before = sorted(tmp_path.iterdir())
+        settings = Settings((tmp_path,), allow_row_values=allow_row_values, output_dir=rows)
+
+        report = run_configuration(settings, "veridelta.yaml")
+
+        assert report["artifacts_written"] is True
+        assert any((rows / "run").iterdir())
+        assert sorted(tmp_path.iterdir()) == before
+
+    def test_it_writes_rows_only_under_the_output_folder_without_row_values(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: MockerFixture,
+    ) -> None:
+        """Ensure naming an output folder lets no run write rows under a root, without row values."""
+        monkeypatch.chdir(tmp_path)
+        rows = tmp_path_factory.mktemp("rows")
+        _project(tmp_path, "modern_drift.csv", "output_path: out\n")
+        compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
+
+        with pytest.raises(ConfigError) as caught:
+            run_configuration(Settings((tmp_path,), output_dir=rows), "veridelta.yaml")
+
+        assert (
+            f"output_path 'out' is outside the folder this server writes to: {rows.resolve()}."
+            in str(caught.value)
+        )
+        assert "started without --allow-row-values" in str(caught.value)
+        compare.assert_not_called()
+        assert not (tmp_path / "out").exists()
+
+    def test_it_names_each_folder_it_writes_to_when_an_output_path_is_outside_them(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: MockerFixture,
+    ) -> None:
+        """Ensure a server with row values writes under the output folder and the roots, and nowhere else."""
+        monkeypatch.chdir(tmp_path)
+        rows = tmp_path_factory.mktemp("rows")
+        outside = tmp_path_factory.mktemp("outside")
+        _project(tmp_path, "modern_drift.csv", f"output_path: '{outside}'\n")
+        compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
+        settings = Settings((tmp_path,), allow_row_values=True, output_dir=rows)
+
+        with pytest.raises(ConfigError) as caught:
+            run_configuration(settings, "veridelta.yaml")
+
+        assert (
+            f"is outside the folders this server writes to: {rows.resolve()}, {tmp_path.resolve()}."
+            in str(caught.value)
+        )
+        compare.assert_not_called()
+        assert list(outside.iterdir()) == []
+
+    def test_it_expands_no_home_folder_in_an_output_path(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: MockerFixture,
+    ) -> None:
+        """Ensure `~/rows` is checked as the folder named `~` that the writer makes, not as the home folder.
+
+        The writer opens `output_path` with `Path`, which expands no `~`, so
+        the rows would land under the working directory, the first root. A
+        check that expanded it would see the output folder, in the home
+        folder, and let a server without row values write under its root.
+        `Path` and the expansion are asked first.
+        """
+        home = tmp_path_factory.mktemp("home")
+        (home / "rows").mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.chdir(tmp_path)
+        _project(tmp_path, "modern_drift.csv", "output_path: ~/rows/run\n")
+        compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
+        settings = Settings((tmp_path,), output_dir=home / "rows")
+
+        assert Path(os.path.expanduser("~/rows/run")).resolve().is_relative_to(home.resolve())
+        assert Path("~/rows/run").resolve() == tmp_path.resolve() / "~" / "rows" / "run"
+        with pytest.raises(ConfigError, match="output_path '~/rows/run' is outside the folder"):
+            run_configuration(settings, "veridelta.yaml")
+
+        compare.assert_not_called()
+        assert not (tmp_path / "~").exists()
+
+    def test_it_follows_a_link_in_an_output_path_before_it_writes(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: MockerFixture,
+    ) -> None:
+        """Ensure a link under the output folder cannot lead a run's rows back under a root."""
+        monkeypatch.chdir(tmp_path)
+        rows = tmp_path_factory.mktemp("rows")
+        _link_folder(rows / "back", tmp_path)
+        _project(tmp_path, "modern_drift.csv", f"output_path: '{rows / 'back' / 'out'}'\n")
+        compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
+
+        with pytest.raises(ConfigError, match="is outside the folder this server writes to"):
+            run_configuration(Settings((tmp_path,), output_dir=rows), "veridelta.yaml")
+
+        compare.assert_not_called()
+        assert not (tmp_path / "out").exists()
+
+    @pytest.mark.parametrize("path", _ANOTHER_MACHINE)
+    def test_it_resolves_no_output_path_on_another_machine(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture, path: str
+    ) -> None:
+        """Ensure an `output_path` Windows reads as another machine's is refused before it is resolved.
+
+        Resolving it would reach the host it names, and can send the user's
+        credentials there.
+        """
+        settings = Settings((tmp_path,), allow_row_values=True)
+        reached = _as_windows(monkeypatch, mocker)
+
+        with pytest.raises(ConfigError, match="is outside the folders this server writes to"):
+            mcp_server._refuse_rows_written_elsewhere(settings, path)
+
+        assert not _on_another_machine(reached())
 
     def test_it_opens_no_file_outside_the_roots(
         self,
@@ -804,7 +1020,9 @@ class TestRunConfiguration:
         (tmp_path / "a.csv").write_text("id\n1\n")
         _queried(tmp_path, f"SELECT t.id FROM t JOIN read_csv('{tmp_path / 'a.csv'}') USING (id)")
 
-        report = run_configuration(Settings((tmp_path,), allow_queries=True), "veridelta.yaml")
+        report = run_configuration(
+            Settings((tmp_path,), allow_queries=True, allow_row_values=True), "veridelta.yaml"
+        )
 
         assert report["verdict"] == "match"
 
@@ -817,7 +1035,9 @@ class TestRunConfiguration:
         _queried(tmp_path, f"SELECT 1 AS id, content FROM read_text('{secret}')")
 
         with pytest.raises(ConnectorError, match="Permission Error") as refused:
-            run_configuration(Settings((tmp_path,), allow_queries=True), "veridelta.yaml")
+            run_configuration(
+                Settings((tmp_path,), allow_queries=True, allow_row_values=True), "veridelta.yaml"
+            )
 
         assert _SECRET not in str(refused.value)
 
@@ -829,7 +1049,7 @@ class TestRunConfiguration:
         The server cannot see the paths a query names, so DuckDB opens none.
         """
         monkeypatch.setattr(duckdb_connector, "_FOLDERS_HOLD", False)
-        settings = Settings((tmp_path,), allow_queries=True)
+        settings = Settings((tmp_path,), allow_queries=True, allow_row_values=True)
         (tmp_path / "a.csv").write_text("id\n1\n")
         _queried(tmp_path, f"SELECT t.id FROM t JOIN read_csv('{tmp_path / 'a.csv'}') USING (id)")
         _write(
@@ -844,6 +1064,108 @@ class TestRunConfiguration:
         assert report["verdict"] == "match"
         with pytest.raises(ConnectorError, match="File system LocalFileSystem has been disabled"):
             run_configuration(settings, "veridelta.yaml")
+
+    @pytest.mark.parametrize(
+        ("statement", "written"),
+        [
+            pytest.param("COPY (SELECT 'x') TO 'planted.txt'", "planted.txt", id="copy"),
+            pytest.param("EXPORT DATABASE 'dump'", "dump", id="export"),
+            pytest.param(
+                "EXPLAIN ANALYZE COPY (SELECT 'x') TO 'planted.txt'",
+                "planted.txt",
+                id="explain-analyze",
+            ),
+            pytest.param(
+                "CALL enable_logging(storage = 'file', storage_path = 'logs')", "logs", id="call"
+            ),
+        ],
+    )
+    def test_it_lets_an_allowed_query_write_no_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statement: str, written: str
+    ) -> None:
+        """Ensure a query writes no file under the roots, though DuckDB would let it.
+
+        DuckDB is asked first, on a connection held as the server holds one,
+        so a change in what it lets a statement write fails here. The file
+        opens read-only and its configuration is locked, and neither stops
+        such a statement, so the server runs SELECT statements alone.
+        """
+        monkeypatch.setattr(duckdb_connector, "_FOLDERS_HOLD", True)
+        _queried(tmp_path, f"{statement}; SELECT * FROM t")
+        settings = Settings((tmp_path,), allow_queries=True, allow_row_values=True)
+        held = DuckDBConfig(database=str((tmp_path / "warehouse.duckdb").resolve()), table="t")
+        with sandboxed(settings.roots):
+            connection, spill = duckdb_connector._open(held, None)  # pyright: ignore[reportPrivateUsage] - the connection is held as the server holds one
+            try:
+                # As the connector runs it: a statement with a result runs once that is read.
+                relation = connection.sql(statement)
+                if relation is not None:
+                    relation.fetchall()
+            finally:
+                duckdb_connector._close(connection, spill)  # pyright: ignore[reportPrivateUsage] - it removes the folder the connection spills into
+        made = tmp_path / written
+
+        assert made.exists()
+        shutil.rmtree(made) if made.is_dir() else made.unlink()
+        with pytest.raises(ConnectorError, match="this server runs only SELECT statements"):
+            run_configuration(settings, "veridelta.yaml")
+        assert not made.exists()
+
+    def test_it_runs_no_sqlite_query(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, mocker: MockerFixture
+    ) -> None:
+        """Ensure a SQLite side's query never runs, since it can write a file anywhere.
+
+        ConnectorX is asked first: `VACUUM INTO` writes a copy of the database
+        outside the roots, though the read itself fails.
+        """
+        copy = tmp_path_factory.mktemp("outside") / "copy.db"
+        with sqlite3.connect(tmp_path / "app.db") as connection:
+            connection.execute("CREATE TABLE t (id INTEGER)")
+        connection.close()
+        # The percent-encoded path is the form ConnectorX reads on every system.
+        uri = "sqlite://" + quote(str(tmp_path / "app.db"))
+        query = f"VACUUM INTO '{copy.as_posix()}'"
+        body = {
+            "source": {"type": "database", "uri": uri, "query": query},
+            "target": {"path": "b.csv"},
+            "primary_keys": ["id"],
+        }
+        _write(tmp_path, json.dumps(body))
+        compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
+        settings = Settings((tmp_path,), allow_queries=True, allow_row_values=True)
+
+        with pytest.raises(ConfigError, match="The source reads SQLite through a query"):
+            run_configuration(settings, "veridelta.yaml")
+        compare.assert_not_called()
+        assert not copy.exists()
+        with pytest.raises(RuntimeError):
+            pl.read_database_uri(query, uri)
+        assert copy.read_bytes().startswith(b"SQLite format 3")
+
+    def test_it_runs_no_motherduck_query(self, tmp_path: Path, mocker: MockerFixture) -> None:
+        """Ensure a MotherDuck side's query never runs, though each statement is a SELECT.
+
+        The connection opens read-write, and MotherDuck's extension adds
+        table functions a SELECT calls, so SELECT statements alone do not
+        hold a query there to reading.
+        """
+        _write(
+            tmp_path,
+            "source:\n  type: duckdb\n  database: md:sales\n  motherduck_token: a-token\n"
+            "  query: SELECT * FROM md_drop_database('sales')\n"
+            "target:\n  path: b.csv\nprimary_keys: [id]\n",
+        )
+        compare = mocker.patch("veridelta.mcp_server.DiffEngine.run_from_configs")
+        settings = Settings((tmp_path,), allow_queries=True, allow_row_values=True)
+
+        with pytest.raises(
+            ConfigError,
+            match=r"The source reads MotherDuck through a query.*opens read-write.*md_drop_database",
+        ):
+            run_configuration(settings, "veridelta.yaml")
+
+        compare.assert_not_called()
 
     def test_it_fails_on_a_configuration_that_cannot_run(self, tmp_path: Path) -> None:
         """Ensure a broken file stops the run, as `run` exits 3, instead of becoming a finding."""
@@ -1651,7 +1973,7 @@ class TestCheckDataPaths:
 
         with pytest.raises(ConfigError, match="reads only one that starts with sqlite://"):
             check_data_paths(
-                Settings((tmp_path,), allow_queries=True),
+                Settings((tmp_path,), allow_queries=True, allow_row_values=True),
                 SourceConfig(path=str(tmp_path / "a.csv")),
                 side,
             )
@@ -2478,6 +2800,100 @@ class TestCheckDataPaths:
         assert opened.len() > 0
         assert all(Path(file).resolve().is_relative_to(tmp_path.resolve()) for file in opened)
 
+    @staticmethod
+    def _folder_with_a_link_out(root: Path, outside: Path, link: str) -> None:
+        """Put a link under a folder of the root: to a file outside it, or to a folder outside it.
+
+        A link whose name has a suffix leads to `secret.csv`, and any other to
+        the folder `dir`, which holds `data.csv`. The folder also holds `a.csv`,
+        a file of its own.
+        """
+        (outside / "dir").mkdir()
+        (outside / "dir" / "data.csv").write_text(f"id,note\n1,{_SECRET}\n")
+        (outside / "secret.csv").write_text(f"id,note\n2,{_SECRET}\n")
+        at = root / link
+        at.parent.mkdir(parents=True, exist_ok=True)
+        (root / Path(link).parts[0] / "a.csv").write_text("id,note\n3,inside\n")
+        if at.suffix:
+            at.symlink_to(outside / "secret.csv")
+        else:
+            at.symlink_to(outside / "dir", target_is_directory=True)
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="A link on Windows needs a privilege a runner may lack."
+    )
+    @pytest.mark.parametrize(
+        ("link", "path", "options"),
+        [
+            pytest.param("data/link.csv", "data", {}, id="link-to-a-file"),
+            pytest.param("data/link.csv", "data/", {}, id="folder-with-a-separator"),
+            pytest.param("data/.link.csv", "data", {}, id="hidden-link"),
+            pytest.param("data/2026/link.csv", "data", {}, id="link-in-a-folder-below"),
+            pytest.param("data/sub", "data", {}, id="link-to-a-folder"),
+            pytest.param("data/link.csv", "{uri}/data/", {}, id="file-uri"),
+            pytest.param("da[t]a/link.csv", "da[t]a", {"glob": False}, id="name-with-a-class"),
+        ],
+    )
+    def test_it_refuses_each_folder_polars_reads_out_through(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        link: str,
+        path: str,
+        options: dict[str, Any],
+    ) -> None:
+        """Ensure the check refuses each folder that the installed Polars reads out of a root.
+
+        Polars reads a folder as every file under it, through each link there,
+        to a file or to a folder. Polars is asked first, so a change in how it
+        reads a folder fails here.
+        """
+        self._folder_with_a_link_out(tmp_path, tmp_path_factory.mktemp("outside"), link)
+        location = path.format(uri=tmp_path.as_uri())
+        read = pl.scan_csv(location, **options).collect()
+
+        assert _SECRET in read["note"].to_list()
+        with pytest.raises(ConfigError, match="is a folder, and a link under it leads outside"):
+            check_data_paths(
+                Settings((tmp_path,)), SourceConfig(path=location, options=options), _snowflake()
+            )
+
+    @pytest.mark.parametrize("linked", [False, True], ids=["no-link", "link-inside"])
+    def test_it_accepts_a_folder_whose_entries_are_under_a_root(
+        self, tmp_path: Path, linked: bool
+    ) -> None:
+        """Ensure a folder passes when every entry under it, a link's included, resolves under a root.
+
+        Polars then reads it, and opens nothing outside the root.
+        """
+        (tmp_path / "data" / "2026").mkdir(parents=True)
+        (tmp_path / "data" / "2026" / "a.csv").write_text("id\n1\n")
+        (tmp_path / "data" / ".b.csv").write_text("id\n2\n")
+        if linked:
+            _link_folder(tmp_path / "data" / "latest", tmp_path / "data" / "2026")
+
+        check_data_paths(Settings((tmp_path,)), SourceConfig(path="data"), _snowflake())
+
+        opened = pl.scan_csv("data", include_file_paths="file").collect()["file"]
+        assert opened.len() > 0
+        assert all(Path(file).resolve().is_relative_to(tmp_path.resolve()) for file in opened)
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="A link on Windows needs a privilege a runner may lack."
+    )
+    def test_it_reads_nothing_under_a_folder_that_a_pattern_matches(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        """Ensure only a folder named as written is walked, since Polars reads none a pattern matches.
+
+        Polars is asked first, so a change in what it reads for such a match fails here.
+        """
+        self._folder_with_a_link_out(tmp_path, tmp_path_factory.mktemp("outside"), "data/link.csv")
+
+        with pytest.raises(pl.exceptions.ComputeError, match="expanded paths were empty"):
+            pl.scan_csv("da*").collect()
+        check_data_paths(Settings((tmp_path,)), SourceConfig(path="da*"), _snowflake())
+
     @pytest.mark.parametrize(
         "side",
         [
@@ -2913,6 +3329,26 @@ class TestLakehouseFiles:
         for version in (0, None):
             target = DeltaLakeConfig(table_uri="events", version=version)
             check_data_paths(settings, SourceConfig(path="a.csv"), target)
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="A link on Windows needs a privilege a runner may lack."
+    )
+    def test_it_walks_no_table_folder_for_links(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        """Ensure a link out of a table's folder that its log never names is no refusal.
+
+        A table's reader opens the files its log names, which the listing checks,
+        where a file side's reader opens every file under a folder.
+        """
+        _ROW.write_delta(tmp_path / "events")
+        notes = tmp_path_factory.mktemp("outside") / "notes.txt"
+        notes.write_text(_SECRET)
+        (tmp_path / "events" / "notes.txt").symlink_to(notes)
+
+        check_data_paths(
+            Settings((tmp_path,)), SourceConfig(path="a.csv"), DeltaLakeConfig(table_uri="events")
+        )
 
     @pytest.mark.skipif(
         sys.platform == "win32", reason="A link on Windows needs a privilege a runner may lack."
@@ -9699,6 +10135,640 @@ class TestSuggest:
         suggest_rules.assert_not_called()
 
 
+_ROW_WRITERS: dict[str, Callable[[pl.DataFrame, Path], object]] = {
+    "csv": lambda frame, path: frame.write_csv(path),
+    "parquet": lambda frame, path: frame.write_parquet(path),
+    "json": lambda frame, path: frame.write_json(path),
+    "ndjson": lambda frame, path: frame.write_ndjson(path),
+    "arrow": lambda frame, path: frame.write_ipc(path),
+    "avro": lambda frame, path: frame.write_avro(path),
+    "excel": lambda frame, path: frame.write_excel(path, table_name="rows"),
+}
+"""How to write a file of each format a file side reads, by the format's name."""
+
+_ROW_SUFFIXES = {"arrow": "arrow", "excel": "xlsx"}
+"""The suffix of each format whose name is not its suffix."""
+
+_OPTION_PROBES: dict[str, list[object]] = {
+    "glob": [True, False],
+    "hidden_file_prefix": ["_"],
+    "hive_partitioning": [True, False],
+    "try_parse_hive_dates": [True, False],
+    "storage_options": [{}],
+    "sheet_id": [1],
+    "sheet_name": ["Sheet1"],
+    "table_name": ["rows"],
+    "drop_empty_rows": [True, False],
+    "drop_empty_cols": [True, False],
+    "has_header": [True, False],
+    "separator": [",", ";", "\t", "|", " ", "1", "i", "\n", "\r", '"'],
+    "encoding": ["utf8", "utf8-lossy"],
+    "new_columns": [["a", "b"]],
+    "row_index_name": ["row"],
+    "row_index_offset": [5],
+    "include_file_paths": ["file"],
+    "columns": [["id"], [0]],
+    "n_rows": [0, 1],
+    "skip_rows_after_header": [1, 5],
+    "null_values": ["id", ["id", "name"], {"name": "x"}],
+    "empty_string_is_null": [True, False],
+    "missing_utf8_is_empty_string": [True, False],
+    "ignore_errors": [True],
+    "truncate_ragged_lines": [True],
+    "raise_if_empty": [False],
+    "decimal_comma": [True],
+    "try_parse_dates": [True],
+    "infer_schema": [False],
+    "infer_schema_files": [1],
+    "infer_schema_length": [1, None],
+    "missing_columns": ["insert", "raise"],
+    "extra_columns": ["ignore", "raise"],
+    "allow_missing_columns": [True],
+    "batch_size": [1],
+    "cache": [False],
+    "file_cache_ttl": [1],
+    "low_memory": [True],
+    "memory_map": [False],
+    "parallel": ["none", "auto"],
+    "rechunk": [True],
+    "retries": [0],
+    "use_statistics": [False],
+}
+"""Values to ask the installed Polars about, for each reader option a server passes on.
+
+Each is one YAML can write. A reader that takes no such option, or not that
+value, refuses it, and the probe moves on."""
+
+_OPTIONS_A_POLARS_LACKS = {
+    1: {"empty_string_is_null", "infer_schema_files"},
+    2: {
+        "allow_missing_columns",
+        "file_cache_ttl",
+        "memory_map",
+        "missing_utf8_is_empty_string",
+        "rechunk",
+        "retries",
+    },
+}
+"""The reader options in `_OPTION_PROBES` that no reader of a Polars major version takes, by that version."""
+
+_ROWS_AS_NAMES: list[Any] = [
+    pytest.param("a.csv", {"skip_rows": 1}, "skip_rows", id="skip-rows"),
+    pytest.param("a.csv", {"skip_lines": 1}, "skip_lines", id="skip-lines"),
+    pytest.param("a.csv", {"comment_prefix": "id"}, "comment_prefix", id="comment-prefix"),
+    pytest.param("a.csv", {"eol_char": "\r"}, "eol_char", id="line-ending"),
+    pytest.param("a.csv", {"quote_char": "i"}, "quote_char", id="quote"),
+    pytest.param("a.xlsx", {"read_options": {"header_row": 1}}, "read_options", id="header-row"),
+]
+"""A file, reader options that make its second row its column names, and the option refused."""
+
+
+def _rows(folder: Path, name: str) -> None:
+    """Write a file of two rows under a header, whose first row holds `_CANARY`."""
+    frame = pl.DataFrame({"id": [1, 2], "name": [_CANARY, "other"]})
+    kind = {"xlsx": "excel", "arrow": "arrow"}.get(name.rsplit(".", 1)[-1], name.rsplit(".", 1)[-1])
+    if kind == "excel":
+        pytest.importorskip("xlsxwriter")
+    _ROW_WRITERS.get(kind, _ROW_WRITERS["csv"])(frame, folder / name)
+
+
+def _reading_rows(folder: Path, name: str, options: Mapping[str, object], kind: str = "") -> Path:
+    """Write a configuration whose source reads a file with reader options, as JSON, which YAML reads."""
+    source: dict[str, object] = {"path": name, "options": dict(options)}
+    if kind:
+        source["format"] = kind
+    (folder / "b.csv").write_text("id,name\n1,x\n")
+    body = {"source": source, "target": {"path": "b.csv"}, "primary_keys": ["id"]}
+    return _write(folder, json.dumps(body))
+
+
+def _names(side: SourceConfig) -> list[str] | None:
+    """Return the column names the installed Polars reads for a side, or None when it refuses it.
+
+    A warning counts as no refusal, since this suite turns one into an error.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            return DiffEngine.read_schema(side).names()
+        except (Exception, PanicException):
+            return None
+
+
+def _reads_rows(side: SourceConfig) -> bool:
+    """Say whether the installed Polars reads a side's first rows, with any warning left aside."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            LoaderFactory.load(side).head(5).collect()
+        except (Exception, PanicException):
+            return False
+    return True
+
+
+class TestRowsAsNames:
+    """Validate that a server without row values returns no row as a side's column names."""
+
+    _TOOLS: tuple[tuple[str, dict[str, Any]], ...] = (
+        ("validate_config", {"path": "veridelta.yaml", "schemas": True}),
+        ("run_comparison", {"path": "veridelta.yaml"}),
+        ("describe_schema", {"path": "veridelta.yaml", "side": "source"}),
+    )
+    """Each tool that returns column names on a server started without `--allow-row-values`."""
+
+    @pytest.mark.parametrize(("name", "options", "option"), _ROWS_AS_NAMES)
+    def test_it_refuses_each_option_polars_reads_a_row_as_names_with(
+        self, tmp_path: Path, name: str, options: dict[str, object], option: str
+    ) -> None:
+        """Ensure no tool passes on a reader option that makes a row of the file its header.
+
+        Polars is asked first, so a change in what an option does fails here.
+        """
+        _rows(tmp_path, name)
+        _reading_rows(tmp_path, name, options)
+        read = DiffEngine.read_schema(SourceConfig(path=name, options=options)).names()
+
+        assert any(_CANARY in column for column in read)
+        for tool, arguments in self._TOOLS:
+            result = _call(Settings((tmp_path,)), arguments, tool=tool)
+
+            assert result.is_error is True, tool
+            assert f"ConfigError: The source reader option '{option}'" in _text(result), tool
+            assert _CANARY not in _text(result), tool
+
+    @pytest.mark.parametrize(("name", "options", "option"), _ROWS_AS_NAMES)
+    def test_it_passes_such_an_option_on_where_rows_may_come_back(
+        self, tmp_path: Path, name: str, options: dict[str, object], option: str
+    ) -> None:
+        """Ensure a server started with `--allow-row-values` reads a file with any reader option."""
+        _rows(tmp_path, name)
+        _reading_rows(tmp_path, name, options)
+
+        report = describe_side(
+            Settings((tmp_path,), allow_row_values=True), "veridelta.yaml", "source"
+        )
+
+        assert any(_CANARY in column for column in report["columns"]), option
+
+    @pytest.mark.parametrize(
+        ("name", "path"),
+        [
+            pytest.param("rows.ndjson", "rows.ndjson", id="json-lines"),
+            pytest.param("rows.json", "rows.json", id="json"),
+            pytest.param("rows.txt", "rows.txt", id="suffix-of-no-format"),
+            pytest.param("rows", "rows", id="no-suffix"),
+            pytest.param("rows.json", "rows.jso[n]", id="pattern-in-the-suffix"),
+            pytest.param("rows.json", "rows.*", id="pattern-for-the-suffix"),
+            pytest.param("data/rows.json", "data", id="folder"),
+            pytest.param("data.csv/rows.json", "data.csv", id="folder-named-as-a-csv-file"),
+            pytest.param("rows.json", "rows.json#.csv", id="suffix-after-a-fragment"),
+            pytest.param("out.csvx/rows.json", "out.csv?/rows.json", id="pattern-after-the-suffix"),
+            pytest.param("x.csv#/rows.json", "x.csv#/../x.csv#/rows.json", id="climb-after-it"),
+        ],
+    )
+    def test_it_reads_as_csv_only_a_path_that_ends_so(
+        self, tmp_path: Path, name: str, path: str
+    ) -> None:
+        """Ensure no tool reads as CSV a folder, or a path that does not end in `.csv`, pattern or not.
+
+        The CSV reader takes the first line of any text as names, so a row of a
+        JSON file would come back. Polars is asked first, where it reads the path.
+        """
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(json.dumps({"id": 1, "name": _CANARY}) + "\n")
+        _reading_rows(tmp_path, path, {}, "csv")
+        read = _names(SourceConfig(path=path, format="csv"))
+
+        assert read is None or any(_CANARY in column for column in read)
+        assert read is not None or path == "rows.json#.csv"
+        for tool, arguments in self._TOOLS:
+            result = _call(Settings((tmp_path,)), arguments, tool=tool)
+
+            assert result.is_error is True, tool
+            assert "ConfigError: The source path is a folder, or does not end" in _text(result), (
+                tool
+            )
+            assert _CANARY not in _text(result), tool
+
+    @pytest.mark.parametrize("path", ["a.csv", "A.CSV", "*.csv", "data/**/*.csv"])
+    def test_it_reads_as_csv_a_path_that_ends_so(self, tmp_path: Path, path: str) -> None:
+        """Ensure a CSV path, or a pattern for one, in any case of its suffix, still reads."""
+        (tmp_path / "data" / "2026").mkdir(parents=True)
+        for name in ("a.csv", "A.CSV", "data/2026/a.csv"):
+            (tmp_path / name).write_text("id,name\n1,x\n")
+        _reading_rows(tmp_path, path, {"separator": ","})
+
+        report = describe_side(Settings((tmp_path,)), "veridelta.yaml", "source")
+
+        assert list(report["columns"]) == ["id", "name"]
+
+    @pytest.mark.parametrize(
+        ("url", "refused"),
+        [
+            pytest.param("https://lake.example/rows.json?x=.csv", True, id="suffix-in-a-query"),
+            pytest.param("https://lake.example/rows.json#.csv", True, id="suffix-in-a-fragment"),
+            pytest.param("https://lake.example/rows.csv?version=3", True, id="query-after-it"),
+            pytest.param("https://lake.example/rows.csv", False, id="csv"),
+        ],
+    )
+    def test_it_reads_a_url_as_csv_only_when_its_path_ends_so(
+        self, tmp_path: Path, mocker: MockerFixture, url: str, refused: bool
+    ) -> None:
+        """Ensure a URL's query or fragment cannot stand in for the suffix of the file it names."""
+        _reading_rows(tmp_path, url, {}, "csv")
+        read_schema = mocker.patch("veridelta.mcp_server.DiffEngine.read_schema")
+        read_schema.return_value = pl.Schema({"id": pl.Int64})
+        settings = Settings((tmp_path,), allowed_hosts=("lake.example",))
+
+        if refused:
+            with pytest.raises(ConfigError, match="The source path is a folder, or does not end"):
+                describe_side(settings, "veridelta.yaml", "source")
+            read_schema.assert_not_called()
+        else:
+            assert describe_side(settings, "veridelta.yaml", "source")["columns"] == {"id": "Int64"}
+
+    def test_it_returns_no_row_a_run_wrote_to_a_folder_named_as_a_csv_file(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure a run's own files give no row back through a folder a CSV path could name.
+
+        A run writes the rows that differ as JSON Lines if asked, whose first
+        line is a row, and Polars reads every file under a folder. A server
+        without row values writes no such file, and refuses the folder one
+        with them wrote. Polars is asked what it reads there.
+        """
+        _rows(tmp_path, "a.csv")
+        (tmp_path / "b.csv").write_text("id,name\n2,other\n")
+        _write(
+            tmp_path,
+            "source:\n  path: a.csv\ntarget:\n  path: b.csv\nprimary_keys: [id]\n"
+            "output_path: out.csv\noutput_format: ndjson\n",
+        )
+        settings = Settings((tmp_path,))
+
+        with pytest.raises(ConfigError, match="output_path is set"):
+            run_configuration(settings, "veridelta.yaml")
+        written = run_configuration(Settings((tmp_path,), allow_row_values=True), "veridelta.yaml")
+        read = _names(SourceConfig(path="out.csv"))
+        _reading_rows(tmp_path, "out.csv", {})
+
+        assert written["artifacts_written"] is True
+        assert read is not None
+        assert any(_CANARY in column for column in read)
+        for tool, arguments in self._TOOLS:
+            result = _call(settings, arguments, tool=tool)
+
+            assert result.is_error is True, tool
+            assert "ConfigError: The source path is a folder" in _text(result), tool
+            assert _CANARY not in _text(result), tool
+
+    def test_it_reads_a_file_of_another_format_at_any_path(self, tmp_path: Path) -> None:
+        """Ensure only the CSV reader is held to a suffix, since the others read no text as names."""
+        pl.DataFrame({"id": [1], "name": ["x"]}).write_parquet(tmp_path / "rows")
+        _reading_rows(tmp_path, "rows", {}, "parquet")
+
+        report = describe_side(Settings((tmp_path,)), "veridelta.yaml", "source")
+
+        assert list(report["columns"]) == ["id", "name"]
+
+    def test_it_checks_a_configuration_offline_whatever_its_options(self, tmp_path: Path) -> None:
+        """Ensure a check without `schemas` passes such a file, since it opens no data."""
+        _rows(tmp_path, "a.csv")
+        _reading_rows(tmp_path, "a.csv", {"skip_rows": 1})
+        settings = Settings((tmp_path,))
+
+        offline = check_configuration(settings, "veridelta.yaml")
+        with pytest.raises(ConfigError, match="The source reader option 'skip_rows'"):
+            check_configuration(settings, "veridelta.yaml", schemas=True)
+
+        assert offline["valid"] is True
+
+    def test_it_holds_the_target_to_the_same_rule(self, tmp_path: Path) -> None:
+        """Ensure the target's reader options are checked as the source's are."""
+        _rows(tmp_path, "a.csv")
+        (tmp_path / "b.csv").write_text("id,name\n1,x\n")
+        body = {
+            "source": {"path": "b.csv"},
+            "target": {"path": "a.csv", "options": {"skip_rows": 1}},
+            "primary_keys": ["id"],
+        }
+        _write(tmp_path, json.dumps(body))
+
+        with pytest.raises(ConfigError, match="The target reader option 'skip_rows'"):
+            describe_side(Settings((tmp_path,)), "veridelta.yaml", "target")
+
+    def test_it_asks_polars_about_each_option_it_passes_on(self, tmp_path: Path) -> None:
+        """Ensure no option a server passes on makes a row of any file its column names.
+
+        Each option is tried with each reader of the installed Polars, on a file
+        whose first row holds `_CANARY`. An option joins `_NO_ROW_OPTIONS` with
+        values here, and every option but those the installed Polars lacks is
+        one some reader takes, so no probe passes by asking nothing.
+        """
+        taken: set[str] = set()
+        for kind in get_args(SourceType):
+            name = f"a.{_ROW_SUFFIXES.get(kind, kind)}"
+            _rows(tmp_path, name)
+            for option, values in _OPTION_PROBES.items():
+                for value in values:
+                    read = _names(SourceConfig(path=name, format=kind, options={option: value}))
+                    if read is not None:
+                        taken.add(option)
+                        assert not any(_CANARY in column for column in read), (kind, option)
+
+        lacking = _OPTIONS_A_POLARS_LACKS[Version(pl.__version__).major]
+        assert set(_OPTION_PROBES) == mcp_server._NO_ROW_OPTIONS
+        assert taken == mcp_server._NO_ROW_OPTIONS - lacking
+
+    def test_it_passes_on_each_option_it_knows(self, tmp_path: Path) -> None:
+        """Ensure a server without row values reads a CSV with each option the reader takes.
+
+        A separator that splits a name can leave one that may be a value, which
+        the server refuses to return, so each option reads under one value at least.
+        """
+        _rows(tmp_path, "a.csv")
+        settings = Settings((tmp_path,))
+        taken: set[str] = set()
+        read: set[str] = set()
+        refusals: list[str] = []
+
+        for option, values in _OPTION_PROBES.items():
+            for value in values:
+                # A value under which the reader reads no names, or no rows, returns none of either.
+                side = SourceConfig(path="a.csv", options={option: value})
+                if _names(side) is None or not _reads_rows(side):
+                    continue
+                taken.add(option)
+                _reading_rows(tmp_path, "a.csv", {option: value})
+                # Polars 1.x warns that it no longer keeps a file cache, and still reads the file.
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    try:
+                        report = describe_side(settings, "veridelta.yaml", "source")
+                    except ConfigError as refused:
+                        refusals.append(str(refused))
+                        continue
+                read.add(option)
+
+                assert not any(_CANARY in column for column in report["columns"]), option
+
+        assert read == taken
+        assert all("may hold a row of its data" in refusal for refusal in refusals)
+
+
+_LONG_NAME = "n" * 129
+"""A name one character longer than a server without row values returns from a file."""
+
+_NOT_A_NAMES = "holds more than 128 characters, or one other than a letter, a digit, a space"
+"""How a tool refuses a name with a character no name is written with."""
+
+_ROWS_WHERE_NAMES_SHOULD_BE: list[Any] = [
+    pytest.param("a.csv", f"1,{_CANARY}\n2,other\n", "name 1 is empty, or does not", id="number"),
+    pytest.param(
+        "a.csv", f"2026-01-31,{_CANARY}\n2026-02-01,other\n", "name 1 is empty, or does", id="date"
+    ),
+    pytest.param("a.csv", f",{_CANARY}\n,other\n", "name 1 is empty, or does not", id="empty"),
+    pytest.param(
+        "a.csv",
+        f"x,{_CANARY}@example.com\ny,other@example.com\n",
+        f"name 2 {_NOT_A_NAMES}",
+        id="address",
+    ),
+    pytest.param(
+        "a.csv", f"x,{_CANARY}\ty\nz,w\n", f"name 2 {_NOT_A_NAMES}", id="control-character"
+    ),
+    pytest.param("a.csv", f"x,{_LONG_NAME}{_CANARY}\ny,z\n", f"name 2 {_NOT_A_NAMES}", id="long"),
+    pytest.param(
+        "a.csv",
+        f"Ada Lovelace;{_CANARY}\nAlan Turing;other\n",
+        f"name 1 {_NOT_A_NAMES}",
+        id="row-the-reader-did-not-split",
+    ),
+    pytest.param(
+        "a.csv",
+        f"x,Ada {_CANARY}\ny,z\n",
+        "name 2 holds a word that starts with a digit",
+        id="number-inside",
+    ),
+    pytest.param("a.csv", f"M,M,{_CANARY}\nF,F,other\n", "name 2 repeats another", id="repeat"),
+    pytest.param("a.csv", f"TRUE,{_CANARY}\nfalse,other\n", "name 1 reads as a boolean", id="word"),
+    pytest.param("a.csv", f"N/A,{_CANARY}\nx,other\n", "name 1 reads as a boolean", id="missing"),
+    pytest.param(
+        "a.csv",
+        f"Active,{_CANARY}\nclosed,x\n active ,y\n",
+        "name 1 is also a value among the first 100 rows",
+        id="value-below",
+    ),
+    pytest.param(
+        "a.json",
+        json.dumps([{"id": 1, f"{_CANARY}@example.com": 2}]),
+        f"name 2 {_NOT_A_NAMES}",
+        id="json-key",
+    ),
+    pytest.param(
+        "a.json",
+        json.dumps([{"id": 1, "who": {"ok": 1, "deep": [{f"1-{_CANARY}": 2}]}}]),
+        "name 2 holds a key that is empty, or does not start with a letter",
+        id="json-key-inside",
+    ),
+    pytest.param(
+        "a.ndjson", json.dumps({"id": 1, f"9{_CANARY}": 2}) + "\n", "name 2 is empty", id="lines"
+    ),
+]
+"""A file whose first row, or whose keys, hold a value, and how a tool refuses to name its columns."""
+
+
+class TestNamesThatMayBeRows:
+    """Validate that a server without row values returns no name of a file that could be a row."""
+
+    @pytest.mark.parametrize(("name", "text", "doubt"), _ROWS_WHERE_NAMES_SHOULD_BE)
+    def test_it_names_no_column_of_a_file_whose_names_may_be_a_row(
+        self, tmp_path: Path, name: str, text: str, doubt: str
+    ) -> None:
+        """Ensure no tool returns a file's first row, or its keys, where one could be a value.
+
+        The reader is asked first, so the row would have come back as names.
+        The refusal names a column by its place, never by its text.
+        """
+        (tmp_path / name).write_text(text)
+        _reading_rows(tmp_path, name, {})
+        read = DiffEngine.read_schema(SourceConfig(path=name))
+        settings = Settings((tmp_path,))
+
+        assert _CANARY in str(read)
+        for tool, arguments in TestRowsAsNames._TOOLS:
+            result = _call(settings, arguments, tool=tool)
+
+            assert "may hold a row of its data where its column names should be" in _text(result)
+            assert doubt in _text(result), tool
+            assert _CANARY not in _text(result), tool
+            assert result.is_error is (tool != "validate_config"), tool
+
+    @pytest.mark.parametrize(
+        ("text", "options", "doubt"),
+        [
+            pytest.param(
+                f"Ada Lovelace,{_CANARY}\nAlan Turing,other\n",
+                {"separator": "~"},
+                f"name 1 {_NOT_A_NAMES}",
+                id="separator-the-file-lacks",
+            ),
+            pytest.param(
+                f"Active,Ada\nactive,{_CANARY}\n",
+                {"n_rows": 0},
+                "name 1 is also a value among the first 100 rows",
+                id="no-rows-to-look-among",
+            ),
+            pytest.param(
+                f"Active,Ada\nactive,{_CANARY}\n",
+                {"skip_rows_after_header": 1},
+                "name 1 is also a value among the first 100 rows",
+                id="rows-passed-over",
+            ),
+            pytest.param(
+                f"1,Ada\n2,{_CANARY}\n",
+                {"new_columns": ["first", "second"]},
+                "name 1 is empty, or does not start with a letter",
+                id="names-of-the-configurations-own",
+            ),
+        ],
+    )
+    def test_it_names_no_column_however_an_option_reads_the_rows(
+        self, tmp_path: Path, text: str, options: dict[str, object], doubt: str
+    ) -> None:
+        """Ensure no option a server passes on keeps the check from a row.
+
+        A separator the file lacks leaves the first row whole, as one name,
+        which holds the character that separates its fields. An option that
+        chooses the rows read, or renames a column, is left out as the check
+        reads the file. The reader is asked first what each option makes of
+        the names.
+        """
+        (tmp_path / "a.csv").write_text(text)
+        _reading_rows(tmp_path, "a.csv", options)
+        read = DiffEngine.read_schema(SourceConfig(path="a.csv", options=options))
+        settings = Settings((tmp_path,))
+
+        assert any(name.startswith(("Ada", "Active", "first")) for name in read.names())
+        with pytest.raises(ConfigError, match=re.escape(doubt)) as refused:
+            describe_side(settings, "veridelta.yaml", "source")
+        assert _CANARY not in str(refused.value)
+
+    def test_it_names_no_column_of_a_sheet_however_its_columns_are_chosen(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure `columns` cannot leave out the fields that show a sheet's first row to be one.
+
+        The reader is asked first: with the number left out, the row's text
+        comes back as two names that could each be a name.
+        """
+        pytest.importorskip("xlsxwriter")
+        frame = pl.DataFrame({"a": [1, 2], "b": ["Ada", "Alan"], "c": [_SECRET, "other"]})
+        frame.write_excel(tmp_path / "a.xlsx", include_header=False)
+        options = {"columns": [1, 2]}
+        _reading_rows(tmp_path, "a.xlsx", options)
+        read = DiffEngine.read_schema(SourceConfig(path="a.xlsx", options=options))
+
+        assert read.names() == ["Ada", _SECRET]
+        with pytest.raises(ConfigError, match="name 1 is empty, or does not start") as refused:
+            describe_side(Settings((tmp_path,)), "veridelta.yaml", "source")
+        assert _SECRET not in str(refused.value)
+
+    def test_it_names_no_column_of_a_sheet_with_no_header_row(self, tmp_path: Path) -> None:
+        """Ensure a sheet whose first row is data is refused, as a CSV file's first line is."""
+        pytest.importorskip("xlsxwriter")
+        frame = pl.DataFrame({"a": [1, 2], "b": [_CANARY, "other"]})
+        frame.write_excel(tmp_path / "a.xlsx", include_header=False)
+        _reading_rows(tmp_path, "a.xlsx", {})
+        settings = Settings((tmp_path,))
+
+        with pytest.raises(ConfigError, match="name 1 is empty, or does not start") as refused:
+            describe_side(settings, "veridelta.yaml", "source")
+        _reading_rows(tmp_path, "a.xlsx", {"has_header": False})
+        report = describe_side(settings, "veridelta.yaml", "source")
+
+        assert _CANARY not in str(refused.value)
+        assert "has_header to false" in str(refused.value)
+        assert _CANARY not in str(report)
+        assert len(report["columns"]) == 2
+
+    @pytest.mark.parametrize(
+        ("options", "columns"),
+        [
+            pytest.param({"has_header": False}, None, id="reader-names-them"),
+            pytest.param(
+                {"has_header": False, "new_columns": ["id", "note"]},
+                ["id", "note"],
+                id="configuration-names-them",
+            ),
+        ],
+    )
+    def test_it_reads_a_file_with_no_header_row_once_told_it_has_none(
+        self, tmp_path: Path, options: dict[str, object], columns: list[str] | None
+    ) -> None:
+        """Ensure `has_header: false` reads such a file, with no name taken from its text."""
+        (tmp_path / "a.csv").write_text(f"1,{_CANARY}\n2,other\n")
+        _reading_rows(tmp_path, "a.csv", options)
+
+        report = describe_side(Settings((tmp_path,)), "veridelta.yaml", "source")
+
+        assert _CANARY not in str(report)
+        assert len(report["columns"]) == 2
+        assert columns is None or list(report["columns"]) == columns
+
+    def test_it_reads_the_names_of_a_file_with_a_header_row(self, tmp_path: Path) -> None:
+        """Ensure names that could be no value pass: of several words, with a digit inside, in any script."""
+        names = ["id", "Order ID", "_q1_sales", "Größe", "address2", "Unit Price (USD)", "E-mail"]
+        (tmp_path / "a.csv").write_text(",".join(names) + "\n1,2,3,4,5,6,open\n", encoding="utf-8")
+        (tmp_path / "a.json").write_text(
+            json.dumps([{"id": 1, "who": {"name": "x", "tags": ["y"]}}])
+        )
+        settings = Settings((tmp_path,))
+        _reading_rows(tmp_path, "a.csv", {})
+        table = describe_side(settings, "veridelta.yaml", "source")
+        _reading_rows(tmp_path, "a.json", {})
+        keyed = describe_side(settings, "veridelta.yaml", "source")
+
+        assert list(table["columns"]) == names
+        assert list(keyed["columns"]) == ["id", "who"]
+
+    def test_it_reads_any_names_where_row_values_may_come_back(self, tmp_path: Path) -> None:
+        """Ensure a server started with `--allow-row-values` returns a file's first line as it is."""
+        (tmp_path / "a.csv").write_text(f"1,{_CANARY}\n2,other\n")
+        _reading_rows(tmp_path, "a.csv", {})
+
+        report = describe_side(
+            Settings((tmp_path,), allow_row_values=True), "veridelta.yaml", "source"
+        )
+
+        assert list(report["columns"]) == ["1", _CANARY]
+
+    def test_it_holds_no_format_to_it_whose_names_are_not_the_files_text(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure a Parquet file's names pass as they are, since its writer declared them."""
+        pl.DataFrame({"2024": [1], "id": [1]}).write_parquet(tmp_path / "a.parquet")
+        _reading_rows(tmp_path, "a.parquet", {})
+
+        report = describe_side(Settings((tmp_path,)), "veridelta.yaml", "source")
+
+        assert list(report["columns"]) == ["2024", "id"]
+
+    def test_it_cannot_tell_a_row_of_unlike_text_from_names(self, tmp_path: Path) -> None:
+        """Ensure the limit of the check stays as the docs state it.
+
+        No reader can tell a header from a row. A first row passes when each
+        field starts with a letter and is no value among the rows under it,
+        as in a file of names alone, so its fields come back as column names.
+        """
+        (tmp_path / "a.csv").write_text("Ada,Lovelace\nAlan,Turing\nGrace,Hopper\n")
+        _reading_rows(tmp_path, "a.csv", {})
+
+        report = describe_side(Settings((tmp_path,)), "veridelta.yaml", "source")
+
+        assert list(report["columns"]) == ["Ada", "Lovelace"]
+
+
 class TestServer:
     """Validate the server as a host sees it, through the SDK's client."""
 
@@ -9898,6 +10968,37 @@ class TestServer:
 
             assert result.is_error is True, tool
             assert "ConfigError: The source path" in _text(result), tool
+            assert _SECRET not in _text(result), tool
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="A link on Windows needs a privilege a runner may lack."
+    )
+    def test_it_never_returns_a_row_through_a_link_under_a_folder(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        """Ensure no tool reads a file outside the roots through a link under a folder it names."""
+        secret = tmp_path_factory.mktemp("outside") / "secret.csv"
+        secret.write_text(f"id,note\n1,{_SECRET}\n")
+        (tmp_path / "data").mkdir()
+        (tmp_path / "data" / "a.csv").write_text("id,note\n2,inside\n")
+        (tmp_path / "data" / "link.csv").symlink_to(secret)
+        (tmp_path / "b.csv").write_text("id,note\n0,none\n")
+        _write(tmp_path, "source:\n  path: data\ntarget:\n  path: b.csv\nprimary_keys: [id]\n")
+        settings = Settings((tmp_path,), allow_row_values=True)
+        calls: list[tuple[str, dict[str, Any]]] = [
+            ("validate_config", {"path": "veridelta.yaml", "schemas": True}),
+            ("run_comparison", {"path": "veridelta.yaml"}),
+            ("describe_schema", {"path": "veridelta.yaml", "side": "source"}),
+            ("read_discrepancies", {"path": "veridelta.yaml", "kind": "removed"}),
+            ("propose_value_maps", {"path": "veridelta.yaml"}),
+            ("suggest_rules", {"path": "veridelta.yaml"}),
+        ]
+
+        for tool, arguments in calls:
+            result = _call(settings, arguments, tool=tool)
+
+            assert result.is_error is True, tool
+            assert "ConfigError: The source path 'data' is a folder" in _text(result), tool
             assert _SECRET not in _text(result), tool
 
     def test_it_fails_the_call_for_a_host_it_does_not_allow(

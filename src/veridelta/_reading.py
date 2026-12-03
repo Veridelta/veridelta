@@ -10,7 +10,9 @@ that names one. `veridelta.engine` re-exports the loaders as public API.
 import logging
 import os
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, ClassVar, Final
 
@@ -44,6 +46,36 @@ logger = logging.getLogger("veridelta.engine")
 
 _FILES_NAMED: Final = 10
 """The most data files a missing file's error names from its folder."""
+
+NamesCheck = Callable[[SourceConfig, pl.LazyFrame], None]
+"""Raises to refuse a file side, given its configuration and the frame its loader returned."""
+
+_names_check: ContextVar[NamesCheck | None] = ContextVar("veridelta_file_names_check", default=None)
+"""What each file side's column names are held to as it loads, or None for no check."""
+
+
+@contextmanager
+def checking_file_names(check: NamesCheck) -> Generator[None]:
+    """Check each file side that `LoaderFactory` loads inside the block, as it loads.
+
+    A file's loader takes its column names from the file: a CSV file's first
+    line, a sheet's first row, or the keys of a JSON file. The check runs on
+    the frame a caller is about to get, before any name of it is returned, so
+    a caller that may not show a value from the data can refuse a file whose
+    names may hold one. The MCP server opens every side inside this block.
+
+    Args:
+        check (NamesCheck): Raises to refuse a side, given its configuration
+            and the frame its loader returned.
+
+    Yields:
+        None: Control, for the loads to run inside the block.
+    """
+    token = _names_check.set(check)
+    try:
+        yield
+    finally:
+        _names_check.reset(token)
 
 
 def _files_beside(path: str) -> str:
@@ -385,8 +417,9 @@ class LoaderFactory:
             ConnectorError: If `config` is a warehouse source, a file is missing
                 or cannot be read, or a lakehouse scan, database read, or DuckDB
                 read fails.
-            ConfigError: If the file format has no loader, or a database
-                `table` names a scheme Veridelta cannot quote for.
+            ConfigError: If the file format has no loader, a database `table`
+                names a scheme Veridelta cannot quote for, or the check that
+                `checking_file_names` set refuses a file's column names.
         """
         reader = _READERS.get(type(config))
         if reader is not None:
@@ -400,6 +433,9 @@ class LoaderFactory:
                 # A scan reads nothing until the comparison runs, where a missing file
                 # would fail unexplained. Reading the schema opens the file now.
                 columns = len(frame.collect_schema())
+                check = _names_check.get()
+                if check is not None:
+                    check(config, frame)
             except FileNotFoundError as exc:
                 raise ConnectorError(
                     f"The {config.format} file '{shown_location(config.path)}' does not exist."

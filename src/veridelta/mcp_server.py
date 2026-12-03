@@ -57,6 +57,7 @@ from pydantic import Field
 
 from veridelta import __version__
 from veridelta._checks import error_from_exception, unset_variable_findings
+from veridelta._reading import checking_file_names
 from veridelta.config import Reference, load_config_with_hook
 from veridelta.connectors.base import (
     mask_secrets,
@@ -89,6 +90,7 @@ from veridelta.engine import (
     DEFAULT_MIN_CONFIDENCE,
     DEFAULT_MIN_SUPPORT,
     DiffEngine,
+    LoaderFactory,
 )
 from veridelta.exceptions import (
     ConfigError,
@@ -109,6 +111,7 @@ from veridelta.models import (
     SnowflakeConfig,
     SourceConfig,
     SourceRef,
+    infer_format,
 )
 from veridelta.outputs import ValidationReport, validation_report
 
@@ -453,6 +456,71 @@ _GLOB_CHARACTERS: Final = frozenset("*?[")
 """Characters that make Polars read a local path as a pattern, which it expands
 into the files it opens."""
 
+_NO_ROW_OPTIONS: Final = frozenset(
+    {
+        # Which files a path names, and where a reader finds them.
+        "glob",
+        "hidden_file_prefix",
+        "hive_partitioning",
+        "try_parse_hive_dates",
+        "storage_options",
+        # Which sheet or table of a workbook is read. Its first row still names its columns.
+        "sheet_id",
+        "sheet_name",
+        "table_name",
+        "drop_empty_rows",
+        "drop_empty_cols",
+        # How a CSV's first line splits into names, or that it holds none.
+        "has_header",
+        "separator",
+        "encoding",
+        # Names the configuration writes out itself.
+        "new_columns",
+        "row_index_name",
+        "row_index_offset",
+        "include_file_paths",
+        # Which rows and columns are read once the names are known, and how a value is typed.
+        "columns",
+        "n_rows",
+        "skip_rows_after_header",
+        "null_values",
+        "empty_string_is_null",
+        "missing_utf8_is_empty_string",
+        "ignore_errors",
+        "truncate_ragged_lines",
+        "raise_if_empty",
+        "decimal_comma",
+        "try_parse_dates",
+        "infer_schema",
+        "infer_schema_files",
+        "infer_schema_length",
+        "missing_columns",
+        "extra_columns",
+        "allow_missing_columns",
+        # How the reader works.
+        "batch_size",
+        "cache",
+        "file_cache_ttl",
+        "low_memory",
+        "memory_map",
+        "parallel",
+        "rechunk",
+        "retries",
+        "use_statistics",
+    }
+)
+"""File reader options that leave a file's column names where its format puts them.
+
+A tool returns column names on any server, and some reader options choose
+which of a file's text becomes one. `skip_rows`, `skip_lines`, and
+`comment_prefix` make a later line of a CSV its header, `eol_char` and
+`quote_char` run the header on across lines, and an Excel reader's
+`read_options` name the header row. So on a server started without
+`--allow-row-values`, a tool passes on only a key in this set, each of which
+the installed Polars is asked about in `tests/unit/test_mcp_server.py`. The
+set holds the names of both Polars 1.x and 2.x. A key outside it is refused,
+so an option a later Polars adds is refused until a test shows it here."""
+
 _MCP_EXTRA = missing_extra("mcp", "veridelta mcp")
 
 _WITHHELD: Final = (
@@ -520,13 +588,18 @@ class Settings:
         allow_row_values (bool): Whether `read_discrepancies`,
             `propose_value_maps`, and `suggest_rules` may return values from the
             data, and a failed call may return a message that Polars, a reader,
-            or a driver wrote. Defaults to False.
+            or a driver wrote. Without it, a file side also sets only the reader
+            options in `_NO_ROW_OPTIONS`, is read as CSV only at a path that
+            ends in `.csv`, and has its columns named only when no name could
+            be a value, so no row comes back as column names. Defaults to False.
         max_rows (int): The most rows, value map entries, or example keys one of
             those calls returns. At least 1. Defaults to 50.
         allow_queries (bool): Whether a tool may run a side's `query`, which
-            runs as written with the configuration's credentials. A DuckDB file
-            still reads other files only from under the roots, and on Windows
-            none at all. Defaults to False.
+            runs as written with the configuration's credentials. It needs
+            `allow_row_values`, since a query can name a column after a value.
+            A DuckDB file's query runs as SELECT statements alone, and still
+            reads other files only from under the roots, and on Windows none
+            at all. A SQLite or MotherDuck query never runs. Defaults to False.
         allowed_hosts (tuple[str, ...]): The hosts a side may connect to, each
             in lowercase, as `allowed_host` checks on creation. A side that names any other host, such as a
             database server, an object store's bucket, or a URL's host, is
@@ -535,6 +608,13 @@ class Settings:
             the server's own credentials, at its own service's hosts. A
             BigQuery side that `BIGQUERY_EMULATOR_HOST` or a Google universe in
             the server's environment moves to another host is refused.
+        output_dir (Path | None): A folder a run may write the rows that
+            differ under, resolved on creation, on a server started with or
+            without `allow_row_values`. Its operator names one that the
+            agent's own tools do not read. Without `allow_row_values` it
+            lies under no root and holds none, so no tool reads those rows
+            back. Defaults to None, where a run writes them only under a
+            root, and only with `allow_row_values`.
     """
 
     roots: tuple[Path, ...]
@@ -542,22 +622,47 @@ class Settings:
     max_rows: int = DEFAULT_ROW_CAP
     allow_queries: bool = False
     allowed_hosts: tuple[str, ...] = ()
+    output_dir: Path | None = None
 
     def __post_init__(self) -> None:
-        """Resolve every root, so a path compares with them as the filesystem does.
+        """Resolve every root and the output folder, so a path compares with them as the filesystem does.
 
         Raises:
-            ConfigError: If no root is given, `max_rows` is below 1, or an
-                allowed host is not a host in lowercase.
+            ConfigError: If no root is given, `max_rows` is below 1, queries
+                are allowed where row values are not, an allowed host is not
+                a host in lowercase, or the output folder lies under a root
+                or holds one where row values are not allowed.
         """
         if not self.roots:
             raise ConfigError("The MCP server needs at least one folder to read from.")
         if self.max_rows < 1:
             raise ConfigError(f"The MCP server's row cap must be at least 1, got {self.max_rows}.")
+        if self.allow_queries and not self.allow_row_values:
+            raise ConfigError(
+                "The MCP server runs a side's query only where a tool may return values from "
+                "the data, so --allow-queries needs --allow-row-values. A query names its own "
+                "columns, so it can name one after a value, and it can count the rows that "
+                "hold a value. Add --allow-row-values, or leave --allow-queries out."
+            )
         object.__setattr__(self, "roots", tuple(Path(root).resolve() for root in self.roots))
         object.__setattr__(
             self, "allowed_hosts", tuple(allowed_host(host) for host in self.allowed_hosts)
         )
+        if self.output_dir is None:
+            return
+        output_dir = Path(self.output_dir).resolve()
+        object.__setattr__(self, "output_dir", output_dir)
+        if not self.allow_row_values and any(
+            output_dir.is_relative_to(root) or root.is_relative_to(output_dir)
+            for root in self.roots
+        ):
+            raise ConfigError(
+                f"--output-dir names '{output_dir}', which lies under a folder this server "
+                "reads from, or holds one, and the server writes no rows there without "
+                "--allow-row-values. A run would write the rows that differ where a tool, or "
+                "an agent that reads those folders, finds them. Name a folder apart from "
+                "every --root, or add --allow-row-values."
+            )
 
 
 def allowed_host(text: str) -> str:
@@ -786,6 +891,32 @@ def _opened(location: str) -> list[str]:
     return [location, *glob.glob(pattern, recursive=True, include_hidden=True)]
 
 
+def _under(location: str) -> list[str]:
+    """List every file and folder under a folder, through its links, or none for any other path.
+
+    Polars reads a folder as every file under it, at any depth, hidden ones
+    included, and follows each link it meets there, to a file or to another
+    folder. A pattern that matches a folder reads nothing under it, so only a
+    folder named as written counts. The standard library lists the entries
+    here as `**` does, which follows links too, and each is resolved on its
+    own. A folder on another machine is not listed, since that would reach
+    the machine.
+    """
+    if not _is_folder(location):
+        return []
+    under = os.path.join(glob.escape(os.path.expanduser(location)), "**")
+    return glob.glob(under, recursive=True, include_hidden=True)
+
+
+def _is_folder(location: str) -> bool:
+    """Whether a path names a folder on this machine, with a leading `~` expanded as the readers do.
+
+    A path on another machine names none here, and is not looked up.
+    """
+    folder = os.path.expanduser(location)
+    return not names_another_machine(folder) and os.path.isdir(folder)
+
+
 def _climbs(location: str) -> bool:
     """Whether a pattern could reach `..`, which leaves the folder a matched link points to.
 
@@ -844,7 +975,8 @@ def _reading(settings: Settings) -> Generator[None]:
     opens a file on this machine only from under them, and one elsewhere only
     on an allowed host, each checked just before it is opened. A Delta Lake
     scan lists and checks its table's files again as it starts, and reads the
-    version it checked.
+    version it checked. A file side loads only when its column names could not
+    be a row of it, unless the server allows row values.
     """
     with (
         sandboxed(settings.roots),
@@ -852,6 +984,7 @@ def _reading(settings: Settings) -> Generator[None]:
             functools.partial(_refuse_opened, settings),
             functools.partial(_checked_delta_table, settings),
         ),
+        checking_file_names(functools.partial(_refuse_names_that_may_be_rows, settings)),
     ):
         yield
 
@@ -1506,6 +1639,7 @@ def _refuse_outside(
     *,
     quoted: bool = True,
     expanded: bool = False,
+    walked: bool = False,
     password: str | None = None,
 ) -> None:
     """Refuse a path on this machine that a side could read for a location, outside the roots.
@@ -1514,7 +1648,9 @@ def _refuse_outside(
     file is a value from it, and masks `password` in it. With `expanded`, the
     location is one Polars expands as a pattern, so each file it matches is
     checked, and a pattern that can match `..`, or one in a `file:` URI, is
-    refused.
+    refused. With `walked`, the location is one Polars reads every file under
+    when it is a folder, so each entry under it is checked too, as `_under`
+    lists them.
     """
     named = f"{setting} '{mask_secrets(local, password)}'" if quoted else setting
     pattern = expanded and bool(_GLOB_CHARACTERS.intersection(location + local))
@@ -1538,6 +1674,13 @@ def _refuse_outside(
             f"reads from: {_roots(settings)}. A tool reads data on this machine only "
             "from under them, so move the data into one, or ask the person who started "
             "the server to add its folder with --root."
+        )
+    if walked and not all(_opened_inside(settings, each) for each in _under(local)):
+        raise ConfigError(
+            f"The {side} {named} is a folder, and a link under it leads outside the folders "
+            f"this server reads from: {_roots(settings)}. A reader reads every file under a "
+            "folder, through its links, so remove the link, or name the files with a pattern "
+            "that does not match it."
         )
 
 
@@ -1604,7 +1747,9 @@ def check_data_paths(
     holds a glob character is a pattern, and every file it matches must
     resolve under a root. A pattern may not reach `..`, since a match can be a
     link that `..` then leaves from its target. A `file:` URI may not hold a
-    pattern at all, since Polars expands one with another matcher. A DuckDB
+    pattern at all, since Polars expands one with another matcher. A file
+    side's path that names a folder is read as every file under it, through
+    each link there, so every entry under it must resolve under a root too. A DuckDB
     file's path must resolve to an existing file, and the side returned names
     the file by that resolved path, so DuckDB opens the file checked and the
     logs beside it. A Delta Lake or Iceberg table, wherever it lies, has
@@ -1643,7 +1788,15 @@ def check_data_paths(
         password = config.password if isinstance(config, DatabaseConfig) else None
         for setting, location, local in _data_locations(side, config):
             _refuse_outside(
-                settings, side, setting, location, local, expanded=True, password=password
+                settings,
+                side,
+                setting,
+                location,
+                local,
+                expanded=True,
+                # Only a file side's reader walks a folder. A table's files are listed below.
+                walked=isinstance(config, SourceConfig),
+                password=password,
             )
         _refuse_key_file(settings, side, config)
         checked.append(_as_checked(settings, side, config))
@@ -3907,6 +4060,7 @@ def check_configuration(
         if schemas:
             _refuse_hosts(settings, source, target)
             source, target = check_data_paths(settings, source, target)
+            _refuse_rows_as_names(settings, source, target)
         with _reading(settings):
             findings = DiffEngine.check_configs(
                 diff, source, target, schemas=schemas, quote_data=settings.allow_row_values
@@ -3933,7 +4087,248 @@ def _load(settings: Settings, path: str) -> tuple[DiffConfig, SourceRef, SourceR
     diff, source, target = _load_checked(resolve_path(settings, path), None)
     _refuse_hosts(settings, source, target)
     source, target = check_data_paths(settings, source, target)
+    _refuse_rows_as_names(settings, source, target)
     return diff, source, target
+
+
+def _refuse_rows_as_names(settings: Settings, source: SourceRef, target: SourceRef) -> None:
+    """Refuse a file side read so that a row could come back as column names, unless rows may.
+
+    Every tool that opens a side returns its column names, in a schema, a
+    count by column, or a message that names a column. A file's reader takes
+    those names from the file as the configuration tells it to. A reader
+    option can make any row of a CSV or a workbook the header, or run the
+    header on over every line, and the CSV reader takes the first line of any
+    text as names, such as the first record of a JSON Lines file, or the whole
+    of a JSON file written on one line. So on a server started without
+    `--allow-row-values`, a file side passes only with reader options in
+    `_NO_ROW_OPTIONS`, and is read as CSV only at a path that names a CSV file,
+    as `_names_a_csv_file` reads it. A pattern is held to the same ending, and
+    so matches only such files. A folder is never read as CSV there, whatever
+    its name, since Polars reads every file under it. `_runnable` lets a run
+    on such a server write the rows that differ only apart from the roots, so
+    no call makes a folder or a file that a later one could read back. Each
+    message names the option or the setting, never a value.
+
+    A CSV's first line, a sheet's first row, and a JSON file's keys are its
+    names whatever they hold, so `_refuse_names_that_may_be_rows` holds each
+    name to what a value could not be, as the file loads.
+
+    Raises:
+        ConfigError: If a file side sets a reader option outside
+            `_NO_ROW_OPTIONS`, or is read as CSV at a folder, or at a path
+            that does not name a CSV file.
+    """
+    if settings.allow_row_values:
+        return
+    for side, config in (("source", source), ("target", target)):
+        if not isinstance(config, SourceConfig):
+            continue
+        for key in config.options:
+            if key not in _NO_ROW_OPTIONS:
+                raise ConfigError(
+                    f"The {side} reader option '{key}' is not one this server passes on, since "
+                    "it was started without --allow-row-values. A reader option can make a "
+                    "row of the file its column names, as skip_rows does, and a tool returns "
+                    "column names. A tool passes on only an option known to leave the names "
+                    "where the format puts them, such as separator or has_header. Remove the "
+                    "option, ask the person who started the server to add the flag, or run "
+                    "the configuration with veridelta run."
+                )
+        if config.format != "csv":
+            continue
+        folder = any(_is_folder(local) for _, _, local in _data_locations(side, config))
+        if folder or not _names_a_csv_file(config.path):
+            raise ConfigError(
+                f"The {side} path is a folder, or does not end in .csv, and the side reads it "
+                "as CSV. This server was started without --allow-row-values, and a tool returns "
+                "a CSV's first line as its column names, whatever the file holds. So a tool "
+                "reads as CSV only a file whose name ends in .csv, with no '?' or '#' in its "
+                "path, and the files of a folder only through a pattern that ends so, such as "
+                "data/*.csv. Set format to the file's own, ask the person who started the "
+                "server to add the flag, or run the configuration with veridelta run."
+            )
+
+
+_NAMED_BY_THE_FILE: Final = frozenset({"csv", "excel", "json", "ndjson"})
+"""The file formats whose column names are text of the file: a first line, a first row, or keys."""
+
+_HEADED: Final = frozenset({"csv", "excel"})
+"""The formats whose reader names the columns itself, by their place, with `has_header: false`."""
+
+_NAME_ROWS: Final = 100
+"""The rows under a file's names among which a name is looked for, as a value of its own column.
+
+The CSV reader reads as many to tell each column's type, so the check reads
+about as much of a file as a read of its schema does."""
+
+_READ_CHOICES: Final = frozenset({"n_rows", "skip_rows_after_header", "new_columns", "columns"})
+"""Reader options that choose which rows or columns a tool reads, or rename a column.
+
+The check reads a file without them, as the file names itself. `n_rows: 0`
+would leave no row to look among, and `columns` or `new_columns` would leave
+out, or rename, the fields of a first row that show it to be one."""
+
+_LONGEST_NAME: Final = 128
+"""The most characters of a name read from a file that a server without row values returns."""
+
+_NAME_MARKS: Final = " -./()#&%+'$?"
+"""The characters, beside letters, digits, and `_`, that a name read from a file may hold.
+
+Each stands between the words of a name, as in `Unit Price (USD)`. None
+separates the fields of a row, as `,`, `;`, `|`, and a tab do, so a row the
+reader did not split is no name."""
+
+_BETWEEN_WORDS: Final = re.compile(f"[{re.escape(_NAME_MARKS)}]+")
+"""A run of the marks that divide a name into its words."""
+
+_REPEATED_NAME: Final = re.compile(r"_duplicated_\d+\Z")
+"""How Polars ends the name of a CSV column whose header repeats one before it."""
+
+_VALUE_WORDS: Final = frozenset(
+    {"true", "false", "nan", "inf", "infinity", "null", "none", "na", "n/a"}
+)
+"""Words, in lowercase, that a reader takes as a boolean, a number, or a missing value."""
+
+
+def _refuse_names_that_may_be_rows(
+    settings: Settings, config: SourceConfig, frame: pl.LazyFrame
+) -> None:
+    """Refuse a file whose column names could be a row of it, unless the server allows row values.
+
+    A CSV file's reader takes its first line as the names, a workbook's its
+    sheet's first row, and a JSON reader the keys, whatever they hold. So a
+    CSV file with no header row would give its first row to every tool that
+    returns column names. No reader can tell a header from a row, so the
+    server passes on a file's names only when none could be a value, as
+    `_doubt_of_text` and `_doubt_below` test each. A name is words that each
+    start with a letter, so a number, a date, an empty field, and an address
+    are none, and neither is a row the reader did not split, which holds the
+    character that separates its fields. A name is also no value among the
+    first `_NAME_ROWS` rows of its own column, so a row whose text recurs
+    under it is refused. The keys of a struct inside a JSON file are held to
+    the tests of a name's text.
+
+    The names and rows are read without the options in `_READ_CHOICES`, as
+    the file names itself, since `n_rows: 0` would leave no row to look
+    among, and `columns` would leave out the fields that show a row to be
+    one. A file read with `has_header: false` takes no name from its text, so
+    it passes. The check runs inside the loader, as a tool reads the file,
+    through `checking_file_names`. The message names a column by its place
+    in the file, never by the text in doubt.
+
+    A row of text alone still passes: one whose every field is words that
+    start with a letter and recurs nowhere in its column's first rows, as a
+    file of two columns of names can hold.
+
+    Raises:
+        ConfigError: If a name read from the file could be a value.
+    """
+    if settings.allow_row_values or config.format not in _NAMED_BY_THE_FILE:
+        return
+    headed = config.format in _HEADED
+    if headed and config.options.get("has_header") is False:
+        return
+    if _READ_CHOICES.intersection(config.options):
+        options = {key: value for key, value in config.options.items() if key not in _READ_CHOICES}
+        whole = config.model_copy(update={"options": options})
+        frame = LoaderFactory.get_loader(config.format).load(whole)
+    schema = frame.collect_schema()
+    # Only a text column can hold its own name, and reading the text columns alone parses
+    # no number or date, so the check fails on no value that a read of the schema passed.
+    text = [name for name, dtype in schema.items() if dtype == pl.String]
+    below = frame.select(text).head(_NAME_ROWS).collect()
+    for place, (name, dtype) in enumerate(schema.items(), start=1):
+        inside = _doubt_inside(dtype)
+        doubt = (
+            _doubt_of_text(name)
+            or _doubt_below(name, below)
+            or (inside and f"holds a key that {inside}")
+        )
+        if not doubt:
+            continue
+        unheaded = (
+            " If the file has no header row, set has_header to false in its options, so the "
+            "reader names the columns by their place, or name them yourself with new_columns."
+            if headed
+            else ""
+        )
+        raise ConfigError(
+            f"The {config.format} file '{shown_location(config.path)}' may hold a row of its "
+            f"data where its column names should be: name {place} {doubt}. This server was "
+            "started without --allow-row-values, and a tool returns column names, so it "
+            f"reads a file's names only when none could be a value.{unheaded} Otherwise ask "
+            "the person who started the server to add the flag, or run the configuration "
+            "with veridelta run."
+        )
+
+
+def _doubt_of_text(name: str) -> str | None:
+    """Say why a name read from a file could be a value, by its text alone, or None.
+
+    A name is words, each of letters, digits, and `_` and starting with a
+    letter or `_`, with marks of `_NAME_MARKS` between them: `order_id`,
+    `address2`, `Unit Price (USD)`. A word that starts with a digit is a
+    number standing in the name, as in a date, a code such as `AB-1234`, or a
+    row of fields that no separator split.
+    """
+    if not (name[:1].isalpha() or name[:1] == "_"):
+        return "is empty, or does not start with a letter"
+    if len(name) > _LONGEST_NAME or any(
+        not (char.isalnum() or char == "_" or char in _NAME_MARKS) for char in name
+    ):
+        return (
+            f"holds more than {_LONGEST_NAME} characters, or one other than a letter, a digit, "
+            f"a space, and _ {' '.join(_NAME_MARKS.strip())}"
+        )
+    if any(word[:1].isdigit() for word in _BETWEEN_WORDS.split(name)):
+        return "holds a word that starts with a digit"
+    if _REPEATED_NAME.search(name) is not None:
+        return "repeats another name"
+    if name.strip().lower() in _VALUE_WORDS:
+        return "reads as a boolean, a number, or a missing value"
+    return None
+
+
+def _doubt_below(name: str, below: pl.DataFrame) -> str | None:
+    """Say that a name is also a value among its text column's first rows, in any case, or None."""
+    if name not in below.columns:
+        return None
+    values = below[name].str.strip_chars().str.to_lowercase()
+    if (values == name.strip().lower()).any():
+        return f"is also a value among the first {_NAME_ROWS} rows of its column"
+    return None
+
+
+def _doubt_inside(dtype: object) -> str | None:
+    """Say why a key of a struct inside a column could be a value, by its text, or None.
+
+    A nested type names its members as instances or as bare classes, so any object is taken.
+    """
+    if isinstance(dtype, pl.Struct):
+        for field in dtype.fields:
+            doubt = _doubt_of_text(field.name) or _doubt_inside(field.dtype)
+            if doubt is not None:
+                return doubt
+        return None
+    if isinstance(dtype, (pl.List, pl.Array)):
+        return _doubt_inside(dtype.inner)
+    return None
+
+
+def _names_a_csv_file(path: str) -> bool:
+    """Whether a path, read as a path here and as a URL, names a file whose name ends in `.csv`.
+
+    A reader opens a path on this machine as written, and a URL without its
+    query and its fragment. So `out.csv?/rows.json` is a pattern here that
+    matches `out.csvx/rows.json`, `x.csv#/../rows.json` leaves the folder
+    `x.csv#` for the file beside it, and `https://host/rows.json?x=.csv` is
+    `rows.json` on that host. The server cannot tell which reading a reader
+    takes, so the text must end in `.csv` as written, and `infer_format`, which
+    reads the path as a URL, must name CSV too. A path with a `?` or a `#`
+    before its last name passes neither way.
+    """
+    return path.lower().endswith(".csv") and infer_format(path) == "csv"
 
 
 def _refuse_queries(settings: Settings, source: SourceRef, target: SourceRef) -> None:
@@ -3941,29 +4336,123 @@ def _refuse_queries(settings: Settings, source: SourceRef, target: SourceRef) ->
 
     A query runs as written, with the configuration's credentials, so it can
     read anything they reach, or change a database that opens read-write.
+
+    Two kinds of query are refused on any server, since the server cannot
+    hold either to reading. SQLite writes a copy of the database to any path
+    with `VACUUM INTO`, and makes a new file at any path with `ATTACH`, and
+    the server sees no statement of a database `query`. A MotherDuck
+    connection opens read-write, and MotherDuck's extension adds table
+    functions a SELECT can call, such as `md_drop_database`, so the check
+    that a query holds SELECT statements alone holds none there to reading.
+    `sandboxed` keeps that connection off this machine's files, which stops
+    none of those functions. A DuckDB file's query runs, as SELECT
+    statements alone, inside the roots.
+
+    Raises:
+        ConfigError: If a side reads through a query the server does not run.
     """
-    if settings.allow_queries:
-        return
     for side, config in (("source", source), ("target", target)):
-        if isinstance(config, (DatabaseConfig, DuckDBConfig)) and config.query is not None:
+        if not isinstance(config, (DatabaseConfig, DuckDBConfig)) or config.query is None:
+            continue
+        if not settings.allow_queries:
             raise ConfigError(
                 f"The {side} reads through a query, and this server was started without "
                 "--allow-queries. A query runs as written, so read a 'table' instead, or "
                 "ask the person who started the server to add the flag."
             )
+        if isinstance(config, DatabaseConfig) and sqlite_path(config) is not None:
+            raise ConfigError(
+                f"The {side} reads SQLite through a query, which this server does not run. "
+                "A SQLite query can read or write a file anywhere on this machine, and "
+                "the server cannot hold it to the folders it reads from. Read a 'table' "
+                "instead, or run the configuration with veridelta run."
+            )
+        if isinstance(config, DuckDBConfig) and config.is_motherduck:
+            raise ConfigError(
+                f"The {side} reads MotherDuck through a query, which this server does not run. "
+                "A MotherDuck connection opens read-write, and a SELECT there can call the "
+                "functions MotherDuck's extension adds, such as md_drop_database, so the "
+                "server cannot hold a query to reading. Read a 'table' instead, or run the "
+                "configuration with veridelta run."
+            )
+
+
+def _row_folders(settings: Settings) -> tuple[Path, ...]:
+    """List the folders a run may write the rows that differ under.
+
+    The output folder its operator named, on any server, and each root on a
+    server started with `--allow-row-values`.
+    """
+    named = () if settings.output_dir is None else (settings.output_dir,)
+    return (*named, *settings.roots) if settings.allow_row_values else named
+
+
+def _written_under(folders: tuple[Path, ...], location: str) -> bool:
+    """Whether the folder a run writes to lies under one of the folders, as the writer opens it.
+
+    The artifact writer opens the text with `Path`, against the working
+    directory, and expands no `~`: `~/rows` is a folder named `~` there. So
+    the text is resolved as written, with its links followed, and is never
+    expanded. Expanding it would pass `~/rows` as the home folder's, while
+    the rows landed under the working directory, which is the first root. A
+    path on another machine lies under none, and is not resolved.
+    """
+    if names_another_machine(location):
+        return False
+    written = Path(_real_path(location))
+    return any(written.is_relative_to(folder) for folder in folders)
+
+
+def _refuse_rows_written_elsewhere(settings: Settings, output_path: str) -> None:
+    """Refuse an `output_path` outside the folders this server writes the rows that differ under.
+
+    A server started without `--allow-row-values` returns no value from the
+    data, and a file of rows under the roots gives them to whoever reads the
+    roots, such as an agent with file tools of its own. It also leaves a file
+    a later call could read back. So such a server writes rows only under
+    `--output-dir`, a folder its operator chose for them, which `Settings`
+    holds apart from every root, and none at all without it.
+
+    Raises:
+        ConfigError: If the folder lies under none of them.
+    """
+    folders = _row_folders(settings)
+    if _written_under(folders, output_path):
+        return
+    if not folders:
+        raise ConfigError(
+            "output_path is set, and this server was started without --output-dir and "
+            "without --allow-row-values. A run writes the rows that differ there, where "
+            "whoever reads that folder reads them. Remove output_path, ask the person who "
+            "started the server to name a folder for those rows with --output-dir, or run "
+            "the configuration with veridelta run."
+        )
+    if settings.allow_row_values:
+        listed = ", ".join(str(folder) for folder in folders)
+        raise ConfigError(
+            f"output_path '{output_path}' is outside the folders this server writes to: "
+            f"{listed}. A run writes the rows that differ there, so point it into one of "
+            "them, or ask the person who started the server to add the folder with --root "
+            "or --output-dir."
+        )
+    raise ConfigError(
+        f"output_path '{output_path}' is outside the folder this server writes to: "
+        f"{settings.output_dir}. This server was started without --allow-row-values, so a "
+        "run writes the rows that differ only under the folder --output-dir names. Point "
+        "output_path into it, or run the configuration with veridelta run."
+    )
 
 
 def _runnable(settings: Settings, path: str) -> tuple[DiffConfig, SourceRef, SourceRef]:
-    """Load a configuration a tool runs, refusing a `query` or an `output_path` the server does not allow."""
+    """Load a configuration a tool runs, refusing a `query` or an `output_path` the server does not allow.
+
+    A run writes the rows that differ to `output_path`, so it must lie under a
+    folder the server writes them to, as `_refuse_rows_written_elsewhere` says.
+    """
     diff, source, target = _load(settings, path)
     _refuse_queries(settings, source, target)
-    if diff.output_path is not None and not _opened_inside(settings, diff.output_path):
-        raise ConfigError(
-            f"output_path '{diff.output_path}' is outside the folders this server writes to: "
-            f"{_roots(settings)}. A run writes the rows that differ there, so point it into "
-            "one of them, or ask the person who started the server to add the folder with "
-            "--root."
-        )
+    if diff.output_path is not None:
+        _refuse_rows_written_elsewhere(settings, diff.output_path)
     return diff, source, target
 
 
@@ -3971,9 +4460,10 @@ def run_configuration(settings: Settings, path: str) -> RunReport:
     """Compare the two datasets a configuration file names, as `veridelta run --json` does.
 
     A run writes the rows that differ to `output_path`, so a configuration
-    whose `output_path` or data on this machine lies outside the roots is
-    refused before any row is read, as is a side on a host the server does not
-    allow, and a side's `query` unless the server allows queries.
+    whose data on this machine lies outside the roots, or whose `output_path`
+    lies outside the folders the server writes rows to, is refused before any
+    row is read. So is a side on a host the server does not allow, and a
+    side's `query` unless the server allows queries.
 
     Args:
         settings (Settings): The roots the server was started with.
@@ -3983,10 +4473,11 @@ def run_configuration(settings: Settings, path: str) -> RunReport:
         RunReport: The summary, with the verdict and the exit code.
 
     Raises:
-        ConfigError: If the file, its data, or its `output_path` is outside
-            the roots, a side names a host the server does not allow, a side
-            reads through a `query` the server does not allow, or the
-            configuration cannot run as written.
+        ConfigError: If the file or its data is outside the roots, its
+            `output_path` is outside the folders the server writes rows to, a
+            side names a host the server does not allow, a side reads through
+            a `query` the server does not allow, or the configuration cannot
+            run as written.
         ConnectorError: If a source cannot be read.
         DataIntegrityError: If a primary key repeats on either side.
     """
@@ -4078,9 +4569,10 @@ def read_rows(
 
     Raises:
         ConfigError: If the server does not allow row values, `limit` is below
-            1, the file, its data, or its `output_path` is outside the roots,
-            a side names a host or reads through a `query` the server does not
-            allow, or the configuration cannot run.
+            1, the file or its data is outside the roots, its `output_path` is
+            outside the folders the server writes rows to, a side names a host
+            or reads through a `query` the server does not allow, or the
+            configuration cannot run.
         ConnectorError: If a source cannot be read.
         DataIntegrityError: If a primary key repeats on either side.
     """
