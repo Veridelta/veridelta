@@ -274,13 +274,20 @@ def sandboxed(directories: Iterable[Path]) -> Generator[None]:
     configuration, and `_open` reads both back. SaaS mode allows the folder
     of DuckDB's stored secrets, and DuckDB spills beside the working
     directory, so both are moved under a folder this process creates before
-    the connection opens. MotherDuck's extension keeps a database open for
-    some minutes after its last connection closes, so that folder is one for
-    the process, removed as it exits, and a later connection may find the
-    database held already. DuckDB opens no connection to an open database
-    with other settings, so in one process a MotherDuck database opens either
-    inside the block or outside it. On Windows, where the folder check does
-    not hold, a MotherDuck database does not open inside the block.
+    the connection opens. Two connections open at once, as two reads running
+    at the same time open, reach one database, and DuckDB opens no connection
+    to an open database with other settings. So that folder is one for the
+    process, removed as it exits, and a second connection may find the
+    database held already.
+
+    MotherDuck's extension would keep the database open for 15 minutes after
+    its last connection closes, and a database kept open learns only later
+    of a table created elsewhere. So the hold asks the extension to release
+    the database as its last connection closes, and the next read opens it
+    again, with the tables it has then. A database opened outside the block stays
+    open those 15 minutes, with other settings, and does not open inside the
+    block until then. On Windows, where the folder check does not hold, a
+    MotherDuck database does not open inside the block.
 
     Inside the block, a file and the logs beside it open only by a path with
     no link in it, so hand the path resolved. DuckDB must then hold open the
@@ -649,11 +656,10 @@ def _open_motherduck(config: DuckDBConfig, token: str) -> Any:
 def _held_folder() -> str:
     """Return the folder each held MotherDuck connection of this process spills into, creating it once.
 
-    MotherDuck's extension keeps a database open for 15 minutes after its
-    last connection closes, and DuckDB opens no connection to an open
-    database with other settings. So the folder is one for the process, not
-    one for each `sandboxed` block, and it is removed as the process exits.
-    The caller holds `_HOLDING`.
+    Two held connections open at once reach one database, and DuckDB opens
+    no connection to an open database with other settings. So the folder is
+    one for the process, not one for each `sandboxed` block, and it is
+    removed as the process exits. The caller holds `_HOLDING`.
     """
     if not _HELD_FOLDERS:
         # DuckDB matches a folder it allows as resolved text, so the folder is resolved here.
@@ -666,8 +672,8 @@ def _held_folder() -> str:
 def _hold(connection: Any, database: str, folder: str) -> None:
     """Keep an open MotherDuck connection off this machine's files, unless its database is held already.
 
-    The database may be one an earlier connection of this process held,
-    which MotherDuck's extension kept open. Its configuration is then
+    The database may be one another connection of this process still holds
+    open, as a read running at the same time does. Its configuration is then
     locked, and every statement of the hold would fail, so the settings are
     read first. They are read again after the hold, and never assumed:
     DuckDB installs MotherDuck's extension as the connection opens, at the

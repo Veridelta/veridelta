@@ -872,14 +872,25 @@ def compile_motherduck_hold() -> tuple[str, ...]:
     signed in, which both need what it turns off.
 
     The time zone is set first, since the lock refuses every later setting.
-    It is set for the database and not for the connection: MotherDuck's
-    extension keeps a database open after its last connection closes, so a
-    later connection to it finds the lock on and must read in UTC too.
+    It is set for the database and not for the connection: a second
+    connection to a database that is still open finds the lock on, and must
+    read in UTC too.
+
+    MotherDuck's extension keeps a database open for 15 minutes after its
+    last connection closes. A database kept open learns of a table another
+    connection creates only a moment later, and reads it until then as a
+    table that does not exist. So the extension is asked, before the lock
+    and for the database, to release it as its last connection closes. The
+    next connection then opens the database again, with the tables it has.
 
     Returns:
         tuple[str, ...]: The statements, in the order they must run.
     """
-    return ("SET GLOBAL TimeZone = 'UTC'", "SET motherduck_saas_mode = true")
+    return (
+        "SET GLOBAL TimeZone = 'UTC'",
+        "SET GLOBAL motherduck_dbinstance_inactivity_ttl = '0s'",
+        "SET motherduck_saas_mode = true",
+    )
 
 
 def compile_duckdb_access_check() -> str:

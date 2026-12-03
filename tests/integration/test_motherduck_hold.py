@@ -12,19 +12,21 @@ off this machine's files. They run under `make live` with
 names a local DuckDB file.
 
 MotherDuck's extension keeps a database open for 15 minutes after its last
-connection closes, and DuckDB opens no connection to an open database with
-other settings. The harness loads its tables through `MOTHERDUCK_DATABASE`
-without the hold. So each held side names the same database by MotherDuck's
-other prefix, `motherduck:` for `md:`, which DuckDB opens as a database apart.
+connection closes, unless a connection asks it not to, and DuckDB opens no
+connection to an open database with other settings. The harness loads its
+tables through `MOTHERDUCK_DATABASE` without the hold, and asks for no
+release. So each held side names the same database by MotherDuck's other
+prefix, `motherduck:` for `md:`, which DuckDB opens as a database apart.
 
-A database that is already open learns of a table another connection loads
-only a moment later, and until then reads it as a table that does not exist.
-So the tables every test reads load once, before the first test holds the
-database, and one test loads a table afterwards and waits for it.
+A database kept open learns of a table another connection loads only a
+moment later, and until then reads it as a table that does not exist. The
+hold asks the extension to release the database as its last connection
+closes, so each held read opens it again. One test loads a table after a
+held read and reads it at the first try, and one opens the released database
+with other settings.
 """
 
 import os
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -39,14 +41,13 @@ from tests.integration.warehouse_harness import SCHEMA, SERVICES, WarehouseBacke
 from veridelta.connectors import duckdb as duckdb_connector
 from veridelta.connectors.duckdb import sandboxed
 from veridelta.engine import DiffEngine, LoaderFactory
-from veridelta.exceptions import ConnectorError
 from veridelta.models import DiffConfig, DuckDBConfig
 
 _CANARY = "CANARY-123-45-6789"
 """A value that must reach no result through a held connection."""
 
-_CATALOG_WAIT = 60.0
-"""Seconds a held database has to learn of a table another connection loads."""
+_RELEASE = "SET GLOBAL motherduck_dbinstance_inactivity_ttl = '0s'"
+"""The statement that asks MotherDuck's extension to release a database as its last connection closes."""
 
 
 def _live() -> bool:
@@ -84,7 +85,7 @@ def _loaded() -> Iterator[tuple[DuckDBConfig, DuckDBConfig]]:
 
 @pytest.fixture(scope="module")
 def sides() -> Iterator[tuple[DuckDBConfig, DuckDBConfig]]:
-    """Load the two tables every test reads, once, before any test holds the database."""
+    """Load the two tables every test reads, once."""
     with _loaded() as loaded:
         yield loaded
 
@@ -121,13 +122,13 @@ class TestMotherDuckHoldLive:
 
         assert frame.sort("id").to_dict(as_series=False) == {"id": [1, 2], "amount": [10.0, 20.0]}
 
-    def test_a_later_read_goes_through_the_database_the_first_one_held(
+    def test_each_read_holds_the_database_again(
         self, tmp_path: Path, sides: tuple[DuckDBConfig, DuckDBConfig]
     ) -> None:
-        """Ensure a database MotherDuck kept open, held and locked, still reads, in a later block too.
+        """Ensure two reads in one block, and one in a later block, each open the database and hold it.
 
-        DuckDB refuses each statement of the hold on a locked configuration,
-        so the connector reads the settings before it sets any.
+        The database is released as each read closes its connection, so the
+        next one takes the hold again, with the same folders.
         """
         source, target = (_held(each) for each in sides)
 
@@ -139,31 +140,65 @@ class TestMotherDuckHoldLive:
         for frame in frames:
             assert frame.sort("id")["id"].to_list() == [1, 2]
 
-    def test_a_held_database_learns_of_a_table_loaded_after_it_was_held(
+    def test_a_second_connection_reads_through_a_database_another_one_holds(
         self, tmp_path: Path, side: DuckDBConfig
     ) -> None:
-        """Ensure a table another connection loads reads through a database the server already holds.
+        """Ensure a database another connection holds open, held and locked, still reads.
 
-        MotherDuck tells an open database of such a table a moment after it
-        loads. Until then the read fails as on a table that does not exist,
-        so it is tried again, as an agent would, for up to a minute.
+        A read running at the same time keeps it open. DuckDB refuses each
+        statement of the hold on a locked configuration, so the connector
+        reads the settings before it sets any.
+        """
+        with sandboxed([tmp_path]):
+            first = _opened(_held(side))
+            try:
+                frame = LoaderFactory.load(_held(side)).collect()
+            finally:
+                first.close()
+
+        assert frame.sort("id")["id"].to_list() == [1, 2]
+
+    def test_a_later_read_finds_a_table_loaded_since_the_first(
+        self, tmp_path: Path, side: DuckDBConfig
+    ) -> None:
+        """Ensure a table another connection loads after a held read is there at the next one, at the first try.
+
+        A database MotherDuck's extension kept open read such a table as one
+        that does not exist, for a moment after it loaded. The next read now
+        opens the database again.
         """
         with sandboxed([tmp_path]):
             LoaderFactory.load(_held(side)).collect()
 
-        with _loaded() as (later, _):
-            deadline = time.monotonic() + _CATALOG_WAIT
-            while True:
-                try:
-                    with sandboxed([tmp_path]):
-                        frame = LoaderFactory.load(_held(later)).collect()
-                    break
-                except ConnectorError as error:
-                    if "does not exist" not in str(error) or time.monotonic() > deadline:
-                        raise
-                    time.sleep(1)
+        with _loaded() as (later, _), sandboxed([tmp_path]):
+            frame = LoaderFactory.load(_held(later)).collect()
 
         assert frame.sort("id")["id"].to_list() == [1, 2]
+
+    def test_a_held_database_is_released_as_its_connection_closes(
+        self, tmp_path: Path, side: DuckDBConfig
+    ) -> None:
+        """Ensure MotherDuck's extension lets go of a held database once its last connection closes.
+
+        DuckDB opens no connection to an open database with other settings,
+        and a connection outside `sandboxed` names none of the hold's
+        folders. So it opens only a database the extension released, and
+        finds it not held. It asks for a release too, since a database kept
+        open that way would fail the held reads of the next 15 minutes.
+        """
+        with sandboxed([tmp_path]):
+            LoaderFactory.load(_held(side)).collect()
+
+        connection = _opened(_held(side))
+        try:
+            (external,) = connection.execute(
+                "SELECT current_setting('enable_external_access')"
+            ).fetchall()[0]
+            connection.execute(_RELEASE)
+        finally:
+            connection.close()
+
+        assert external is True
 
     def test_a_comparison_in_place_runs_through_a_held_connection(
         self, tmp_path: Path, sides: tuple[DuckDBConfig, DuckDBConfig]
