@@ -436,12 +436,9 @@ class TestMotherDuckTimeZoneLive:
 
         This is the control. MotherDuck runs part of a statement in its own
         service, and documents no rule for the time zone that part reads in.
-        Where it counts in UTC whatever the machine's zone, the tests above
-        hold without the setting, and this one says so and skips.
+        A live account counted in the machine's time zone, in run 47194219947
+        of the `Live Warehouses` workflow. If MotherDuck ever counts in UTC
+        whatever the machine's zone, the tests above hold without the
+        setting, and this one fails.
         """
-        if counted["unset"] == 1:
-            pytest.skip(
-                "MotherDuck counted in UTC through a connection that set no time zone, "
-                "so this run does not show that the setting is what reaches it."
-            )
         assert counted["unset"] == 0
