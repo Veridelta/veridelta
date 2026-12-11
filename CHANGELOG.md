@@ -1,3 +1,37 @@
+## v0.44.0 (2026-12-11)
+
+`veridelta mcp` closes the ways a row reached an agent from a server started without
+`--allow-row-values`. Without that flag, a tool names a file's columns only when no name could be a
+value, passes on only the reader options that leave the names where the format puts them,
+and writes the rows that differ only under the new `--output-dir`, a folder apart from the
+roots. `--allow-queries` needs `--allow-row-values`, a DuckDB query runs only as `SELECT`
+statements, and a SQLite or MotherDuck query never runs. A folder with a link under it that
+leads outside the roots is refused.
+
+On the server, a MotherDuck connection is held off the server's machine: on Linux and macOS
+in MotherDuck's SaaS mode, and on Windows with DuckDB's file system there disabled, so a view
+that reads a local file fails with a `Permission Error`. Each read opens the database again,
+so a table created a moment before reads at the first try. A Delta Lake text partition of
+`''` reads as null on the server, as Polars 2.2 reads it in `veridelta run`.
+
+`veridelta run` is unchanged, apart from the Markdown summary writing a control character
+in a column name as its escape. The pushdown refusal of `max_levenshtein_distance` on
+MotherDuck says that MotherDuck has counted an accented letter both ways. The lockfile moves
+filelock past its CVEs and keeps deltalake at 1.6.6, whose 1.7.0 reads no OpenDAL store over
+HTTP. The upgrading page lists the seven changes to make.
+
+### Feat
+
+- **mcp**: read a MotherDuck side from a server on Windows (#533)
+
+### Fix
+
+- **deps**: upgrade filelock for known vulnerabilities (#535)
+- **mcp**: open a MotherDuck database again for each read on the server (#531)
+- **pushdown**: say that MotherDuck has counted an accented letter both ways (#530)
+- **mcp**: hold folders, column names, queries, and written rows to what the server's flags allow (#529)
+- **deps**: bump eight dependencies, and read an empty Delta Lake partition as Polars 2.2 does (#527)
+
 ## v0.43.0 (2026-11-25)
 
 The HTML report reads as one page. It states the threshold the verdict was held to, draws
