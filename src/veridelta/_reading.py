@@ -1649,12 +1649,33 @@ def _holds_text(dtype: pl.DataType) -> bool:
     return isinstance(dtype, (pl.String, pl.Categorical, pl.Enum))
 
 
-def _read_as_dates(diff: DiffConfig, paired: str) -> bool:
-    """Say whether a rule on a column reads text as dates: a `datetime_format`, or a cast to one."""
+def _parsed_by_rule(diff: DiffConfig, paired: str) -> bool:
+    """Say whether a rule on a column parses its text with a `datetime_format`."""
     rule = match_rule(diff.rules, paired)
-    return rule is not None and (
-        rule.datetime_format is not None or rule.cast_to in ("Date", "Datetime")
-    )
+    return rule is not None and rule.datetime_format is not None
+
+
+def _stays_as_read(diff: DiffConfig, dtype: pl.DataType, paired: str) -> bool:
+    """Say whether a column that `try_parse_dates` typed keeps that type beside text.
+
+    A date or a timestamp stays where a rule on the column reads the other
+    side's text as dates, with a `datetime_format` or a cast to one. It stays
+    in a primary key too. Rows pair only on keys of one type, so the run then
+    stops and names the `cast_to` that reads both sides, where a key read as
+    text would pair no row with a date the other side writes another way.
+
+    A `datetime_format` reads text as a timestamp, which equals no time of
+    day. So a time of day under one is read as text, and the format then
+    reads both sides. Under a cast to a date alone it stays a time, which no
+    cast turns into a date, so the run stops and names the type.
+    """
+    if not dtype.is_temporal():
+        return False
+    rule = match_rule(diff.rules, paired)
+    cast = rule is not None and rule.cast_to in ("Date", "Datetime")
+    if isinstance(dtype, pl.Time):
+        return cast and not _parsed_by_rule(diff, paired)
+    return cast or _parsed_by_rule(diff, paired) or paired in diff.primary_keys
 
 
 def _text_on_the_other_side(diff: DiffConfig, side: _Side, other: _Side) -> list[str]:
@@ -1665,8 +1686,8 @@ def _text_on_the_other_side(diff: DiffConfig, side: _Side, other: _Side) -> list
     loader's rule takes a number. Text matches a date only in ISO 8601 form,
     so a date the option read from `05/01/2026` would differ from that same
     text on the other side, on every row. Such a column is read as text too,
-    unless a rule reads the other side's text as dates: the file's dates are
-    then what that text is compared with.
+    unless `_stays_as_read` keeps its type: where a rule reads the other
+    side's text as dates, the file's dates are what that text is compared with.
     """
     return [
         name
@@ -1675,7 +1696,7 @@ def _text_on_the_other_side(diff: DiffConfig, side: _Side, other: _Side) -> list
         and side.schema[name] != pl.String
         and (theirs := other.stored.get(paired)) is not None
         and _holds_text(other.schema[theirs])
-        and not (side.schema[name].is_temporal() and _read_as_dates(diff, paired))
+        and not _stays_as_read(diff, side.schema[name], paired)
     ]
 
 
@@ -1699,14 +1720,16 @@ def settle_csv_types(
     character are reported. Names pair as the comparison pairs them, after
     `normalize_column_names` and each `rename_to`. A type that `schema` or
     `schema_overrides` names is the user's, and stays. A date or a timestamp
-    that `try_parse_dates` read stays only where a rule on the column reads
-    the other side's text as dates, with `datetime_format` or a `cast_to`.
-    Read as text, it no longer matches ISO 8601 text on the other side unless
-    the file writes that form, so a warning names each such column and the rule.
+    that `try_parse_dates` read stays only where `_stays_as_read` keeps it:
+    under a rule that reads the other side's text as dates, with
+    `datetime_format` or a `cast_to`, and in a primary key. Read as text, it
+    no longer matches ISO 8601 text on the other side unless the file writes
+    that form, so a warning names each such column and the rule. A time of
+    day read as text has a warning of its own, which names no rule.
 
-    A primary key read as text this way pairs rows only where both sides
-    write the key with the same characters. Between two CSV files that means
-    one of them writes a key another way, so a warning names the key.
+    A primary key of numbers read as text this way pairs rows only where
+    both sides write the key with the same characters. Between two CSV files
+    that means one of them writes a key another way, so a warning names the key.
 
     Args:
         diff (DiffConfig): The comparison's settings, for how names pair.
@@ -1739,7 +1762,8 @@ def settle_csv_types(
             quoted_list(columns),
             shown,
         )
-        dated = [name for name in columns if side.schema[name].is_temporal()]
+        paired = {name: pair for pair, name in side.stored.items()}
+        dated = [name for name in columns if isinstance(side.schema[name], (pl.Date, pl.Datetime))]
         if dated:
             logger.warning(
                 "Read %s of the csv file '%s' as the text the file holds, since the other side "
@@ -1750,8 +1774,29 @@ def settle_csv_types(
                 quoted_list(dated),
                 shown,
             )
-        paired = {name: pair for pair, name in side.stored.items()}
-        keys = [name for name in columns if paired[name] in diff.primary_keys]
+        # Under a `datetime_format`, the rule reads the time on both sides.
+        timed = [
+            name
+            for name in columns
+            if isinstance(side.schema[name], pl.Time) and not _parsed_by_rule(diff, paired[name])
+        ]
+        if timed:
+            logger.warning(
+                "Read %s of the csv file '%s' as the text the file holds, since the other side "
+                "holds text there, though try_parse_dates reads a time of day in it. Text that "
+                "writes a time another way then differs, as 10:00 does from 10:00:00. The "
+                "column compares as times only where both sides hold times: where the other "
+                "side is a csv file, set try_parse_dates there too, and name each value that "
+                "is no time in its null_values option.",
+                quoted_list(timed),
+                shown,
+            )
+        # A time of day is no number, and the warning above speaks for it.
+        keys = [
+            name
+            for name in columns
+            if paired[name] in diff.primary_keys and not side.schema[name].is_temporal()
+        ]
         if keys and _is_csv(other.config):
             logger.warning(
                 "Read the primary key %s of the csv file '%s' as text, since the other csv "

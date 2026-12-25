@@ -25,7 +25,7 @@ from veridelta.config import load_config
 from veridelta.connectors.base import driver_text
 from veridelta.engine import DiffEngine, LoaderFactory
 from veridelta.exceptions import ConfigError, ConnectorError
-from veridelta.models import DiffConfig, DiffRule, SourceConfig, SourceType
+from veridelta.models import CastTarget, DiffConfig, DiffRule, SourceConfig, SourceType
 
 pytestmark = [pytest.mark.unit, pytest.mark.fast]
 
@@ -713,6 +713,229 @@ class TestCsvTypesInAComparison:
         )
         assert DiffEngine.run_from_configs(cast, csv, text).summary.is_match is True
         assert caplog.messages == []
+
+    @pytest.mark.parametrize("csv_is", ["source", "target"])
+    @pytest.mark.parametrize(
+        ("other", "options", "last"),
+        [
+            pytest.param("csv", {}, "10:02", id="csv"),
+            pytest.param("csv", {}, "N/A", id="csv-with-a-value-that-is-no-time"),
+            pytest.param("csv", {"try_parse_dates": True}, "N/A", id="csv-the-option-left-text"),
+            pytest.param("ndjson", {}, "10:02", id="json-lines"),
+            pytest.param("ndjson", {}, "N/A", id="json-lines-with-a-value-that-is-no-time"),
+            pytest.param("parquet", {}, "10:02", id="parquet"),
+            pytest.param("parquet", {}, "N/A", id="parquet-with-a-value-that-is-no-time"),
+        ],
+    )
+    def test_a_time_the_option_read_is_read_by_a_format_on_both_sides(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        csv_is: str,
+        other: str,
+        options: dict[str, Any],
+        last: str,
+    ) -> None:
+        """Ensure a `datetime_format` reads a time of day on both sides, where one file read a time.
+
+        The format reads the other side's text as a timestamp, which equals
+        no time of day. Kept as a time, the column the option read differed
+        from the same text on every row. Read as text, both sides take the format.
+        """
+        times = SourceConfig(
+            path=_csv(tmp_path, "id,at\n1,10:00\n2,10:01\n3,10:02\n", "times.csv"),
+            options={"try_parse_dates": True},
+        )
+        assert LoaderFactory.load(times).collect_schema()["at"] == pl.Time
+        held = pl.DataFrame({"id": [1, 2, 3], "at": ["10:00", "10:01", last]})
+        path = tmp_path / f"text.{other}"
+        getattr(held, f"write_{other}")(path)
+        text = SourceConfig(path=str(path), options=options)
+        assert LoaderFactory.load(text).collect_schema()["at"] == pl.String
+        sides = (times, text) if csv_is == "source" else (text, times)
+        rule = DiffRule(column_names=["at"], datetime_format="%H:%M", null_values=["N/A"])
+
+        result = DiffEngine.run_from_configs(DiffConfig(primary_keys=["id"], rules=[rule]), *sides)
+
+        assert result.changed["id"].to_list() == ([] if last == "10:02" else [3])
+        assert caplog.messages == []
+
+    @pytest.mark.parametrize("cast", ["Date", "Datetime"])
+    def test_a_time_the_option_read_stays_a_time_under_a_cast_to_dates(
+        self, tmp_path: Path, cast: CastTarget
+    ) -> None:
+        """Ensure a cast to a date on a time of day stops the run by the column's type.
+
+        No time converts to a date. Read as text for the other side, the
+        column would stop the run on each value instead, with advice for
+        text that is a date.
+        """
+        times = SourceConfig(
+            path=_csv(tmp_path, "id,at\n1,10:00\n2,10:01\n"), options={"try_parse_dates": True}
+        )
+        text = SourceConfig(path=_csv(tmp_path, "id,at\n1,10:00\n2,N/A\n", "text.csv"))
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["at"], cast_to=cast)]
+        )
+
+        with pytest.raises(ConfigError) as stopped:
+            DiffEngine.run_from_configs(config, times, text)
+
+        assert str(stopped.value) == (
+            f"Column 'at' sets cast_to='{cast}', but holds Time, which cannot be cast to {cast}. "
+            "Convert it where it is read, such as in a database query."
+        )
+
+    def test_a_time_the_option_read_and_the_run_reads_as_text_is_warned_about(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Ensure the warning about a time of day names what compares it as a time, and it works.
+
+        No `cast_to` names a time, and a `datetime_format` reads one form
+        alone. So the test follows the warning: once the other file reads its
+        times too, `10:00` matches `10:00:00`, and nothing is warned of.
+        """
+        path = _csv(tmp_path, "id,at\n1,10:00\n2,10:01\n3,10:02\n", "times.csv")
+        times = SourceConfig(path=path, options={"try_parse_dates": True})
+        other = _csv(tmp_path, "id,at\n1,10:00:00\n2,10:01:00\n3,N/A\n", "other.csv")
+        config = DiffConfig(primary_keys=["id"])
+
+        plain = DiffEngine.run_from_configs(
+            config, times, SourceConfig(path=other, options={"try_parse_dates": True})
+        )
+
+        assert plain.summary.column_mismatches == {"at": 3}
+        assert caplog.messages == [
+            f"Read 'at' of the csv file '{path}' as the text the file holds, since the other "
+            "side holds text there, though try_parse_dates reads a time of day in it. Text "
+            "that writes a time another way then differs, as 10:00 does from 10:00:00. The "
+            "column compares as times only where both sides hold times: where the other side "
+            "is a csv file, set try_parse_dates there too, and name each value that is no time "
+            "in its null_values option."
+        ]
+        caplog.clear()
+        advised = SourceConfig(
+            path=other, options={"try_parse_dates": True, "null_values": ["N/A"]}
+        )
+        followed = DiffEngine.run_from_configs(config, times, advised)
+        assert followed.changed["id"].to_list() == [3]
+        assert (
+            followed.changed.schema["at_source"] == followed.changed.schema["at_target"] == pl.Time
+        )
+        assert caplog.messages == []
+
+    @pytest.mark.parametrize("csv_is", ["source", "target"])
+    @pytest.mark.parametrize("other", ["csv", "parquet"])
+    @pytest.mark.parametrize(
+        ("first", "second", "dtype"),
+        [
+            pytest.param("01/02/2026", "03/02/2026", "Date", id="date"),
+            pytest.param("01/02/2026 10:00:00", "03/02/2026 10:00:00", "Datetime", id="timestamp"),
+        ],
+    )
+    def test_a_date_key_the_option_read_stops_the_run_against_a_key_of_text(
+        self, tmp_path: Path, csv_is: str, other: str, first: str, second: str, dtype: CastTarget
+    ) -> None:
+        """Ensure a date key against text stops the run, and the `cast_to` it names pairs the rows.
+
+        Read as text for the other side, the key paired no row with the same
+        date in ISO 8601 form, and the run reported every row as added and
+        as removed.
+        """
+        keyed = SourceConfig(
+            path=_csv(tmp_path, f"day,v\n{first},a\n{second},b\n", "keyed.csv"),
+            options={"try_parse_dates": True},
+        )
+        iso = [f"2026-02-0{day}{first[10:].replace(' ', 'T')}" for day in (1, 3)]
+        held = pl.DataFrame({"day": iso, "v": ["a", "c"]})
+        path = tmp_path / f"text.{other}"
+        getattr(held, f"write_{other}")(path)
+        text = SourceConfig(path=str(path))
+        sides = (keyed, text) if csv_is == "source" else (text, keyed)
+        read = str(LoaderFactory.load(keyed).collect_schema()["day"])
+        assert read.startswith(dtype)
+        types = [read if side is keyed else "String" for side in sides]
+
+        with pytest.raises(ConfigError) as stopped:
+            DiffEngine.run_from_configs(DiffConfig(primary_keys=["day"]), *sides)
+
+        assert str(stopped.value) == (
+            "Rows pair only on keys of one type, or of two integer or two float types, and "
+            f"these primary keys hold two other types: 'day' ({types[0]} in the source, "
+            f"{types[1]} in the target). Give each a rule with cast_to, such as cast_to: "
+            f"{dtype}, so both sides hold one type."
+        )
+        cast = DiffConfig(
+            primary_keys=["day"], rules=[DiffRule(column_names=["day"], cast_to=dtype)]
+        )
+        summary = DiffEngine.run_from_configs(cast, *sides).summary
+        assert (summary.added_count, summary.removed_count) == (0, 0)
+        assert summary.column_mismatches == {"v": 1}
+
+    @pytest.mark.parametrize(
+        ("rows", "options"),
+        [
+            pytest.param("01/02/2026", {"try_parse_dates": True}, id="dates-on-both-sides"),
+            pytest.param("2026-02-01", {}, id="iso-text-on-both-sides"),
+            pytest.param("01/02/2026", {}, id="other-text-on-both-sides"),
+        ],
+    )
+    def test_a_date_key_of_one_type_on_both_sides_pairs_its_rows(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        rows: str,
+        options: dict[str, Any],
+    ) -> None:
+        """Ensure two files that hold a date key one way pair on it, with no warning."""
+        left = _csv(tmp_path, f"day,v\n{rows},a\n", "legacy.csv")
+        right = _csv(tmp_path, f"day,v\n{rows},b\n", "modern.csv")
+
+        summary = DiffEngine.run_from_configs(
+            DiffConfig(primary_keys=["day"]),
+            SourceConfig(path=left, options=options),
+            SourceConfig(path=right, options=options),
+        ).summary
+
+        assert (summary.added_count, summary.removed_count) == (0, 0)
+        assert summary.column_mismatches == {"v": 1}
+        assert caplog.messages == []
+
+    @pytest.mark.parametrize(
+        ("rules", "warned"),
+        [
+            pytest.param([], True, id="no-rule"),
+            pytest.param(
+                [DiffRule(column_names=["at"], datetime_format="%H:%M")], False, id="format"
+            ),
+        ],
+    )
+    def test_a_time_key_read_as_text_is_not_called_a_number(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        rules: list[DiffRule],
+        warned: bool,
+    ) -> None:
+        """Ensure a key of times pairs on the text both files hold, with the warning about a time alone.
+
+        The warning about a key read as text speaks of a key that is no plain
+        number, and of `pad_zeros`, which is no help for a time of day.
+        """
+        left = _csv(tmp_path, "at,v\n10:00,a\n10:01,b\n", "legacy.csv")
+        right = _csv(tmp_path, "at,v\n10:00,a\n10:01,c\n", "modern.csv")
+
+        summary = DiffEngine.run_from_configs(
+            DiffConfig(primary_keys=["at"], rules=rules),
+            SourceConfig(path=left, options={"try_parse_dates": True}),
+            SourceConfig(path=right),
+        ).summary
+
+        assert (summary.added_count, summary.removed_count) == (0, 0)
+        assert summary.column_mismatches == {"v": 1}
+        assert [message.partition(", since")[0] for message in caplog.messages] == (
+            [f"Read 'at' of the csv file '{left}' as the text the file holds"] if warned else []
+        )
 
     def test_it_logs_the_columns_it_reads_as_text_for_the_other_side(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
