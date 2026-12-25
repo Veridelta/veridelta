@@ -604,6 +604,109 @@ class TestDuckDBPushdown:
         assert {key: getattr(pushdown.summary, key) for key in expected} == expected
 
     @pytest.mark.parametrize(
+        ("columns", "legacy", "modern", "expected"),
+        [
+            pytest.param(
+                "id INTEGER, v UUID",
+                "(1, '00000000-0000-0000-0000-000000000001')",
+                "(1, '00000000-0000-0000-0000-000000000001')",
+                {"is_match": True},
+                id="one-uuid-value",
+            ),
+            pytest.param(
+                "id INTEGER, v UUID",
+                "(1, '00000000-0000-0000-0000-000000000001')",
+                "(1, '00000000-0000-0000-0000-000000000002')",
+                {"changed_count": 1, "column_mismatches": {"v": 1}},
+                id="two-uuid-values",
+            ),
+            pytest.param(
+                "id UUID, v INTEGER",
+                "('00000000-0000-0000-0000-000000000001', 1), "
+                "('00000000-0000-0000-0000-000000000002', 1)",
+                "('00000000-0000-0000-0000-000000000001', 1), "
+                "('00000000-0000-0000-0000-000000000003', 1)",
+                {"added_count": 1, "removed_count": 1, "changed_count": 0},
+                id="uuid-keys",
+            ),
+            pytest.param(
+                "id INTEGER, v JSON",
+                """(1, '{"a": 1}')""",
+                """(1, '{"a": 1}')""",
+                {"is_match": True},
+                id="one-json-value",
+            ),
+            pytest.param(
+                "id INTEGER, v JSON",
+                """(1, '{"a": 1}')""",
+                """(1, '{"a": 2}')""",
+                {"changed_count": 1, "column_mismatches": {"v": 1}},
+                id="two-json-values",
+            ),
+            pytest.param(
+                "id JSON, v INTEGER",
+                """('{"a": 1}', 1)""",
+                """('{"a": 1}', 2)""",
+                {"added_count": 0, "removed_count": 0, "changed_count": 1},
+                id="json-keys",
+            ),
+        ],
+    )
+    def test_it_compares_a_type_duckdb_hands_over_as_text(
+        self, tmp_path: Path, columns: str, legacy: str, modern: str, expected: dict[str, object]
+    ) -> None:
+        """Ensure a `UUID` or `JSON` column gives the local verdict, for values and keys.
+
+        DuckDB hands both to Polars as text, so pushdown compares them as
+        text, and DuckDB takes a collation only on a `VARCHAR`.
+        """
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            f"CREATE TABLE legacy ({columns})",
+            f"CREATE TABLE modern ({columns})",
+            f"INSERT INTO legacy VALUES {legacy}",
+            f"INSERT INTO modern VALUES {modern}",
+        )
+        config = DiffConfig(primary_keys=["id"])
+
+        pushdown = DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+        local = DiffEngine.run_from_configs(config, *_sides(database, pushdown=False))
+
+        assert pushdown.summary.model_dump() == local.summary.model_dump()
+        assert {key: getattr(pushdown.summary, key) for key in expected} == expected
+
+    @pytest.mark.parametrize(
+        ("rule", "is_match"),
+        [
+            pytest.param({"regex_replace": {"[12]$": ""}}, True, id="a-regex"),
+            pytest.param({"whitespace_mode": "both"}, False, id="a-trim"),
+            pytest.param({"case_insensitive": True}, False, id="a-case-fold"),
+        ],
+    )
+    def test_it_applies_a_text_rule_to_a_uuid(
+        self, tmp_path: Path, rule: dict[str, Any], is_match: bool
+    ) -> None:
+        """Ensure a rule that reads text reads a `UUID` column as a local run does.
+
+        DuckDB's `TRIM`, `LOWER`, and `regexp_replace` take a `VARCHAR` and
+        refuse a `UUID`.
+        """
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            "CREATE TABLE legacy (id INTEGER, v UUID)",
+            "CREATE TABLE modern (id INTEGER, v UUID)",
+            "INSERT INTO legacy VALUES (1, '00000000-0000-0000-0000-000000000001')",
+            "INSERT INTO modern VALUES (1, '00000000-0000-0000-0000-000000000002')",
+        )
+        config = DiffConfig(primary_keys=["id"], rules=[DiffRule(column_names=["v"], **rule)])
+
+        pushdown = DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+        local = DiffEngine.run_from_configs(config, *_sides(database, pushdown=False))
+
+        assert pushdown.summary.model_dump() == local.summary.model_dump()
+        assert pushdown.summary.is_match is is_match
+
+    @pytest.mark.parametrize(
         ("rule", "match"),
         [
             pytest.param(

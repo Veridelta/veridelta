@@ -770,7 +770,10 @@ does, character for character, or None where no run has shown the dialect needs 
 _TEXT_ENTRIES: Final[dict[SQLDialect, str | None]] = {
     SQLDialect.SNOWFLAKE: None,
     SQLDialect.DATABRICKS: None,
-    SQLDialect.DUCKDB: None,
+    # A UUID or a JSON column is text to Polars, and DuckDB takes a collation, a trim, a
+    # case fold, and a regular expression only on a VARCHAR. The cast leaves a VARCHAR as
+    # it is, and writes the other two as the text a local run reads.
+    SQLDialect.DUCKDB: "CAST({} AS VARCHAR)",
     SQLDialect.BIGQUERY: None,
     # `citext` and `character(n)` compare by their own rules, a `jsonb` by its parsed value,
     # and a regular expression refuses a nondeterministic collation. `concat` writes each

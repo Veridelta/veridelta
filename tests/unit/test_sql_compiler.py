@@ -1004,8 +1004,8 @@ class TestKeyNormalization:
         )
 
         whitespace = f"'{_WHITESPACE_CHARACTERS}'"
-        assert f'LOWER(TRIM("src"."id", {whitespace})) AS "id"' in sql
-        assert f'LOWER(TRIM("tgt"."id", {whitespace})) AS "id"' in sql
+        assert f'LOWER(TRIM(CAST("src"."id" AS VARCHAR), {whitespace})) AS "id"' in sql
+        assert f'LOWER(TRIM(CAST("tgt"."id" AS VARCHAR), {whitespace})) AS "id"' in sql
         assert 'ON ("src"."id" COLLATE C) = ("tgt"."id" COLLATE C)' in sql
 
     def test_it_reads_a_renamed_key_under_its_stored_name(self) -> None:
@@ -1112,7 +1112,7 @@ class TestDuplicateKeyQuery:
             types={"id": pl.String()},
         )
 
-        assert 'SELECT LOWER("src"."id") AS "id" FROM "src_tbl" AS "src"' in sql
+        assert 'SELECT LOWER(CAST("src"."id" AS VARCHAR)) AS "id" FROM "src_tbl" AS "src"' in sql
 
     def test_it_reads_the_target_under_its_own_spelling(self) -> None:
         """Ensure the target side reads the renamed key and skips the source-only crosswalk."""
@@ -1708,10 +1708,8 @@ class TestUnparsedQuery:
         )
 
         assert query is not None
-        text = (
-            """CASE WHEN ("src"."seen" COLLATE C) IN (('N/A' COLLATE C)) """
-            """THEN NULL ELSE "src"."seen" END"""
-        )
+        seen = 'CAST("src"."seen" AS VARCHAR)'
+        text = f"CASE WHEN ({seen} COLLATE C) IN (('N/A' COLLATE C)) THEN NULL ELSE {seen} END"
         assert query.statement == (
             f"SELECT COALESCE(SUM(CASE WHEN {text} IS NOT NULL AND "
             f"(try_strptime({text}, '%Y-%m-%d') IS NULL OR "
@@ -1749,8 +1747,9 @@ class TestUnparsedQuery:
 
         assert query is not None
         assert query.statement == (
-            'SELECT COALESCE(SUM(CASE WHEN "src"."seen" IS NOT NULL AND '
-            """try_strptime("src"."seen", '%Y-%m-%d ') IS NULL THEN 1 ELSE 0 END), 0) """
+            'SELECT COALESCE(SUM(CASE WHEN CAST("src"."seen" AS VARCHAR) IS NOT NULL AND '
+            """try_strptime(CAST("src"."seen" AS VARCHAR), '%Y-%m-%d ') IS NULL """
+            "THEN 1 ELSE 0 END), 0) "
             'AS "_veridelta_unparsed_0" FROM "s" AS "src"'
         )
 
@@ -1843,10 +1842,8 @@ class TestUnconvertedCounts:
         )
 
         assert query is not None
-        text = (
-            """CASE WHEN ("src"."code" COLLATE C) IN (('N/A' COLLATE C)) """
-            """THEN NULL ELSE "src"."code" END"""
-        )
+        code = 'CAST("src"."code" AS VARCHAR)'
+        text = f"CASE WHEN ({code} COLLATE C) IN (('N/A' COLLATE C)) THEN NULL ELSE {code} END"
         assert query.statement == (
             f"SELECT COALESCE(SUM(CASE WHEN {text} IS NOT NULL AND NOT "
             f"(regexp_full_match({text}, '[+-]?[0-9]+') AND TRY_CAST({text} AS BIGINT) "
