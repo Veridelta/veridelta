@@ -44,10 +44,10 @@ from veridelta.connectors import (
     database,
 )
 from veridelta.connectors.base import (
-    mask_secrets,
     masking_first,
     names_another_machine,
     read_subject,
+    redacted,
     without_queries,
 )
 from veridelta.connectors.database import connection_uri, connectorx_url, sqlite_path
@@ -150,10 +150,10 @@ class TestSharedHelpers:
 
     def test_it_masks_each_set_secret_longest_first(self) -> None:
         """Ensure a secret inside another is masked whole, and an unset one changes nothing."""
-        masked = mask_secrets("key=hunter22 pass=hunter2 token=", "hunter2", "hunter22", None, "")
+        masked = redacted("key=hunter22 pass=hunter2 token=", "hunter2", "hunter22", None, "")
 
         assert masked == "key=*** pass=*** token="
-        assert mask_secrets("nothing set", None) == "nothing set"
+        assert redacted("nothing set", None) == "nothing set"
 
     def test_it_applies_a_callers_mask_before_any_secret_only_inside_its_block(self) -> None:
         """Ensure a caller's value is masked whole before a shorter secret can cut it.
@@ -164,8 +164,8 @@ class TestSharedHelpers:
         text = 'failed for user "LedgerReader"'
 
         with masking_first(lambda shown: shown.replace("LedgerReader", "***")):
-            inside = mask_secrets(text, "e")
-        outside = mask_secrets(text, "e")
+            inside = redacted(text, "e")
+        outside = redacted(text, "e")
 
         assert inside == 'fail***d for us***r "***"'
         assert outside == 'fail***d for us***r "L***dg***rR***ad***r"'

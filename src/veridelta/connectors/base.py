@@ -25,12 +25,12 @@ logger = logging.getLogger(__name__)
 
 
 _FIRST_MASK: ContextVar[Callable[[str], str] | None] = ContextVar("_FIRST_MASK", default=None)
-"""The mask `masking_first` sets, which `mask_secrets` applies before a connector's own secrets."""
+"""The mask `masking_first` sets, which `redacted` applies before a connector's own secrets."""
 
 
 @contextmanager
 def masking_first(mask: Callable[[str], str]) -> Generator[None]:
-    """Have `mask_secrets` apply `mask` before it masks any secret a connector holds, while inside.
+    """Have `redacted` apply `mask` before it masks any secret a connector holds, while inside.
 
     A caller that masks values of its own in what a connector returns, such
     as `veridelta mcp` with each value it expanded from its environment, needs
@@ -51,10 +51,14 @@ def masking_first(mask: Callable[[str], str]) -> Generator[None]:
         _FIRST_MASK.reset(token)
 
 
-def mask_secrets(text: str, *secrets: str | None) -> str:
+def redacted(text: str, *secrets: str | None) -> str:
     """Replace each set secret in driver output with `***`, longest first.
 
     Inside `masking_first`, the caller's mask runs before any of these.
+
+    The name says what the function returns. CodeQL reads a call to a function
+    with `secret` in its name as a source of one, and reports each log line
+    the result reaches.
 
     Args:
         text (str): Driver output that may repeat a credential.

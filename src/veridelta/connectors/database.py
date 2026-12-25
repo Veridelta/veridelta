@@ -39,10 +39,10 @@ from veridelta.connectors.base import (
     PushdownSession,
     ReaderConnector,
     driver_said,
-    mask_secrets,
     names_another_machine,
     optional_module,
     read_subject,
+    redacted,
     statement_failure,
 )
 from veridelta.connectors.sql import (
@@ -723,7 +723,7 @@ def _scrub(config: DatabaseConfig, text: str) -> str:
     for name, value in parse_qsl(parts.query):
         if any(word in name.lower() for word in _CREDENTIAL_PARAMETERS):
             secrets.update({value, quote(value, safe="")})
-    return mask_secrets(text, *secrets)
+    return redacted(text, *secrets)
 
 
 def connectorx_url(config: DatabaseConfig) -> SplitResult:

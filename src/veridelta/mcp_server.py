@@ -61,9 +61,9 @@ from veridelta._reading import checking_file_names
 from veridelta.config import Reference, load_config_with_hook
 from veridelta.connectors.base import (
     driver_text,
-    mask_secrets,
     masking_first,
     names_another_machine,
+    redacted,
     shown_location,
     without_queries,
 )
@@ -1666,7 +1666,7 @@ def _refuse_outside(
     when it is a folder, so each entry under it is checked too, as `_under`
     lists them.
     """
-    named = f"{setting} '{mask_secrets(local, password)}'" if quoted else setting
+    named = f"{setting} '{redacted(local, password)}'" if quoted else setting
     pattern = expanded and bool(_GLOB_CHARACTERS.intersection(location + local))
     if pattern and local != location:  # A `file:` URI, which `_local_paths` decoded.
         raise ConfigError(

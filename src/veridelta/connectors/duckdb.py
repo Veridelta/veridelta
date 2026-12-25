@@ -61,9 +61,9 @@ from veridelta.connectors.base import (
     PushdownQueryType,
     PushdownSession,
     ReaderConnector,
-    mask_secrets,
     optional_module,
     read_subject,
+    redacted,
     statement_failure,
 )
 from veridelta.connectors.sql import (
@@ -394,7 +394,7 @@ class DuckDBConnector(ReaderConnector):
             )
             raise ConnectorError(
                 f"DuckDB read of {self._subject} from '{self._config.database}' failed: "
-                f"{mask_secrets(str(exc), token)}",
+                f"{redacted(str(exc), token)}",
                 quotes_data=True,
             ) from None
         logger.info(
@@ -458,7 +458,7 @@ class DuckDBPushdownSession(PushdownSession):
             logger.warning("DuckDB connection to %s failed", self._config.database)
             raise ConnectorError(
                 f"DuckDB connection to '{self._config.database}' failed: "
-                f"{mask_secrets(str(exc), token)}"
+                f"{redacted(str(exc), token)}"
             ) from None
         logger.info("Connected to DuckDB database %s", self._config.database)
         self._connection, self._spill, self._token = connection, spill, token
@@ -511,7 +511,7 @@ class DuckDBPushdownSession(PushdownSession):
             raise statement_failure(
                 f"DuckDB {query_type} statement on '{self._config.database}'",
                 query_type,
-                mask_secrets(str(exc), self._token),
+                redacted(str(exc), self._token),
             ) from None
         logger.info(
             "Ran DuckDB %s statement on %s in %.3fs, %d rows",

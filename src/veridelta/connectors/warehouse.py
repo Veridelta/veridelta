@@ -24,8 +24,8 @@ import polars as pl
 from veridelta.connectors.base import (
     PushdownQueryType,
     PushdownSession,
-    mask_secrets,
     optional_module,
+    redacted,
     statement_failure,
 )
 from veridelta.connectors.sql import SQLDialect, SQLPushdownCompiler
@@ -284,7 +284,7 @@ class SnowflakeConnector(_CursorSession):
         except Exception as exc:
             logger.warning("Snowflake connection to account %s failed", config.account)
             # Not chained: a traceback would print the driver's message unmasked.
-            message = mask_secrets(str(exc), config.password, config.private_key_passphrase)
+            message = redacted(str(exc), config.password, config.private_key_passphrase)
             raise ConnectorError(f"Failed to connect to Snowflake: {message}") from None
         logger.info(
             "Connected to Snowflake account %s, warehouse %s",
@@ -346,7 +346,7 @@ class DatabricksConnector(_CursorSession):
         except Exception as exc:
             logger.warning("Databricks connection to %s failed", self._config.server_hostname)
             # Not chained: a traceback would print the driver's message unmasked.
-            message = mask_secrets(str(exc), self._config.access_token)
+            message = redacted(str(exc), self._config.access_token)
             raise ConnectorError(f"Failed to connect to Databricks: {message}") from None
         logger.info(
             "Connected to Databricks host %s, path %s",
