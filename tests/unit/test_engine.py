@@ -432,6 +432,39 @@ class TestStructuralAlignment:
         assert summary.is_match is True
         assert summary.total_mismatches == 0
 
+    @pytest.mark.parametrize("held_by", ["both", "source", "target"])
+    def test_it_refuses_a_column_named_as_the_columns_it_adds(self, held_by: str) -> None:
+        """Ensure a stored column that ends in the engine's own suffix is never left out silently.
+
+        The comparison skips every column of that name, so `5` against `6`
+        there would pass with the column in no list of the summary.
+        """
+        odd = "b__veridelta_original"
+        src = pl.LazyFrame({"id": [1], "a": ["x"], **({odd: [5]} if held_by != "target" else {})})
+        tgt = pl.LazyFrame({"id": [1], "a": ["x"], **({odd: [6]} if held_by != "source" else {})})
+        config = DiffConfig(primary_keys=["id"], schema_mode="intersection")
+
+        with pytest.raises(ConfigError) as caught:
+            DiffEngine(config, src, tgt).run()
+
+        assert str(caught.value) == (
+            f"Column '{odd}' ends in '__veridelta_original', which names the columns the "
+            "comparison adds for itself, so it would not be compared. Rename it where it is "
+            "stored, or leave it out with a rule that sets ignore: true."
+        )
+
+    def test_it_names_such_a_column_as_ignored_under_a_rule(self) -> None:
+        """Ensure the rule the refusal names runs the comparison, and the summary lists the column."""
+        odd = "b__veridelta_original"
+        src = pl.LazyFrame({"id": [1], "a": ["x"], odd: [5]})
+        tgt = pl.LazyFrame({"id": [1], "a": ["x"], odd: [6]})
+        config = DiffConfig(primary_keys=["id"], rules=[DiffRule(column_names=[odd], ignore=True)])
+
+        summary = DiffEngine(config, src, tgt).run().summary
+
+        assert summary.is_match is True
+        assert summary.ignored_columns == [odd]
+
     def test_it_drops_columns_flagged_with_ignore_from_both_datasets(self) -> None:
         """Ensure PII or irrelevant columns are excluded from the comparison."""
         src = pl.DataFrame({"id": [1], "secret_hash": ["abc"], "val": [10]})

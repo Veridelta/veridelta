@@ -70,6 +70,7 @@ from veridelta._resolution import (
     mixed_key_types_error,
     normalize_header_names,
     polars_datetime_format,
+    quoted_list,
     refuse_nothing_compared,
     reject_unzoned_timezone,
     rewrites_values,
@@ -1170,12 +1171,32 @@ class DiffEngine:
     def _plan(self) -> tuple[list[str], list[pl.Expr]]:
         """Align, validate, and normalize both frames, then build the comparisons."""
         self._align_structure()
+        self._refuse_reserved_names()
         self._validate_schema()
         self._counted_columns = self._keep_original_values()
         self._normalize_sides()
         compared, expressions = self._match_expressions()
         refuse_nothing_compared(compared, self._scope, self._sides)
         return compared, expressions
+
+    def _refuse_reserved_names(self) -> None:
+        """Refuse a column whose name ends in the suffix of the columns this engine adds.
+
+        `_keep_original_values` names each hash column with `_ORIGINAL_SUFFIX`,
+        and the comparison leaves every such column out. A stored column of
+        that name would be left out with it, and listed nowhere.
+
+        Raises:
+            ConfigError: If either side holds such a column that no rule ignores.
+        """
+        names = [*self.source.collect_schema().names(), *self.target.collect_schema().names()]
+        reserved = list(dict.fromkeys(name for name in names if name.endswith(_ORIGINAL_SUFFIX)))
+        if reserved:
+            raise ConfigError(
+                f"Column {quoted_list(reserved)} ends in '{_ORIGINAL_SUFFIX}', which names the "
+                "columns the comparison adds for itself, so it would not be compared. Rename "
+                "it where it is stored, or leave it out with a rule that sets ignore: true."
+            )
 
     def _keep_original_values(self) -> list[str]:
         """Hash each original value a rule rewrites, when counts are asked for.
