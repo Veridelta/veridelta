@@ -62,8 +62,10 @@ def failed_import(extra: str, needed_for: str, error: ImportError) -> str:
     An extra can be installed and an import still fail: a module the extra
     needs is absent, or a release of one is too old. So the message names the
     module that failed, from the error or from the import error that caused
-    it, and never says the extra is absent. It quotes none of the error's own
-    text, which can hold a path of this machine.
+    it, and never says the extra is absent. Nor does it say the extra brings
+    the module: a reader can import one no extra names, as PyIceberg imports
+    `adlfs` for a table in Azure. It quotes none of the error's own text,
+    which can hold a path of this machine.
 
     Args:
         extra (str): The extra, such as `iceberg`.
@@ -72,8 +74,8 @@ def failed_import(extra: str, needed_for: str, error: ImportError) -> str:
         error (ImportError): The import error the reader raised.
 
     Returns:
-        str: The module that failed to import, and the commands that install
-            the extra.
+        str: The module that failed to import, the commands that install
+            the extra, and what to do when the extra is already installed.
     """
     cause: BaseException | None = error
     module, seen = None, set[int]()
@@ -84,8 +86,9 @@ def failed_import(extra: str, needed_for: str, error: ImportError) -> str:
         cause = cause.__cause__ or cause.__context__
     failed = f"the module '{module}'" if module else "a module"
     return (
-        f"{needed_for} could not import {failed}, which the optional '{extra}' extra "
-        f"installs. {_install(extra)}"
+        f"{needed_for} could not import {failed}. It reads through the optional '{extra}' "
+        f"extra. {_install(extra)}. If the extra is installed, install or upgrade the "
+        "package that provides that module."
     )
 
 

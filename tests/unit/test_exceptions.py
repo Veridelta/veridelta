@@ -31,9 +31,21 @@ class TestFailedImport:
         error = ModuleNotFoundError("No module named 'pyarrow'", name="pyarrow")
 
         assert failed_import("iceberg", "Reading an Iceberg table", error) == (
-            "Reading an Iceberg table could not import the module 'pyarrow', which the "
-            "optional 'iceberg' extra installs. Install it with: pip install "
-            "'veridelta[iceberg]', or with uv: uv add 'veridelta[iceberg]'"
+            "Reading an Iceberg table could not import the module 'pyarrow'. It reads "
+            "through the optional 'iceberg' extra. Install it with: pip install "
+            "'veridelta[iceberg]', or with uv: uv add 'veridelta[iceberg]'. If the extra is "
+            "installed, install or upgrade the package that provides that module."
+        )
+
+    def test_it_does_not_say_the_extra_brings_a_module_it_does_not_name(self) -> None:
+        """Ensure a module no extra names, as `adlfs` for Iceberg in Azure, is not laid on the extra."""
+        error = ModuleNotFoundError("No module named 'adlfs'", name="adlfs")
+
+        message = failed_import("iceberg", "Reading an Iceberg table", error)
+
+        assert "installs" not in message
+        assert message.endswith(
+            "If the extra is installed, install or upgrade the package that provides that module."
         )
 
     def test_it_names_the_module_behind_an_error_that_names_none(self) -> None:
@@ -61,9 +73,10 @@ class TestFailedImport:
         message = failed_import("delta", "Reading a Delta Lake table", error)
 
         assert message == (
-            "Reading a Delta Lake table could not import a module, which the optional "
-            "'delta' extra installs. Install it with: pip install 'veridelta[delta]', or "
-            "with uv: uv add 'veridelta[delta]'"
+            "Reading a Delta Lake table could not import a module. It reads through the "
+            "optional 'delta' extra. Install it with: pip install 'veridelta[delta]', or "
+            "with uv: uv add 'veridelta[delta]'. If the extra is installed, install or "
+            "upgrade the package that provides that module."
         )
         assert "/srv" not in message
 

@@ -188,7 +188,7 @@ primary_keys: ["event_id"]
 `storage_options` is a map of strings, such as credentials, the region, and other object store settings. The two table formats name their keys differently:
 
 - A Delta Lake table takes the names deltalake reads, such as `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_ENDPOINT_URL`.
-- An Iceberg table takes PyIceberg's names, such as `s3.region`, `s3.access-key-id`, `s3.secret-access-key`, `s3.session-token`, and `s3.endpoint`, or `adls.account-name` and `adls.account-key` in Azure.
+- An Iceberg table takes PyIceberg's names, such as `s3.region`, `s3.access-key-id`, `s3.secret-access-key`, `s3.session-token`, and `s3.endpoint`, or `adls.account-name` and `adls.account-key` in Azure. PyIceberg reads an `abfs://` or `abfss://` table through the `adlfs` package, which the `iceberg` extra does not bring: install `adlfs` beside the extra, or the read stops with an error that names the module. No reader takes a `wasbs://` URI, so write the table's URI as `abfss://`.
 
 PyIceberg reads an Iceberg table's metadata with its own names alone, and ignores any other key without a message. So an Iceberg source that sets `AWS_ENDPOINT_URL` or `AWS_ACCESS_KEY_ID` reads its metadata from the default AWS endpoint, with whatever credentials the machine holds. Polars, which reads the data files, reads PyIceberg's names for the endpoint, the keys, the session token, and the region too, so those names serve both. Neither vocabulary has run against a live or emulated store, as [What the tests read](#what-the-tests-read) says.
 
