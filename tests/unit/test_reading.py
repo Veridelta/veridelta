@@ -335,6 +335,16 @@ def _is_a_plain_number(text: str) -> bool:
     return Decimal(text) == Decimal(repr(float(text)))
 
 
+_DATE_FORMS: list[Any] = [
+    pytest.param("2026-01-02", "2026-01-03", id="iso-date"),
+    pytest.param("02/01/2026", "03/01/2026", id="day-first-date"),
+    pytest.param("2026-01-02T10:00:00", "2026-01-03T10:00:00", id="iso-timestamp"),
+    pytest.param("2026-01-02 10:00:00", "2026-01-03 10:00:00", id="timestamp-after-a-space"),
+    pytest.param("02/01/2026 10:00:00", "03/01/2026 10:00:00", id="day-first-timestamp"),
+]
+"""Two values of a column that `try_parse_dates` reads as dates or timestamps, in each form."""
+
+
 class TestCsvTypesInAComparison:
     """What the type rule changes in a verdict."""
 
@@ -560,6 +570,116 @@ class TestCsvTypesInAComparison:
         ).summary
 
         assert summary.column_mismatches == {"n": 1}
+
+    @pytest.mark.parametrize("odd_side", ["source", "target"])
+    @pytest.mark.parametrize(("first", "second"), _DATE_FORMS)
+    def test_dates_only_one_file_reads_report_the_one_cell_that_differs(
+        self, tmp_path: Path, first: str, second: str, odd_side: str
+    ) -> None:
+        """Ensure a date column with one value that is no date in one file reports that row alone.
+
+        Under `try_parse_dates`, the column is a date in one file and text in
+        the other. Text matches a date only in ISO 8601 form, so compared
+        across the two types, a day-first date would differ from the same
+        characters on every row.
+        """
+        dates = SourceConfig(
+            path=_csv(tmp_path, f"id,day\n1,{first}\n2,{second}\n3,{second}\n", "dates.csv"),
+            options={"try_parse_dates": True},
+        )
+        odd = SourceConfig(
+            path=_csv(tmp_path, f"id,day\n1,{first}\n2,{second}\n3,N/A\n", "odd.csv"),
+            options={"try_parse_dates": True},
+        )
+        assert LoaderFactory.load(dates).collect_schema()["day"].is_temporal()
+        assert LoaderFactory.load(odd).collect_schema()["day"] == pl.String
+        sides = (odd, dates) if odd_side == "source" else (dates, odd)
+
+        result = DiffEngine.run_from_configs(DiffConfig(primary_keys=["id"]), *sides)
+
+        assert result.summary.column_mismatches == {"day": 1}
+        assert result.changed["id"].to_list() == [3]
+        cells = (result.changed["day_source"].item(), result.changed["day_target"].item())
+        assert cells == (("N/A", second) if odd_side == "source" else (second, "N/A"))
+
+    @pytest.mark.parametrize("csv_is", ["source", "target"])
+    @pytest.mark.parametrize(("first", "second"), _DATE_FORMS)
+    def test_dates_a_file_reads_compare_as_text_against_text_of_another_format(
+        self, tmp_path: Path, first: str, second: str, csv_is: str
+    ) -> None:
+        """Ensure a date `try_parse_dates` read is the text it was read from, against a text column.
+
+        A Parquet column of text that holds dates matches the CSV file
+        written from it, and one cell of other text is one changed row.
+        """
+        csv = SourceConfig(
+            path=_csv(tmp_path, f"id,day\n1,{first}\n2,{second}\n3,{second}\n"),
+            options={"try_parse_dates": True},
+        )
+        assert LoaderFactory.load(csv).collect_schema()["day"].is_temporal()
+        for name, last, changed in (("same", second, {}), ("odd", "N/A", {"day": 1})):
+            path = tmp_path / f"{name}.parquet"
+            pl.DataFrame({"id": [1, 2, 3], "day": [first, second, last]}).write_parquet(path)
+            typed = SourceConfig(path=str(path))
+            sides = (csv, typed) if csv_is == "source" else (typed, csv)
+
+            summary = DiffEngine.run_from_configs(DiffConfig(primary_keys=["id"]), *sides).summary
+
+            assert {name: count for name, count in summary.column_mismatches.items() if count} == (
+                changed
+            )
+
+    @pytest.mark.parametrize("text_options", [{}, {"try_parse_dates": True}])
+    @pytest.mark.parametrize("dates_are", ["source", "target"])
+    def test_a_date_the_option_read_stays_a_date_under_a_rule_that_reads_the_other_side(
+        self, tmp_path: Path, dates_are: str, text_options: dict[str, Any]
+    ) -> None:
+        """Ensure `datetime_format` reads one side's text against the dates the other file read.
+
+        One file writes ISO 8601 dates and the other writes the month first,
+        which `try_parse_dates` leaves as text. One format reads one of the
+        two forms alone, so read as text for the other side, the ISO dates
+        would not fit it, and the run would stop.
+        """
+        iso = SourceConfig(
+            path=_csv(tmp_path, "id,day\n1,2026-01-05\n2,2026-02-10\n3,2026-03-15\n", "iso.csv"),
+            options={"try_parse_dates": True},
+        )
+        us_rows = "id,day\n1,01/05/2026\n2,02/10/2026\n3,03/16/2026\n"
+        us = SourceConfig(path=_csv(tmp_path, us_rows, "us.csv"), options=text_options)
+        assert LoaderFactory.load(us).collect_schema()["day"] == pl.String
+        sides = (iso, us) if dates_are == "source" else (us, iso)
+        rules = [DiffRule(column_names=["day"], datetime_format="%m/%d/%Y")]
+
+        result = DiffEngine.run_from_configs(DiffConfig(primary_keys=["id"], rules=rules), *sides)
+
+        assert result.summary.column_mismatches == {"day": 1}
+        assert result.changed["id"].to_list() == [3]
+
+    @pytest.mark.parametrize("csv_is", ["source", "target"])
+    def test_a_date_the_option_read_stays_a_date_under_a_cast_to_dates(
+        self, tmp_path: Path, csv_is: str
+    ) -> None:
+        """Ensure `cast_to: Date` compares a day-first file with ISO 8601 text as two dates.
+
+        With no rule, the two columns are compared as the text each holds,
+        which differs on every row.
+        """
+        csv = SourceConfig(
+            path=_csv(tmp_path, "id,day\n1,05/01/2026\n2,10/02/2026\n"),
+            options={"try_parse_dates": True},
+        )
+        path = tmp_path / "typed.parquet"
+        pl.DataFrame({"id": [1, 2], "day": ["2026-01-05", "2026-02-10"]}).write_parquet(path)
+        typed = SourceConfig(path=str(path))
+        sides = (csv, typed) if csv_is == "source" else (typed, csv)
+        cast = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["day"], cast_to="Date")]
+        )
+
+        assert DiffEngine.run_from_configs(cast, *sides).summary.is_match is True
+        plain = DiffEngine.run_from_configs(DiffConfig(primary_keys=["id"]), *sides).summary
+        assert plain.column_mismatches == {"day": 2}
 
     def test_it_logs_the_columns_it_reads_as_text_for_the_other_side(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture

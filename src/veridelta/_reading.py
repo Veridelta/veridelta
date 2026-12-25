@@ -23,7 +23,7 @@ from typing import Any, ClassVar, Final, NamedTuple, TypeGuard, cast
 import polars as pl
 
 from veridelta._csv_types import HEAD_ROWS, ColumnTypes, column_types, given_types
-from veridelta._resolution import CAST_TARGETS, quoted_list, rename_pairs
+from veridelta._resolution import CAST_TARGETS, match_rule, quoted_list, rename_pairs
 from veridelta.connectors.base import (
     ReaderConnector,
     driver_text,
@@ -1530,17 +1530,33 @@ def _holds_text(dtype: pl.DataType) -> bool:
     return isinstance(dtype, (pl.String, pl.Categorical, pl.Enum))
 
 
-def _text_on_the_other_side(side: _Side, other: _Side) -> list[str]:
-    """Name the columns one side reads as another type, and the other side as text."""
+def _read_as_dates(diff: DiffConfig, paired: str) -> bool:
+    """Say whether a rule on a column reads text as dates: a `datetime_format`, or a cast to one."""
+    rule = match_rule(diff.rules, paired)
+    return rule is not None and (
+        rule.datetime_format is not None or rule.cast_to in ("Date", "Datetime")
+    )
+
+
+def _text_on_the_other_side(diff: DiffConfig, side: _Side, other: _Side) -> list[str]:
+    """Name the columns one side reads as another type, and the other side as text.
+
+    Only `try_parse_dates` gives a column of `by_rule` a date, a timestamp, or
+    a time of day, and it takes the type from the column's values, as the
+    loader's rule takes a number. Text matches a date only in ISO 8601 form,
+    so a date the option read from `05/01/2026` would differ from that same
+    text on the other side, on every row. Such a column is read as text too,
+    unless a rule reads the other side's text as dates: the file's dates are
+    then what that text is compared with.
+    """
     return [
         name
         for paired, name in side.stored.items()
         if name in side.by_rule
         and side.schema[name] != pl.String
-        # Only `try_parse_dates` reads a date, and a type an option gives is the user's.
-        and not side.schema[name].is_temporal()
         and (theirs := other.stored.get(paired)) is not None
         and _holds_text(other.schema[theirs])
+        and not (side.schema[name].is_temporal() and _read_as_dates(diff, paired))
     ]
 
 
@@ -1562,9 +1578,10 @@ def settle_csv_types(
     is text, whatever the other side is: a CSV file, a file of another
     format, or a table. Equal cells then match, and cells that differ in any
     character are reported. Names pair as the comparison pairs them, after
-    `normalize_column_names` and each `rename_to`. A type the reader options
-    give is the user's, and stays: one `schema_overrides` names, and a date or
-    a timestamp that `try_parse_dates` read.
+    `normalize_column_names` and each `rename_to`. A type that `schema` or
+    `schema_overrides` names is the user's, and stays. A date or a timestamp
+    that `try_parse_dates` read stays only where a rule on the column reads
+    the other side's text as dates, with `datetime_format` or a `cast_to`.
 
     A primary key read as text this way pairs rows only where both sides
     write the key with the same characters. Between two CSV files that means
@@ -1589,7 +1606,7 @@ def settle_csv_types(
     )
     settled: list[pl.LazyFrame] = []
     for side, other in (sides, sides[::-1]):
-        columns = _text_on_the_other_side(side, other)
+        columns = _text_on_the_other_side(diff, side, other)
         if not columns:
             settled.append(side.frame)
             continue
