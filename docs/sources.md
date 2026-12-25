@@ -24,16 +24,18 @@ Each connector accepts the fields below and rejects any other key:
 The core package reads files. Every other connector, and Excel files, needs an optional extra:
 
 ```bash
-uv add 'veridelta[snowflake]'
-uv add 'veridelta[databricks]'
-uv add 'veridelta[bigquery]'
-uv add 'veridelta[delta]'
-uv add 'veridelta[iceberg]'
-uv add 'veridelta[database]'
-uv add 'veridelta[duckdb]'
-uv add 'veridelta[excel]'
-uv add 'veridelta[all]'
+pip install 'veridelta[snowflake]'
+pip install 'veridelta[databricks]'
+pip install 'veridelta[bigquery]'
+pip install 'veridelta[delta]'
+pip install 'veridelta[iceberg]'
+pip install 'veridelta[database]'
+pip install 'veridelta[duckdb]'
+pip install 'veridelta[excel]'
+pip install 'veridelta[all]'
 ```
+
+In a uv project, `uv add` takes the same name, as in `uv add 'veridelta[snowflake]'`. Each extra installed alone brings everything its reader imports, PyArrow included.
 
 ## Files
 

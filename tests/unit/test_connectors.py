@@ -558,6 +558,23 @@ class TestLakehouseConnectors:
         with pytest.raises(ConnectorError, match=r"uv add 'veridelta\[iceberg\]'"):
             connector.connect()
 
+    def test_it_names_the_module_an_installed_iceberg_extra_lacks(
+        self, static_table: MagicMock
+    ) -> None:
+        """Ensure a missing pyarrow is named, where the extra itself is installed.
+
+        PyIceberg raises its own error from the one that names pyarrow.
+        """
+        error = ModuleNotFoundError("Could not load a FileIO")
+        error.__cause__ = ModuleNotFoundError("No module named 'pyarrow'", name="pyarrow")
+        static_table.side_effect = error
+        connector = IcebergConnector(_iceberg_config())
+
+        with pytest.raises(ConnectorError, match="could not import the module 'pyarrow'") as info:
+            connector.connect()
+
+        assert "not installed" not in str(info.value)
+
     def test_it_logs_the_scan_it_opened_without_storage_options(
         self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -919,8 +936,9 @@ class TestDatabaseConnector:
         read.assert_not_called()
 
     def test_it_explains_missing_pyarrow_as_the_extra(self, mocker: MockerFixture) -> None:
-        """Ensure a partial install reads as the same install hint, not an import trace."""
-        _read_database(mocker, side_effect=ModuleNotFoundError("No module named 'pyarrow'"))
+        """Ensure a partial install names pyarrow and the install hint, not an import trace."""
+        absent = ModuleNotFoundError("No module named 'pyarrow'", name="pyarrow")
+        _read_database(mocker, side_effect=absent)
         connector = DatabaseConnector(
             DatabaseConfig(uri="postgresql://analyst@db.internal/sales", table="t")
         )
@@ -928,6 +946,7 @@ class TestDatabaseConnector:
         with pytest.raises(ConnectorError, match=r"uv add 'veridelta\[database\]'") as info:
             connector.connect()
 
+        assert "could not import the module 'pyarrow'" in str(info.value)
         assert info.value.__cause__ is None
 
     def test_it_refuses_a_table_for_a_scheme_it_cannot_quote(self, mocker: MockerFixture) -> None:

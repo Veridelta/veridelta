@@ -46,8 +46,8 @@ from veridelta.exceptions import (
     ConfigError,
     ConnectorError,
     VerideltaError,
+    failed_import,
     may_quote_data,
-    missing_extra,
 )
 from veridelta.models import DeltaLakeConfig, IcebergConfig, names_a_pyiceberg_class
 
@@ -59,8 +59,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _UNCONNECTED = "Lakehouse connector is not connected. Call connect() first."
-_DELTA_EXTRA = missing_extra("delta", "Reading a Delta Lake table")
-_ICEBERG_EXTRA = missing_extra("iceberg", "Reading an Iceberg table")
 # Before 2.2, Polars reads a Delta Lake partition's value from the file's
 # folder, so a text value of `''` stays `''`. From 2.2 it reads the value from
 # the log, as deltalake does, which reads `''` as null.
@@ -761,7 +759,7 @@ class DeltaLakeConnector(ReaderConnector):
             # version then fails here, named, instead of partway through a run.
             frame.collect_schema()
         except ImportError as exc:
-            raise ConnectorError(_DELTA_EXTRA) from exc
+            raise ConnectorError(failed_import("delta", "Reading a Delta Lake table", exc)) from exc
         except VerideltaError:
             # A refusal of a file the table lists, which names the file itself.
             raise
@@ -893,7 +891,7 @@ class IcebergConnector(ReaderConnector):
             else:
                 frame.head(1).collect()
         except ImportError as exc:
-            raise ConnectorError(_ICEBERG_EXTRA) from exc
+            raise ConnectorError(failed_import("iceberg", "Reading an Iceberg table", exc)) from exc
         except Exception as exc:
             where = shown_location(self._config.table_uri)
             logger.warning("Iceberg scan of %s failed", where)

@@ -1463,7 +1463,7 @@ class TestCIWorkflow:
         with (_ROOT / "pyproject.toml").open("rb") as file:
             dependencies = tomllib.load(file)["project"]["dependencies"]
         [polars] = [dependency for dependency in dependencies if dependency.startswith("polars")]
-        floor = re.fullmatch(r"polars>=([\d.]+)", polars)
+        floor = re.fullmatch(r"polars>=([\d.]+),<\d+", polars)
         steps = {step["name"]: step for step in job["steps"]}
 
         assert floor is not None, polars

@@ -57,7 +57,7 @@ from veridelta.connectors.sql import (
     compile_redshift_server_check,
     compile_tsql_server_checks,
 )
-from veridelta.exceptions import ConfigError, ConnectorError, missing_extra
+from veridelta.exceptions import ConfigError, ConnectorError, failed_import, missing_extra
 from veridelta.models import POSTGRES_SCHEMES, DatabaseConfig
 
 logger = logging.getLogger(__name__)
@@ -66,7 +66,8 @@ logger = logging.getLogger(__name__)
 # extras installed where it runs.
 connectorx: Any = optional_module("connectorx")
 
-_DATABASE_EXTRA = missing_extra("database", "Reading a database table")
+_NEEDS_EXTRA = "Reading a database table"
+_DATABASE_EXTRA = missing_extra("database", _NEEDS_EXTRA)
 _UNCONNECTED = "Database connector is not connected. Call connect() first."
 _SQLITE_PREFIX = "sqlite://"
 _LITERAL_RULES = "SELECT current_setting('standard_conforming_strings') AS value"
@@ -146,9 +147,9 @@ class DatabaseConnector(ReaderConnector):
                 self._refuse_dropped_rows(statement, uri)
         except ConnectorError:
             raise
-        except ImportError:
-            # A missing pyarrow surfaces here, and it is the same missing extra.
-            raise ConnectorError(_DATABASE_EXTRA) from None
+        except ImportError as exc:
+            # A missing pyarrow surfaces here, and the message names it.
+            raise ConnectorError(failed_import("database", _NEEDS_EXTRA, exc)) from None
         except Exception as exc:
             logger.warning(
                 "Database read of %s from %s failed after %.3fs",
@@ -367,8 +368,8 @@ class _ConnectorXPushdownSession(PushdownSession):
         started = time.perf_counter()
         try:
             frame = pl.read_database_uri(statement, uri)
-        except ImportError:
-            raise ConnectorError(_DATABASE_EXTRA) from None
+        except ImportError as exc:
+            raise ConnectorError(failed_import("database", _NEEDS_EXTRA, exc)) from None
         except Exception as exc:
             logger.warning(
                 "%s %s statement on %s failed after %.3fs",

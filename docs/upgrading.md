@@ -21,6 +21,14 @@ veridelta validate -c veridelta.yaml
 
 Then run a comparison whose verdict you already know, and confirm the new release agrees. In CI, move the GitHub Action's `@v` ref, and the tag in the GitLab template's `remote` URL, to the new release, as [CI integrations](ci.md) shows.
 
+## 0.45.0
+
+<!-- merge: count sentence -->
+
+- Veridelta requires Polars below 3.0: the requirement is `polars>=1.39.3,<3`, where it had no upper bound. A verdict follows Polars' cast semantics, and a major release changes them, as 2.0 did when it stopped casting text to a date. A project that holds Polars 3.0 or later no longer resolves with Veridelta. Keep Polars below 3.0 until a Veridelta release admits it.
+- The `delta` extra requires `deltalake>=1.6.1`, where it declared `>=0.15.0`, and it now brings PyArrow. Below 1.0.0, a Delta Lake read failed with `'deltalake._internal.Schema' object is not iterable`, or with a message that said the extra was not installed. Below 1.6.1, `veridelta mcp` failed to read some tables. A project that pins deltalake below 1.6.1 no longer resolves with the extra: raise the pin.
+- The message for a missing extra names two commands: `Install it with: pip install 'veridelta[delta]', or with uv: uv add 'veridelta[delta]'`. Before, it named `uv add` alone. When the extra is installed and a module it reads through is not, the message names that module, as in `could not import the module 'pyarrow'`, where it said the extra was not installed. A script that matches the old text needs the new one.
+
 ## 0.44.0
 
 Seven things change:

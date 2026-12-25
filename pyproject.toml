@@ -41,7 +41,11 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "polars>=1.39.3",
+    # A verdict follows Polars' cast semantics, which change between releases:
+    # 2.0 stopped casting text to a date, and 2.1 truncates a decimal cast to an
+    # integer, where 2.0 rounded it. So the range stops below the next major
+    # release, and a reviewed change admits it once the suite passes on it.
+    "polars>=1.39.3,<3",
     "pydantic>=2.12.5",
     "pyyaml>=6.0.3",
     # The output schemas need its `TypedDict` on Python 3.11. Pydantic requires it too.
@@ -71,7 +75,20 @@ databricks = [
     "databricks-sql-connector>=3.0.0",
     "pyarrow>=23.0.1",
 ]
-delta = ["deltalake>=0.15.0"]
+delta = [
+    # 1.6.1 is the first release on which every Delta Lake test passes, found
+    # by running `tests/integration/test_lakehouse_sources.py` on each release
+    # with `uv run --with deltalake==<release>`, and on Polars 1.39.3. Below
+    # 1.0.0, Polars' scan fails with "'Schema' object is not iterable". From
+    # 1.0.0, `veridelta run` reads a table. Before 1.5.0, the MCP server's
+    # checked scan fails on a table with a deletion vector, and before 1.6.1
+    # deltalake reads no `fs:` or `opendal+fs:` URI, which the server's checks
+    # are written for.
+    "deltalake>=1.6.1",
+    # deltalake 1.x no longer requires pyarrow, and the MCP server reads a
+    # table's data files through it.
+    "pyarrow>=23.0.1",
+]
 iceberg = [
     # 0.12.0 is the first release that the MCP server's checked FileIO,
     # `checked_file_io`, works with on every system. 0.10.0 first parses a
@@ -84,6 +101,9 @@ iceberg = [
     # back to PyIceberg with a PerformanceWarning on every scan. Older Polars
     # never imports it. The range is the one Polars' own `iceberg` extra names.
     "polars-iceberg>=0.1.0,<1",
+    # PyIceberg reads the metadata file through its PyArrow FileIO, and names
+    # pyarrow only in an extra of its own.
+    "pyarrow>=23.0.1",
 ]
 excel = ["fastexcel>=0.11.0"]
 # 3.0.0 settled the `score_cutoff` behavior the fuzzy rules rely on.

@@ -28,6 +28,14 @@ class ConfigLocation(NamedTuple):
     message: str | None = None
 
 
+def _install(extra: str) -> str:
+    """Return the commands that install an optional extra, for pip and for uv."""
+    return (
+        f"Install it with: pip install 'veridelta[{extra}]', "
+        f"or with uv: uv add 'veridelta[{extra}]'"
+    )
+
+
 def missing_extra(extra: str, needed_for: str) -> str:
     """Return the one message for an optional extra that is not installed.
 
@@ -40,11 +48,44 @@ def missing_extra(extra: str, needed_for: str) -> str:
             `Connecting to Snowflake`.
 
     Returns:
-        str: What needs the extra, and the command that installs it.
+        str: What needs the extra, and the commands that install it.
     """
     return (
         f"{needed_for} needs the optional '{extra}' extra, which is not installed. "
-        f"Install it with: uv add 'veridelta[{extra}]'"
+        f"{_install(extra)}"
+    )
+
+
+def failed_import(extra: str, needed_for: str, error: ImportError) -> str:
+    """Return the one message for an import that failed while an optional extra was read through.
+
+    An extra can be installed and an import still fail: a module the extra
+    needs is absent, or a release of one is too old. So the message names the
+    module that failed, from the error or from the import error that caused
+    it, and never says the extra is absent. It quotes none of the error's own
+    text, which can hold a path of this machine.
+
+    Args:
+        extra (str): The extra, such as `iceberg`.
+        needed_for (str): What needs it, as the subject of a sentence, such as
+            `Reading an Iceberg table`.
+        error (ImportError): The import error the reader raised.
+
+    Returns:
+        str: The module that failed to import, and the commands that install
+            the extra.
+    """
+    cause: BaseException | None = error
+    module, seen = None, set[int]()
+    while module is None and cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, ImportError):
+            module = cause.name
+        cause = cause.__cause__ or cause.__context__
+    failed = f"the module '{module}'" if module else "a module"
+    return (
+        f"{needed_for} could not import {failed}, which the optional '{extra}' extra "
+        f"installs. {_install(extra)}"
     )
 
 

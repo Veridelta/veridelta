@@ -283,7 +283,7 @@ A tolerance must be finite. To stop comparing a column, use `ignore`.
 A similarity limit forgives typos in free text, such as names typed by hand into two systems, without a `regex_replace` for each one. Scores come from [RapidFuzz](https://github.com/rapidfuzz/RapidFuzz), which the `fuzzy` extra installs:
 
 ```bash
-uv add 'veridelta[fuzzy]'
+pip install 'veridelta[fuzzy]'   # in a uv project: uv add 'veridelta[fuzzy]'
 ```
 
 A rule sets one of two limits:

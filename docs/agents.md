@@ -52,7 +52,7 @@ An AI agent, such as a coding assistant, runs Veridelta through its command line
 `veridelta mcp` serves steps 1, 2, 5, and 6 above as [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) tools, so an agent's host can call them without a shell. Two more tools list a side's columns and read the rows that differ. The server needs the `mcp` extra:
 
 ```bash
-uv add 'veridelta[mcp]'
+pip install 'veridelta[mcp]'   # in a uv project: uv add 'veridelta[mcp]'
 ```
 
 Register the server with the host from the folder that holds the configuration files. In Claude Code, this command does it:

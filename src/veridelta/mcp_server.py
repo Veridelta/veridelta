@@ -97,6 +97,7 @@ from veridelta.exceptions import (
     ConfigLocation,
     ConnectorError,
     VerideltaError,
+    failed_import,
     may_quote_data,
     missing_extra,
 )
@@ -1618,7 +1619,7 @@ def _table_files(
     try:
         return (yield from files)
     except ImportError as exc:
-        raise ConnectorError(missing_extra(extra, f"Reading a {kind}")) from exc
+        raise ConnectorError(failed_import(extra, f"Reading a {kind}", exc)) from exc
     except Exception as exc:
         where = shown_location(config.table_uri)
         # deltalake, PyIceberg, and PyArrow can quote a value from the table's files, where
