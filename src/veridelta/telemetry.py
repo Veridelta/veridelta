@@ -113,7 +113,7 @@ def _gauge(name: str, description: str, unit: str, points: list[_JSONObject]) ->
     return metric
 
 
-def _side_name(side: SourceRef) -> str | None:
+def side_name(side: SourceRef) -> str | None:
     """Name a source by its table or path, without anything secret."""
     if isinstance(side, SourceConfig):
         return redacted_location(side.path)
@@ -172,7 +172,7 @@ def _resource_attributes(
         if side is None:
             continue
         attributes[f"veridelta.{role}.type"] = side.type
-        name = _side_name(side)
+        name = side_name(side)
         if name is not None:
             attributes[f"veridelta.{role}.name"] = name
     return [_attribute(key, value) for key, value in attributes.items()]

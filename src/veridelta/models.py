@@ -771,17 +771,61 @@ class HashedFile(BaseModel):
     )
 
 
+class ComparedSide(BaseModel):
+    """One side a run compared: its source type, and its name with anything secret left out.
+
+    Attributes:
+        type (str): The side's `type` in the configuration, such as `file`,
+            `delta`, or `snowflake`.
+        name (str | None): The file's path, or the table's URI or name. A URL
+            holds no query and no login. A warehouse, database, or DuckDB
+            table is named as configured, without its connection. None for a
+            `query`, whose text is never recorded, and for a location that
+            cannot be shown without a secret.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    type: str = Field(
+        ...,
+        pattern=r"^[a-z][a-z0-9_]*$",
+        description="The side's `type` in the configuration.",
+    )
+    name: str | None = Field(
+        default=None,
+        description="The path, URI, or table, without a query or a login, or null for a query.",
+    )
+
+
 class RunProvenance(BaseModel):
     """What a run read and where it ran, so a verdict can be traced to its inputs.
 
     Git and GitHub keep who changed a rule and who approved a run. The hashes
     and the commit here tie a verdict to them: a reviewer recomputes a hash, or
-    opens the commit, to check that the report judged what was approved. A field
+    opens the commit, to check that the report judged what was approved. The
+    sides, the keys, the engine, and the versions say what was compared and
+    what computed the verdict. They name the data and do not fingerprint it: a
+    file or a table that changes under one name reads the same here. A field
     stays empty when its source is missing, such as git outside a repository.
 
     Attributes:
         veridelta_version (str): The Veridelta release that ran.
         started_at (datetime): When the run started, with its time zone.
+        finished_at (datetime | None): When the comparison finished, with its
+            time zone, or None on a record that was not stamped.
+        source (ComparedSide | None): The source side's type and name.
+        target (ComparedSide | None): The target side's type and name.
+        primary_keys (tuple[str, ...] | None): The key columns, as the
+            configuration names them.
+        engine (Literal["local", "pushdown"] | None): `local` for a comparison
+            in Polars, `pushdown` for one inside the database or warehouse.
+        dialect (str | None): The SQL dialect a pushdown run compiled to, such
+            as `snowflake` or `postgres`, or None for a local run.
+        python_version (str | None): The Python release that ran, such as
+            `3.12.3`.
+        polars_version (str | None): The Polars release that ran.
+        platform (str | None): The operating system and machine type, as
+            Python's `platform.platform()` names them. It holds no host name.
         config_file (HashedFile | None): The configuration file, or None for a
             run of two files and `--key`.
         baseline_file (HashedFile | None): The `--baseline` file, or None.
@@ -798,6 +842,37 @@ class RunProvenance(BaseModel):
 
     veridelta_version: str = Field(..., description="The Veridelta release that ran.")
     started_at: AwareDatetime = Field(..., description="When the run started, with its time zone.")
+    finished_at: AwareDatetime | None = Field(
+        default=None, description="When the comparison finished, with its time zone, or null."
+    )
+    source: ComparedSide | None = Field(
+        default=None, description="The source side's type and name, or null."
+    )
+    target: ComparedSide | None = Field(
+        default=None, description="The target side's type and name, or null."
+    )
+    primary_keys: tuple[str, ...] | None = Field(
+        default=None, description="The key columns, as the configuration names them, or null."
+    )
+    engine: Literal["local", "pushdown"] | None = Field(
+        default=None,
+        description="`local` for a comparison in Polars, `pushdown` for one inside the database.",
+    )
+    dialect: str | None = Field(
+        default=None,
+        pattern=r"^[a-z][a-z0-9_]*$",
+        description="The SQL dialect a pushdown run compiled to, or null for a local run.",
+    )
+    python_version: str | None = Field(
+        default=None, description="The Python release that ran, or null."
+    )
+    polars_version: str | None = Field(
+        default=None, description="The Polars release that ran, or null."
+    )
+    platform: str | None = Field(
+        default=None,
+        description="The operating system and machine type, with no host name, or null.",
+    )
     config_file: HashedFile | None = Field(
         default=None, description="The configuration file, or null for a run of two files."
     )

@@ -7,19 +7,33 @@ Git and file reads are external side effects, so they are mocked here. The
 integration suite runs the same code against a real repository and real files.
 """
 
+import platform
 import subprocess
+from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import polars as pl
 import pytest
 from pydantic import ValidationError
 from pytest_mock import MockerFixture
 
 from veridelta import __version__
-from veridelta._provenance import collect_provenance
-from veridelta.models import HashedFile, RunProvenance
+from veridelta._provenance import collect_provenance, finished
+from veridelta.engine import DiffEngine
+from veridelta.models import (
+    ComparedSide,
+    DatabaseConfig,
+    DeltaLakeConfig,
+    DiffConfig,
+    DuckDBConfig,
+    HashedFile,
+    RunProvenance,
+    SnowflakeConfig,
+    SourceConfig,
+)
 
 pytestmark = [pytest.mark.unit, pytest.mark.fast]
 
@@ -94,6 +108,27 @@ class TestRunProvenanceModel:
         with pytest.raises(ValidationError, match="started_at"):
             RunProvenance(veridelta_version="1.0.0", started_at=datetime(2026, 10, 28, 9, 30))
 
+    @pytest.mark.parametrize(
+        "field", [{"dialect": "T-SQL](x)"}, {"source": {"type": "<b>", "name": "a.csv"}}]
+    )
+    def test_it_refuses_a_type_or_a_dialect_that_is_not_a_lowercase_word(
+        self, field: dict[str, object]
+    ) -> None:
+        """Ensure the report can print a side's type and the dialect without escaping either."""
+        with pytest.raises(ValidationError, match="should match pattern"):
+            RunProvenance.model_validate(
+                {"veridelta_version": "1.0.0", "started_at": _STARTED_AT, **field}
+            )
+
+    def test_it_refuses_a_finish_time_without_a_zone(self) -> None:
+        """Ensure the finish time names its zone, as the start time does."""
+        with pytest.raises(ValidationError, match="finished_at"):
+            RunProvenance(
+                veridelta_version="1.0.0",
+                started_at=_STARTED_AT,
+                finished_at=datetime(2026, 10, 28, 9, 31),
+            )
+
     def test_it_cannot_be_changed_after_it_is_made(self) -> None:
         """Ensure a record is frozen, so nothing rewrites it between the run and the report."""
         record = RunProvenance(veridelta_version="1.0.0", started_at=_STARTED_AT)
@@ -117,6 +152,9 @@ class TestCollectProvenance:
         assert record == RunProvenance(
             veridelta_version=__version__,
             started_at=_STARTED_AT,
+            python_version=platform.python_version(),
+            polars_version=pl.__version__,
+            platform=platform.platform(),
             config_file=HashedFile(path="veridelta.yaml", sha256=sha256(_CONFIG_BYTES).hexdigest()),
             baseline_file=HashedFile(
                 path="accepted.json", sha256=sha256(_BASELINE_BYTES).hexdigest()
@@ -275,3 +313,142 @@ class TestCollectProvenance:
         record = collect_provenance(None, None, started_at=_STARTED_AT)
 
         assert record.ci_run_url == "https://github.com/acme/orders/actions/runs/123/attempts/2"
+
+
+def _snowflake(table: str) -> SnowflakeConfig:
+    """Name one table of a Snowflake connection that signs in with a password."""
+    return SnowflakeConfig(
+        table=table,
+        account="acme",
+        user="loader",
+        password="s3cr3t-pw",
+        warehouse="wh",
+        database="sales",
+        schema_name="public",
+    )
+
+
+class TestWhatWasCompared:
+    """Validate the sides, keys, engine, and versions `collect_provenance` records."""
+
+    @pytest.fixture(autouse=True)
+    def _without_git(self, mocker: MockerFixture) -> None:
+        """Leave git out, since these tests read what was compared and not where."""
+        _git_answers(mocker, head=None, status=None)
+
+    def test_it_names_both_sides_the_keys_and_the_local_engine(self) -> None:
+        """Ensure a file pair is named by each path as given, with its type and its keys."""
+        record = collect_provenance(
+            None,
+            None,
+            started_at=_STARTED_AT,
+            environ={},
+            diff=DiffConfig(primary_keys=["order_id", "region"]),
+            source=SourceConfig(path="exports/legacy.csv"),
+            target=DeltaLakeConfig(table_uri="lake/modern_orders"),
+        )
+
+        assert record.source == ComparedSide(type="file", name="exports/legacy.csv")
+        assert record.target == ComparedSide(type="delta", name="lake/modern_orders")
+        assert record.primary_keys == ("order_id", "region")
+        assert (record.engine, record.dialect) == ("local", None)
+        assert record.finished_at is None
+
+    def test_it_names_a_side_without_its_query_its_login_or_its_statement(self) -> None:
+        """Ensure a signed link loses its query and its login, and a database query is not named."""
+        signed = "https://user:t0ken@files.test/orders.parquet?sig=SIGNATURE"
+        query = DatabaseConfig(
+            uri="postgresql://analyst:pw0rd@db.internal/sales", query="SELECT secret FROM t"
+        )
+
+        record = collect_provenance(
+            None,
+            None,
+            started_at=_STARTED_AT,
+            environ={},
+            source=SourceConfig(path=signed),
+            target=query,
+        )
+
+        assert record.source == ComparedSide(type="file", name="https://files.test/orders.parquet")
+        assert record.target == ComparedSide(type="database", name=None)
+        printed = record.model_dump_json()
+        for secret in ("t0ken", "SIGNATURE", "pw0rd", "SELECT", "db.internal"):
+            assert secret not in printed
+
+    @pytest.mark.parametrize(
+        ("source", "target", "dialect"),
+        [
+            pytest.param(
+                DuckDBConfig(database="w.duckdb", table="main.legacy", pushdown=True),
+                DuckDBConfig(database="w.duckdb", table="main.modern", pushdown=True),
+                "duckdb",
+                id="duckdb",
+            ),
+            pytest.param(
+                _snowflake("LEGACY"),
+                _snowflake("MODERN"),
+                "snowflake",
+                id="snowflake",
+            ),
+        ],
+    )
+    def test_it_names_the_dialect_of_a_pushdown_pair(
+        self,
+        source: DuckDBConfig | SnowflakeConfig,
+        target: DuckDBConfig | SnowflakeConfig,
+        dialect: str,
+    ) -> None:
+        """Ensure a pair compared where it is stored records pushdown, its dialect, and no secret."""
+        record = collect_provenance(
+            None, None, started_at=_STARTED_AT, environ={}, source=source, target=target
+        )
+
+        assert (record.engine, record.dialect) == ("pushdown", dialect)
+        assert record.source is not None
+        assert record.source.name == source.table
+        assert "s3cr3t-pw" not in record.model_dump_json()
+
+    def test_it_names_no_engine_for_a_pair_no_engine_compares(self) -> None:
+        """Ensure a pair the run refuses next leaves the engine empty, and does not fail here."""
+        record = collect_provenance(
+            None,
+            None,
+            started_at=_STARTED_AT,
+            environ={},
+            source=_snowflake("LEGACY"),
+            target=SourceConfig(path="modern.csv"),
+        )
+
+        assert (record.engine, record.dialect) == (None, None)
+        assert record.target == ComparedSide(type="file", name="modern.csv")
+
+    def test_it_names_no_side_and_no_engine_without_the_configuration(self) -> None:
+        """Ensure a caller that passes the files alone still gets the versions that ran."""
+        record = collect_provenance(None, None, started_at=_STARTED_AT, environ={})
+
+        assert (record.source, record.target, record.primary_keys) == (None, None, None)
+        assert (record.engine, record.dialect) == (None, None)
+        assert record.python_version == platform.python_version()
+        assert record.polars_version == pl.__version__
+        assert record.platform == platform.platform()
+
+
+class TestFinished:
+    """Validate the finish time `veridelta run` stamps on the record after the comparison."""
+
+    def test_it_stamps_the_time_and_keeps_the_rest(self) -> None:
+        """Ensure only `finished_at` changes, on the record and nowhere else in the result."""
+        frame = pl.LazyFrame({"id": [1]})
+        result = DiffEngine(DiffConfig(primary_keys=["id"]), frame, frame).run()
+        record = RunProvenance(veridelta_version="1.0.0", started_at=_STARTED_AT)
+        recorded = replace(result, summary=result.summary.model_copy(update={"provenance": record}))
+        ended = datetime(2026, 10, 28, 9, 31, tzinfo=UTC)
+
+        stamped = finished(recorded, ended)
+
+        assert stamped.summary.provenance == record.model_copy(update={"finished_at": ended})
+        assert stamped.summary.model_dump(exclude={"provenance"}) == result.summary.model_dump(
+            exclude={"provenance"}
+        )
+        assert finished(result, ended) is result

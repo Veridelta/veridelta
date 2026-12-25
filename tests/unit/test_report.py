@@ -22,6 +22,7 @@ from veridelta.models import (
     AcceptedChange,
     Baseline,
     ColumnRules,
+    ComparedSide,
     DiffConfig,
     DiffResult,
     DiffRule,
@@ -64,6 +65,22 @@ _RUN_RECORD = RunProvenance(
     working_tree_clean=True,
     ci_run_url="https://github.com/acme/orders/actions/runs/123",
 )
+
+
+_COMPARED = _RUN_RECORD.model_copy(
+    update={
+        "finished_at": datetime(2026, 10, 7, 8, 50, 21, tzinfo=UTC),
+        "source": ComparedSide(type="file", name="exports/legacy.csv"),
+        "target": ComparedSide(type="database", name=None),
+        "primary_keys": ("order_id", "region"),
+        "engine": "pushdown",
+        "dialect": "postgres",
+        "python_version": "3.12.3",
+        "polars_version": "2.2.0",
+        "platform": "Linux-6.8-x86_64",
+    }
+)
+"""The record with what `veridelta run` adds about the sides, the engine, and the versions."""
 
 
 def _recorded(result: DiffResult, record: RunProvenance) -> DiffResult:
@@ -698,7 +715,50 @@ class TestHTMLReport:
 
         page = render_html(_recorded(_result(), record))
 
-        assert page.count("None recorded") == 4
+        assert page.count("None recorded") == 9
+
+    def test_it_says_what_was_compared_and_what_computed_the_verdict(self) -> None:
+        """Ensure the record names both sides, the keys, the engine, the versions, and the end."""
+        page = render_html(_recorded(_result(), _COMPARED))
+
+        record = page[page.index('id="run-record"') : page.index("</dl>")]
+        for shown in (
+            "<dt>Source</dt><dd><code>exports/legacy.csv</code> &middot; type <code>file</code>",
+            "<dt>Target</dt><dd>not named &middot; type <code>database</code>",
+            "<dt>Primary keys</dt><dd><code>order_id</code>, <code>region</code>",
+            "<dt>Engine</dt><dd>pushdown, in postgres SQL",
+            "started 2026-10-07 08:50:13 UTC, finished 2026-10-07 08:50:21 UTC",
+            "<dt>Environment</dt><dd>Python 3.12.3, Polars 2.2.0, Linux-6.8-x86_64",
+        ):
+            assert shown in record
+        assert "None recorded" not in record.split("<dt>Baseline</dt>")[0]
+
+    def test_it_names_a_local_engine_alone(self) -> None:
+        """Ensure a local run names its engine with no dialect."""
+        record = _COMPARED.model_copy(update={"engine": "local", "dialect": None})
+
+        assert "<dt>Engine</dt><dd>local</dd>" in render_html(_recorded(_result(), record))
+
+    def test_it_escapes_a_hostile_name_key_and_version_in_the_run_record(self) -> None:
+        """Ensure a side's name, a key, and a version are text, never markup."""
+        hostile = "<img src=x onerror=alert(1)>"
+        record = _COMPARED.model_copy(
+            update={
+                "source": ComparedSide(type="file", name=hostile),
+                "primary_keys": (hostile,),
+                "python_version": hostile,
+                "polars_version": hostile,
+                "platform": hostile,
+            }
+        )
+
+        page = render_html(_recorded(_result(), record))
+
+        tags = _Tags()
+        tags.feed(page)
+        assert tags.hazards == []
+        assert "<img src=x" not in page
+        assert page.count("&lt;img src=x onerror=alert(1)&gt;") == 5
 
     def test_it_escapes_a_hostile_path_in_the_run_record(self) -> None:
         """Ensure a configuration path is text, never markup."""
@@ -941,11 +1001,38 @@ class TestMarkdownSummary:
 
         assert "``a`b.yaml``" in text
 
+    def test_it_says_what_was_compared_under_the_run_record(self) -> None:
+        """Ensure a second line names the sides, the keys, the engine, and the versions."""
+        text = render_markdown(_recorded(_result(), _COMPARED))
+
+        line = next(line for line in text.splitlines() if line.startswith("Compared:"))
+        assert line == (
+            "Compared: source `exports/legacy.csv` (file); target not named (database); "
+            "primary keys `order_id`, `region`; engine pushdown, in postgres SQL; "
+            "Python `3.12.3`, Polars `2.2.0`, `Linux-6.8-x86_64`."
+        )
+        assert text.index("Run record:") < text.index("Compared:")
+
+    def test_it_says_what_was_compared_without_a_hash_or_a_commit(self) -> None:
+        """Ensure a record with the sides alone still names them, as code no name can break."""
+        record = RunProvenance(
+            veridelta_version="0.41.2",
+            started_at=_RUN_RECORD.started_at,
+            source=ComparedSide(type="file", name="a`b.csv"),
+            engine="local",
+        )
+
+        text = render_markdown(_recorded(_result(), record))
+
+        assert "Run record:" not in text
+        assert "Compared: source ``a`b.csv`` (file); engine local." in text
+
     def test_it_leaves_out_an_empty_run_record(self) -> None:
         """Ensure a record with nothing to trace adds no line, and no record adds none."""
         empty = RunProvenance(veridelta_version="0.41.2", started_at=_RUN_RECORD.started_at)
 
         assert "Run record:" not in render_markdown(_recorded(_result(), empty))
+        assert "Compared:" not in render_markdown(_recorded(_result(), empty))
         assert "Run record:" not in render_markdown(_result())
 
     def test_its_json_carries_the_run_record(self) -> None:

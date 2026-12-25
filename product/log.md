@@ -2,6 +2,10 @@
 
 What changed in the product bundle and why, newest first. A commit's diff shows the change; this file keeps the reason.
 
+## 2026-12-25
+
+- **Update**: [the feature map](FEATURES.md) widens the run record. An audit found that one configuration with `${NAME}` in its sides left the same record for staging and for production, and that no record named the Polars or the Python that computed a verdict. The record now names each side's type and name, without a query or a login, the primary keys, the engine and its SQL dialect, the Python, Polars, and platform, and the time the comparison finished. It names the data and does not fingerprint it. Serves [UC-03](USERS.md#uc-03-sign-off-from-the-report-alone) and [UC-02](USERS.md#uc-02-the-same-verdict-on-every-pull-request).
+
 ## 2026-10-29
 
 - **Update**: [the roadmap](../docs/roadmap.md) and [the feature map](FEATURES.md) drop the faster `count_forgiven_values` for text rules, at the maintainer's decision. Paired runs on 3 million rows put case-insensitive rules at about 13% of a run on three text columns and 19% on ten, against the 6% and 25% the guide stated, so the configuration guide now says 13% and 19%. About 8 points come from the count query, which makes Polars cache the shared join; the rest is hashing. A separate narrow join for the count measured 38 to 60%, a 32-bit hash and Polars' streaming engine no better, and a one-pass filter no better earlier. Normalizing text at compare time instead of rewriting it could save only the hashing share, at the cost of a large change to the engine, so it is not on the roadmap. Serves [UC-03](USERS.md#uc-03-sign-off-from-the-report-alone).

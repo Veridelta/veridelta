@@ -9,6 +9,7 @@ A verdict is traceable when a reviewer can tell which rules produced it, who dec
 | Who declared a rule or accepted drift? | The commits that changed the configuration file and the baseline file. | Require signed commits, so an author cannot be forged. |
 | Who approved the change? | The pull request's reviews. | Require a review from the file's code owners. |
 | Did the report judge those exact files? | The run record: each file's SHA-256, the commit, and the CI run. | Recompute a hash at the recorded commit. |
+| Which data was compared, and by what? | The run record: each side's type and name, the primary keys, the engine, and the Python, Polars, and platform that ran. | Compare `source` and `target` with the data the approval covers. The record names the data and does not fingerprint it. |
 | Did this workflow write the report? | An artifact attestation of the reports. | Set the Action's `attest` input, and verify with `gh attestation verify`. |
 
 ```mermaid
@@ -57,6 +58,10 @@ git show abc1234:veridelta.yaml | sha256sum
 ```
 
 A different hash means the run read a file the commit does not hold, such as one edited in the workspace. `working_tree_clean: false` says the same of any tracked file.
+
+## Checking what a report compared
+
+A configuration can name its sides through `${NAME}`, so one file, with one hash, runs on staging and on production. The record's `source` and `target` hold each side as the run read it, with the reference expanded, and without a URL's query or login. Check them against the data the approval covers. The record holds no hash of the data: a file or a table that changes under the same name leaves the same record. `engine`, `dialect`, `python_version`, `polars_version`, and `platform` say what computed the verdict, so a later run that disagrees can be told apart by its environment.
 
 ## Attesting the reports
 
