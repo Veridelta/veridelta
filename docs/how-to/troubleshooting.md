@@ -116,7 +116,7 @@ Such a file is read whole into memory and must be on this machine. For a large f
 
 ## Codes with leading zeros differ
 
-A ZIP code or an account number written `00123` on one side and `123` on the other is a difference, and the report lists it. A CSV column that holds a leading zero is read as text, so nothing is lost before the comparison. [How CSV types are read](../sources.md#how-csv-types-are-read) gives the whole rule.
+A ZIP code or an account number written `00123` in the source and `123` in the target is a difference, and the report lists it. A CSV column that holds a leading zero is read as text, so nothing is lost before the comparison. Zeros that only the target holds are not reported yet, unless the source column is read as text too. [How CSV types are read](../sources.md#how-csv-types-are-read) gives the whole rule.
 
 When the zeros carry no meaning, say so in a rule. [`pad_zeros`](../rules.md#zero-padding) pads both sides to one width:
 

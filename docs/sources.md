@@ -70,7 +70,7 @@ A CSV file holds text and no types, so the reader decides each column's type. Ve
 
 An empty field is a missing value and decides nothing. A column with no value at all is text.
 
-A column kept as text is compared as text, so `00123` against `123` is a difference, and so is a twentieth digit. Two things stay as Polars reads them. Zeros after a decimal point are not kept: `10.50` and `10.5` are one number. The case of a boolean is not kept: `TRUE` and `true` are one value.
+A column kept as text is compared as text, so a source `00123` against a target `123` is a difference, and so is a twentieth digit. The other direction is not caught yet. A target value is converted to the source column's type before the two are compared, so a target `00123` matches a source column of numbers that holds `123`. Until that changes, read the source column as text too, with `schema_overrides`. Two things stay as Polars reads them. Zeros after a decimal point are not kept: `10.50` and `10.5` are one number. The case of a boolean is not kept: `TRUE` and `true` are one value.
 
 A decimal is a number when the float it parses to is written back with the same digits, zeros at either end aside. So a float printed in full, such as `0.30000000000000004`, stays a number.
 
