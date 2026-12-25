@@ -34,13 +34,16 @@ from veridelta._checks import (
     warning_finding,
 )
 from veridelta._matching import (
+    bytes_match,
     exact_match,
     null_equality,
     pairable,
+    same_value,
     similarity_expr,
     similarity_test,
     soft_cast,
     tolerance_match,
+    written_match,
 )
 from veridelta._pushdown import (
     collect_pushdown_summary,
@@ -1117,7 +1120,9 @@ class DiffEngine:
         are NULL. Otherwise two numeric types compare by value, exactly, and any
         other pair through a soft cast: the target converts to the source's
         type, and a value counts only when it converts back to itself, so no
-        conversion hides a difference.
+        conversion hides a difference. Text also matches a timestamp with no
+        zone as the text that writes it, which `written_match` defines, and
+        bytes as its own bytes.
 
         Raises:
             ConfigError: If one side's timestamps carry a timezone and the other
@@ -1132,19 +1137,21 @@ class DiffEngine:
         lossless: pl.Expr | None = None
 
         numbers = dtype.is_numeric() and tgt_dtype.is_numeric()
+        similar = similarity_test(rule) if isinstance(dtype, pl.String) else None
         if dtype != tgt_dtype:
             if self.config.strict_types:
                 return null_equality(pl.lit(False), src, tgt, rule)
             # Numbers skip the cast, which would truncate a Float64 `10.7` to an Int64 `10`.
             if not numbers:
                 reject_zone_guess(col_name, dtype, tgt_dtype)
+                # Text compares with bytes as bytes, unless a similarity limit scores it as text.
+                fixed = bytes_match(src, tgt, dtype, tgt_dtype) if similar is None else None
                 cast = soft_cast(tgt, tgt_dtype, dtype)
-                if cast is None:
-                    return null_equality(pl.lit(False), src, tgt, rule)
+                if fixed is not None or cast is None:
+                    return null_equality(pl.lit(False) if fixed is None else fixed, src, tgt, rule)
                 compared, lossless = cast
                 compared_dtype = dtype
 
-        similar = similarity_test(rule) if isinstance(dtype, pl.String) else None
         if dtype.is_numeric() and (rule["abs_tol"] != 0.0 or rule["rel_tol"] != 0.0):
             val_match = tolerance_match(src, compared, rule, dtype, compared_dtype)
         elif similar is not None:
@@ -1153,9 +1160,10 @@ class DiffEngine:
         elif numbers and dtype != tgt_dtype:
             val_match = exact_match(src, tgt, dtype, tgt_dtype)
         else:
-            val_match = src == compared
+            # Polars calls 0.0 and -0.0 equal, and a conversion tells the two apart.
+            val_match = src == compared if lossless is None else same_value(src, compared, dtype)
         if lossless is not None:
-            val_match = val_match & lossless
+            val_match = (val_match & lossless) | written_match(src, tgt, dtype, tgt_dtype)
         # The target as stored: a value the cast turned into null is not a NULL.
         return null_equality(val_match, src, tgt, rule)
 

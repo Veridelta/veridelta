@@ -97,6 +97,30 @@ class TestLosslessSoftCasts:
                 1,
                 id="text-outside-an-enum",
             ),
+            pytest.param(
+                pl.Series([0.0, -0.0, 0.0, -0.0]),
+                pl.Series(["-0.0", "0.0", "0.0", "-0.0"]),
+                2,
+                id="zero-against-the-other-zero-as-text",
+            ),
+            pytest.param(
+                pl.Series([-0.0, 0.0]),
+                pl.Series([False, False]),
+                1,
+                id="the-other-zero-against-a-boolean",
+            ),
+            pytest.param(
+                pl.Series([0.0, 1.5], dtype=pl.Float32),
+                pl.Series(["-0.0", "1.5"]),
+                1,
+                id="narrow-zero-against-the-other-zero-as-text",
+            ),
+            pytest.param(
+                pl.Series(["abc", "é", "x"]),
+                pl.Series([b"abc", "é".encode(), b"\xff"], dtype=pl.Binary),
+                1,
+                id="text-against-bytes-that-are-no-text",
+            ),
         ],
     )
     def test_a_lossy_conversion_is_a_mismatch_in_both_directions(
@@ -129,6 +153,84 @@ class TestLosslessSoftCasts:
     ) -> None:
         """Ensure equal values stored as two types match in both directions."""
         assert _both_ways(source, target) == (0, 0)
+
+    @pytest.mark.parametrize(
+        ("stamps", "text"),
+        [
+            pytest.param(
+                pl.Series([datetime(2026, 1, 5, 10, 30), _MIDNIGHT, None]),
+                pl.Series(["2026-01-05T10:30:00", "2026-01-02T00:00:00", None]),
+                id="to-the-second",
+            ),
+            pytest.param(
+                pl.Series([datetime(2026, 1, 5, 10, 30), datetime(2026, 1, 5, 10, 30, 0, 500000)]),
+                pl.Series(["2026-01-05T10:30:00.000000", "2026-01-05T10:30:00.500000"]),
+                id="as-polars-writes-a-csv-file",
+            ),
+            pytest.param(
+                pl.Series([datetime(2026, 1, 5, 10, 30, 0, 500000)] * 2),
+                pl.Series(["2026-01-05T10:30:00.5", "2026-01-05T10:30:00.50000000"]),
+                id="with-a-fraction-of-any-width",
+            ),
+            pytest.param(
+                pl.Series([datetime(2026, 1, 5, 10, 30, 0, 123000)], dtype=pl.Datetime("ms")),
+                pl.Series(["2026-01-05T10:30:00.123"]),
+                id="in-milliseconds",
+            ),
+            pytest.param(
+                pl.Series([datetime(999, 1, 5), datetime(9999, 12, 31, 23, 59, 59)]),
+                pl.Series(["0999-01-05T00:00:00", "9999-12-31T23:59:59"]),
+                id="in-a-far-year",
+            ),
+            pytest.param(
+                pl.Series([datetime(2026, 1, 5, 10, 30), datetime(2026, 1, 5, 10, 30, 0, 500000)]),
+                pl.Series(["2026-01-05 10:30:00", "2026-01-05 10:30:00.5"]),
+                id="with-a-space-as-pandas-and-a-database-write-it",
+            ),
+            pytest.param(
+                pl.Series([datetime(2026, 1, 5, 10, 30), datetime(2026, 1, 5, 10, 30, 0, 500000)]),
+                pl.Series(["2026-01-05 10:30:00.000000", "2026-01-05 10:30:00.500000"]),
+                id="as-polars-casts-one-to-text",
+            ),
+        ],
+    )
+    def test_text_matches_the_timestamp_it_writes_out(
+        self, stamps: pl.Series, text: pl.Series
+    ) -> None:
+        """Ensure ISO 8601 text matches a stored timestamp, whichever side holds the text.
+
+        A `T` or a space parts the date from the time, and a fraction's
+        trailing zeros say nothing. A Parquet file once failed against its own
+        CSV export on every row.
+        """
+        assert _both_ways(stamps, text) == (0, 0)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param("2026-01-05  10:30:00.123456", id="two-spaces"),
+            pytest.param("2026-01-05t10:30:00.123456", id="a-small-t"),
+            pytest.param("2026-01-05 10:30:00.123456Z", id="a-zone"),
+            pytest.param("2026-01-05T10:30:00.1234567", id="a-digit-the-timestamp-does-not-hold"),
+            pytest.param("2026-1-5T10:30:00.123456", id="no-padding"),
+            pytest.param("2026-01-05T10:30:00.", id="a-point-and-no-fraction"),
+            pytest.param("2026-01-05T10:30:01.123456", id="another-second"),
+            pytest.param("2026-01-05T10:30", id="no-seconds"),
+            pytest.param("yesterday", id="no-timestamp"),
+        ],
+    )
+    def test_text_that_writes_a_timestamp_another_way_differs(self, text: str) -> None:
+        """Ensure text that is not the timestamp's own ISO 8601 form differs, in both directions."""
+        stamps = pl.Series([datetime(2026, 1, 5, 10, 30, 0, 123456)])
+
+        assert _both_ways(stamps, pl.Series([text])) == (1, 1)
+
+    def test_text_never_matches_a_timestamp_with_a_zone(self) -> None:
+        """Ensure text, which names no zone, is not read in the zone the other side carries."""
+        text = pl.Series(["2026-01-05T10:30:00"])
+
+        assert _both_ways(_zoned(datetime(2026, 1, 5, 10, 30)), text) == (1, 1)
+        assert _both_ways(_zoned(datetime(2026, 1, 5, 10, 30), "UTC"), text) == (1, 1)
 
     def test_two_nulls_differ_when_null_equality_is_off(self) -> None:
         """Ensure a NULL on both sides of a converted column follows `treat_null_as_equal`."""
@@ -173,9 +275,19 @@ class TestLosslessSoftCasts:
 
         assert _changed(source, target, default_absolute_tolerance=3.0) == 2
 
+    def test_a_similarity_limit_still_scores_text_against_bytes(self) -> None:
+        """Ensure text within the limit of the text the bytes hold matches, as before."""
+        rules = [DiffRule(column_names=["value"], max_levenshtein_distance=1)]
+
+        assert _changed(pl.Series(["abc", "abc"]), pl.Series([b"abd", b"xyz"]), rules=rules) == 1
+
     def test_strict_types_still_fails_every_value(self) -> None:
         """Ensure `strict_types` reports a pair of types whatever the values."""
         assert _both_ways(pl.Series([10]), pl.Series(["10"]), strict_types=True) == (1, 1)
+
+
+_AMOUNTS = ("1234.56", "19.99", "0.07", "1.1", "123456.78", "99999999.99", "1234567.891", "-3")
+"""Amounts a float holds, which the Spark and Hive default `decimal(38,18)` pads with zeros."""
 
 
 class TestExactNumbers:
@@ -212,6 +324,39 @@ class TestExactNumbers:
                 pl.Series([10.7, 0.1]),
                 0,
                 id="decimal-a-float-holds",
+            ),
+            pytest.param(
+                pl.Series([Decimal(amount) for amount in _AMOUNTS], dtype=pl.Decimal(38, 18)),
+                pl.Series([float(amount) for amount in _AMOUNTS]),
+                0,
+                id="decimal-of-a-large-scale-a-float-holds",
+            ),
+            pytest.param(
+                pl.Series(
+                    [Decimal("0.30000000000000004"), Decimal("1.100000000000000089")],
+                    dtype=pl.Decimal(38, 18),
+                ),
+                pl.Series([0.1 + 0.2, 1.1]),
+                1,
+                id="decimal-with-more-digits-than-the-float-writes",
+            ),
+            pytest.param(
+                pl.Series([Decimal("0.12"), Decimal("0.25")], dtype=pl.Decimal(10, 2)),
+                pl.Series([0.12345678901234568, 0.25]),
+                1,
+                id="float-with-more-digits-than-the-decimal-holds",
+            ),
+            pytest.param(
+                pl.Series([Decimal("0.10"), Decimal("0.10")], dtype=pl.Decimal(10, 2)),
+                pl.Series([0.1, 0.1000001], dtype=pl.Float32),
+                1,
+                id="decimal-against-a-narrow-float",
+            ),
+            pytest.param(
+                pl.Series([Decimal(0), Decimal(1)], dtype=pl.Decimal(10, 2)),
+                pl.Series([-0.0, float("nan")]),
+                1,
+                id="decimal-against-a-float-that-is-no-number",
             ),
             pytest.param(
                 pl.Series([16777217, 5], dtype=pl.Int32),
@@ -266,6 +411,9 @@ class TestExactNumbers:
         assert _changed(source, target, default_relative_tolerance=0.1) == 0
 
 
+_PARIS = pl.Datetime("us", "Europe/Paris")
+
+
 def _zoned(moment: datetime, zone: str = "Europe/Paris") -> pl.Series:
     return pl.Series([moment]).dt.replace_time_zone(zone)
 
@@ -296,6 +444,41 @@ class TestZoneGuess:
             assert f"{target.dtype} in the target" in message
             assert "cast_to" in message
             assert "strict_types: true" in message
+
+    @pytest.mark.parametrize(
+        ("naive", "zoned"),
+        [
+            pytest.param(pl.List(pl.Datetime("us")), pl.List(_PARIS), id="list"),
+            pytest.param(pl.Array(pl.Datetime("us"), 1), pl.List(_PARIS), id="array-against-list"),
+            pytest.param(
+                pl.Struct({"at": pl.Datetime("us"), "n": pl.Int64}),
+                pl.Struct({"at": _PARIS, "n": pl.Int64}),
+                id="struct",
+            ),
+            pytest.param(
+                pl.List(pl.Struct({"at": pl.Date})), pl.List(pl.Struct({"at": _PARIS})), id="deeper"
+            ),
+        ],
+    )
+    def test_a_zoned_side_inside_a_list_or_a_struct_is_refused_too(
+        self, naive: pl.DataType, zoned: pl.DataType
+    ) -> None:
+        """Ensure the refusal reads a nested type, and names no cast a nested column cannot take."""
+        for source, target in ((naive, zoned), (zoned, naive)):
+            with pytest.raises(ConfigError) as caught:
+                _changed(pl.Series([None], dtype=source), pl.Series([None], dtype=target))
+
+            message = str(caught.value)
+            assert f"holds {source} in the source and {target} in the target" in message
+            assert "cast_to" not in message
+            assert "strict_types: true" in message
+
+    def test_a_struct_whose_zoned_field_the_other_side_lacks_is_no_guess(self) -> None:
+        """Ensure only a field both sides hold is read, since no other one is converted."""
+        source = pl.Series([{"at": datetime(2026, 1, 1, 9)}], dtype=pl.Struct({"at": _PARIS}))
+        target = pl.Series([{"on": date(2026, 1, 1)}], dtype=pl.Struct({"on": pl.Date}))
+
+        assert _both_ways(source, target) == (1, 1)
 
     def test_two_zones_compare_as_instants(self) -> None:
         """Ensure two zoned timestamps of one instant match, since neither zone is a guess."""

@@ -7,7 +7,7 @@ decided: 2026-12-25
 generated: { by: claude-code, at: 2026-12-25T05:05:49+00:00 }
 ---
 
-**Claim:** With `strict_types: false`, a target value of another type matches the source only when it converts to the source type and back to the value it was, and a NULL matches only a NULL. A timestamp with a timezone against one without, or against a date, raises `ConfigError`, and an integer or a decimal matches a float only when the float holds the exact number.
+**Claim:** With `strict_types: false`, a target value of another type matches the source only when it converts to the source type and back to the value it was, and a NULL matches only a NULL. A timestamp with a timezone against one without, or against a date, raises `ConfigError`, and an integer matches a float only when the float holds the exact number. Two later records hold a decimal against a float, and text against a timestamp.
 
 **Evidence:** `soft_cast` and `exact_match` in `src/veridelta/_matching.py`, `reject_zone_guess` in `src/veridelta/_resolution.py`, and `DiffEngine._build_match_expr` in `src/veridelta/engine.py`. `tests/unit/test_type_drift.py` holds each pair in both directions, and the `number-as-text`, `date-as-timestamp`, `empty-source-column`, and `integer-as-float` cases of `tests/integration/test_seeded_drift.py` fail on the engine before the change. Before it, a run with no rule passed the text `"n/a"` against a missing number, a timestamp against its date, `9007199254740993` against the float `9007199254740992.0`, and `09:00` without a zone against `09:00` UTC. The maintainer accepted the rule on 2026-12-25, after an audit of the engine reproduced each of these.
 

@@ -69,6 +69,18 @@ _PLACED_AT_AS_DATE = stored_as(
     "source placed_at as a date, target placed_at at midnight",
 )
 _PAST_THE_FLOATS = 2**53 + 1
+_AMOUNT_AS_DECIMAL = stored_as(
+    "amount",
+    None,
+    pl.col("amount").cast(pl.String).cast(pl.Decimal(38, 18)),
+    "target amount as a decimal of 18 places",
+)
+_PLACED_AT_AS_TEXT = stored_as(
+    "placed_at",
+    None,
+    pl.col("placed_at").dt.to_string("%Y-%m-%dT%H:%M:%S%.6f"),
+    "target placed_at as the text a CSV file holds",
+)
 
 
 CASES = [
@@ -342,6 +354,80 @@ CASES = [
             change("quantity", 2, lambda: pl.col("quantity") + 2.0, "two units more"),
         ),
         reshapes=(_QUANTITY_AS_FLOAT,),
+    ),
+    Case(
+        "float-as-decimal",
+        _config(),
+        seeds=(
+            change(
+                "amount",
+                3,
+                lambda: pl.col("amount") + pl.lit("0.000000000000000001").cast(pl.Decimal(38, 18)),
+                "the last of 18 places, which no float writes",
+            ),
+            change(
+                "amount",
+                2,
+                lambda: pl.col("amount") + pl.lit("0.01").cast(pl.Decimal(38, 18)),
+                "a cent more",
+            ),
+        ),
+        reshapes=(_AMOUNT_AS_DECIMAL,),
+        pushdown_refuses="amount",
+    ),
+    Case(
+        "float-as-decimal-tolerance",
+        _config(DiffRule(column_names=["amount"], absolute_tolerance=0.001)),
+        seeds=(
+            change(
+                "amount",
+                3,
+                lambda: pl.col("amount") + pl.lit("0.000000000000000001").cast(pl.Decimal(38, 18)),
+                "the last of 18 places, which no float writes",
+                forgiven=True,
+            ),
+            change(
+                "amount",
+                2,
+                lambda: pl.col("amount") + pl.lit("0.01").cast(pl.Decimal(38, 18)),
+                "a cent more",
+            ),
+        ),
+        reshapes=(_AMOUNT_AS_DECIMAL,),
+    ),
+    Case(
+        "timestamp-as-text",
+        _config(),
+        seeds=(
+            change(
+                "placed_at",
+                3,
+                lambda: pl.col("placed_at").str.replace_all("-", "/"),
+                "a slash for each hyphen of the date",
+            ),
+            change(
+                "placed_at",
+                2,
+                lambda: pl.col("placed_at").str.replace("T", " "),
+                "a space for the T",
+                forgiven=True,
+            ),
+            change(
+                "placed_at",
+                2,
+                lambda: pl.col("placed_at").str.replace("000$", "001"),
+                "a microsecond later",
+            ),
+            change(
+                "placed_at",
+                2,
+                lambda: pl.col("placed_at").str.replace(r"\.0+$", ""),
+                "no fraction where every digit of it is zero",
+                forgiven=True,
+            ),
+        ),
+        reshapes=(_PLACED_AT_AS_TEXT,),
+        pushdown_refuses="placed_at",
     ),
     Case(
         "everything-at-once",

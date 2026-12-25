@@ -375,12 +375,21 @@ class TestFormatSuggestions:
         """Ensure text on the target, beside timestamps on the source, gets a format too."""
         engine = _engine(
             {"id": [1], "at": [datetime(2024, 1, 5, 13, 45)]},
-            {"id": [1], "at": ["2024-01-05 13:45:00"]},
+            {"id": [1], "at": ["2024-01-05 13:45"]},
         )
 
         (suggestion,) = engine.suggest_rules()
 
-        assert suggestion.settings == {"datetime_format": "%Y-%m-%d %H:%M:%S"}
+        assert suggestion.settings == {"datetime_format": "%Y-%m-%d %H:%M"}
+
+    def test_it_proposes_no_format_for_text_that_already_matches(self) -> None:
+        """Ensure ISO 8601 text, which matches a timestamp with no rule, draws no suggestion."""
+        engine = _engine(
+            {"id": [1], "at": [datetime(2024, 1, 5, 13, 45)]},
+            {"id": [1], "at": ["2024-01-05 13:45:00"]},
+        )
+
+        assert engine.suggest_rules() == []
 
     @pytest.mark.parametrize(
         ("text", "other"),

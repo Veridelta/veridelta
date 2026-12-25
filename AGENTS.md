@@ -130,5 +130,7 @@ Each of these choices has a record in `decisions/`, with what it was chosen over
 - [Pushdown casts only what a database converts as Polars does](decisions/pushdown-casts-only-what-a-database-converts-as-polars.md)
 - [Pushdown refuses the shorthand classes of a regular expression](decisions/pushdown-refuses-shorthand-regex-classes.md)
 - [Pushdown refuses a set inside a class of a regular expression](decisions/pushdown-refuses-a-set-inside-a-regex-class.md)
+- [A decimal matches a float by the text each writes](decisions/a-decimal-matches-a-float-by-the-text-each-writes.md)
+- [Text matches a timestamp as its ISO 8601 form](decisions/text-matches-a-timestamp-as-its-iso-8601-form.md)
 
 Write a record with the `defend-decision` skill, in `.claude/skills/`, when a choice is non-obvious, likely to be questioned again, or made by an agent. A small choice needs none, and an old one is not backfilled.
