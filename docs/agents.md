@@ -49,7 +49,7 @@ An AI agent, such as a coding assistant, runs Veridelta through its command line
 
 ## MCP server
 
-`veridelta mcp` serves steps 1, 2, 5, and 6 above as [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) tools, so an agent's host can call them without a shell. Two more tools list a side's columns and read the rows that differ. The server needs the `mcp` extra:
+`veridelta mcp` serves steps 1, 2, 5, and 6 above as [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) tools, so an agent's host can call them without a shell. Two more tools list a side's columns and read the rows that differ. The server is experimental: its tools, flags, and refusals sit outside any stability promise and can change in any release. The server needs the `mcp` extra:
 
 ```bash
 pip install 'veridelta[mcp]'   # in a uv project: uv add 'veridelta[mcp]'
@@ -199,6 +199,35 @@ would make order 1006 pass. That's your decision to make; I haven't added the ru
 ```
 
 </details>
+
+### Threat model
+
+The threat model says whom the server's controls are built against, what they protect, and what they leave open.
+
+The attacker is an agent steered by text it read, such as a file, a web page, or a tool's answer that carries instructions its user never gave. It acts with every tool its host gives it. Those often include file tools of its own, so it can write a configuration file and a data file under a root. The person who starts the server is trusted, and so are the machine, the flags, and the environment the server starts with.
+
+A server started without `--allow-row-values` protects three things:
+
+- Row values stay out of what a tool returns. An answer holds counts, column names, and types, and the tools that return rows refuse.
+- Files outside the roots are not read, and neither is a host the server was not started with.
+- Credentials in the server's environment are not echoed. An answer masks each one.
+
+It does not keep the data from an agent that asks many questions:
+
+- The counts a comparison returns are computed from the rows. An agent that can write a file under a root writes a guess there and compares it with a side it cannot read. `column_mismatches`, `changed_count`, `added_count`, and `removed_count` then say whether the guess matched. One question at a time, the agent learns the values. In a test, 332 calls to `run_comparison` recovered three names through a server started with `--root` alone.
+- No rule and no reader option opens this, so refusing one would not close it. A plain comparison with a file the agent wrote answers yes or no for each row.
+- The time a call takes and the mask are in the same class, as the bullet on masking under [Controls](#controls) says.
+
+This matters where the server reads data the agent cannot read with tools of its own, such as a database on an allowed host that only the server's credentials open. An agent that can already read both sides learns nothing more from the counts.
+
+So run the server in one of two ways:
+
+- Where a side holds data the agent must not learn, give the server no folder the agent can write to. Start it with roots that hold configurations a person wrote, and keep the agent's file tools out of them.
+- Otherwise, treat the server as able to reveal whatever it can read. Allow it only the folders and hosts whose data the agent may learn.
+
+`--allow-row-values` decides whether values appear in the text of an answer, which a transcript or a log keeps. It is not a boundary against an agent that sets out to learn them. To report a way past what this section says the server protects, follow the [security policy](https://github.com/Veridelta/veridelta/blob/main/SECURITY.md).
+
+### Controls
 
 The person who starts the server decides what it may read, and no tool call can change that:
 

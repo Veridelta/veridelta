@@ -28,7 +28,7 @@ It runs on [Polars](https://pola.rs/). Read the [documentation](https://veridelt
 - **Many sources.** CSV, Parquet, JSON, NDJSON, Arrow, Avro, and Excel files, Delta Lake and Iceberg tables, DuckDB files and MotherDuck databases, and Postgres, MySQL, SQL Server, Oracle, SQLite, and other databases. Files and tables are scanned lazily where Polars can.
 - **Built for CI.** Exit codes, a JSON summary, a standalone HTML report, a Markdown summary for pull requests, OpenTelemetry metrics, and files of the rows that differ. A GitHub Action posts the summary on each pull request, and a GitLab CI template on each merge request when it has a token.
 - **Checks before a run.** `veridelta validate` reports what would stop a run without reading any rows, and a JSON Schema gives editors completion for configuration files.
-- **For AI agents.** An agent runs the same checks and comparisons through the command line, or through `veridelta mcp`, a Model Context Protocol server that reads files only from the folders you name. [AI agents](https://veridelta.github.io/veridelta/agents/) gives the steps.
+- **For AI agents.** An agent runs the same checks and comparisons through the command line, or through `veridelta mcp`, a Model Context Protocol server that reads files only from the folders you name. The server is experimental, outside any stability promise, and its [threat model](https://veridelta.github.io/veridelta/agents/#threat-model) says what it protects. [AI agents](https://veridelta.github.io/veridelta/agents/) gives the steps.
 
 ## Status
 

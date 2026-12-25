@@ -1315,6 +1315,40 @@ class TestWithoutCategories:
         assert shown == "Column 'x' holds Enum, and what follows this type is left out"
 
 
+class TestCountsFollowTheRows:
+    """Pin what the threat model in `docs/agents.md` says a server's counts leave open.
+
+    The counts a comparison returns are computed from the rows. So a guess
+    written to a file under a root is answered by them, on a server started
+    with its roots alone. The docs state this limit; a change that closes it
+    changes this test and that section together.
+    """
+
+    @pytest.mark.parametrize(("guess", "mismatches"), [("Oncology", {}), ("Surgery", {"ward": 1})])
+    def test_a_count_answers_whether_a_guess_matches(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        guess: str,
+        mismatches: dict[str, int],
+    ) -> None:
+        """Ensure the limit is the one stated: a count says whether a written guess equals a row."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "patients.csv").write_text("id,ward\n1,Oncology\n2,Cardiology\n")
+        (tmp_path / "guess.csv").write_text(f"id,ward\n1,{guess}\n")
+        _write(
+            tmp_path,
+            "source:\n  path: patients.csv\ntarget:\n  path: guess.csv\nprimary_keys: [id]\n",
+        )
+
+        answer = _call(Settings((tmp_path,)), {"path": "veridelta.yaml"}, "run_comparison")
+
+        assert answer.structured_content is not None
+        assert answer.structured_content["column_mismatches"] == mismatches
+        assert "Oncology" not in _text(answer)
+        assert "Cardiology" not in _text(answer)
+
+
 class TestDescribeSide:
     """Validate the read `describe_schema` makes, without the SDK in the way."""
 
