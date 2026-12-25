@@ -127,6 +127,7 @@ Each of these choices has a record in `decisions/`, with what it was chosen over
 - [The MCP server has MotherDuck release a database as its last connection closes](decisions/mcp-has-motherduck-release-a-database-as-its-connection-closes.md)
 - [On Windows, the MCP server holds a MotherDuck connection with DuckDB's own settings](decisions/mcp-holds-motherduck-on-windows-with-duckdbs-own-settings.md)
 - [A CSV column is a number only when no value loses text as one](decisions/a-csv-column-is-a-number-only-when-no-value-loses-text.md)
+- [Two CSV files settle a column's type together](decisions/two-csv-files-settle-a-columns-type-together.md)
 - [A column on one side only stops a run unless the configuration allows it](decisions/schema-mode-defaults-to-exact.md)
 
 Write a record with the `defend-decision` skill, in `.claude/skills/`, when a choice is non-obvious, likely to be questioned again, or made by an agent. A small choice needs none, and an old one is not backfilled.

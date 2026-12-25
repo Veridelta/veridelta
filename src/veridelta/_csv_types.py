@@ -11,7 +11,7 @@ holds, apart from the ways one number is written. `_reading.CSVLoader` calls it.
 """
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Final, NamedTuple, cast
+from typing import Any, Final, Literal, NamedTuple, cast
 
 import polars as pl
 
@@ -25,6 +25,14 @@ It may end in zeros, leave out the digits before or after its point, or carry
 an exponent: those are ways to write one number, and no text of another.
 """
 
+_CODE_WITH_AN_E: Final = r"^-?[0-9]+E[0-9]+$"
+"""Digits, a capital `E`, and digits, such as the part number `1E5`.
+
+No program writes a float this way: each one that writes a capital `E` also
+writes a point before it or a sign after it. So the value is taken for a code,
+and its column stays text.
+"""
+
 _BOOLEANS: Final = ("true", "false")
 """The words Polars reads as a boolean, in any case."""
 
@@ -36,6 +44,26 @@ class ColumnTypes(NamedTuple):
     """Each column's type, by its name."""
     kept_as_text: list[str]
     """The columns whose every value reads as a number, and that stay text all the same."""
+
+
+class _Check(NamedTuple):
+    """What one column can still be, which says what a pass counts in it."""
+
+    numbers: Literal["none", "integers", "floats", "all"]
+    """Which values to count: none, the 64-bit integers alone, the floats alone, or every kind.
+
+    One kind alone is the cheap count for a column whose first rows hold that
+    kind, and `_typed` counts every kind once a later value is of another.
+    """
+    booleans: bool
+    """Whether to count the values that are booleans."""
+
+
+_EVERYTHING: Final = _Check("all", booleans=True)
+_NOTHING: Final = _Check("none", booleans=False)
+
+_ONE_KIND: Final = {"integers": "integers", "floats": "same"}
+"""The count each cheap check makes, which equals the column's values when the check holds."""
 
 
 def _digits(number: pl.Expr) -> pl.Expr:
@@ -66,11 +94,19 @@ def _is_whole(text: pl.Expr) -> pl.Expr:
 
 
 def _is_same(number: pl.Expr) -> pl.Expr:
-    """Say of each value whether the float read from it is written back as the same text."""
-    return (_float_text(number) == number).fill_null(value=False)
+    """Say of each value whether the float read from it is written back as the same text.
+
+    The zeros that end either text are left out first, so an amount written
+    `10.50` is settled here, and not by `_odd_counts`, which costs far more.
+    That makes no other value the same: Polars ends a float's text in a zero
+    only after a point or in an exponent, and a value whose exponent has
+    other zeros is another number, whose float is written another way.
+    """
+    written = _float_text(number).str.strip_chars_end("0")
+    return (written == number.str.strip_chars_end("0")).fill_null(value=False)
 
 
-def _counts(name: str, place: int, *, numbers: bool, booleans: bool, comma: bool) -> list[pl.Expr]:
+def _counts(text: pl.Expr, place: int, check: _Check, *, comma: bool) -> list[pl.Expr]:
     """Build the counts that decide one column's type, over the rows a frame holds.
 
     A value is an integer when the integer read from it is written back as
@@ -80,57 +116,69 @@ def _counts(name: str, place: int, *, numbers: bool, booleans: bool, comma: bool
     reads as a number and is neither is counted as `odd`, for `_odd_counts`.
 
     Args:
-        name (str): The column, which holds text.
-        place (int): The column's place among those typed, which labels its counts.
-        numbers (bool): Whether the column can still be a number.
-        booleans (bool): Whether the column can still be a boolean.
+        text (pl.Expr): The column, which holds text.
+        place (int): The column's place in the frame, which labels its counts.
+        check (_Check): What the column can still be.
         comma (bool): Whether a comma is the decimal separator, as `decimal_comma` sets it.
 
     Returns:
         list[pl.Expr]: The counts, each labeled with the place and what it counts.
     """
-    text = pl.col(name)
     counts = [text.count().alias(f"{place}:values")]
-    if numbers:
-        whole = text.cast(pl.Int64, strict=False)
-        is_whole = _is_whole(text)
-        exact = whole.cast(pl.Float64).cast(pl.Int64, strict=False) == whole
-        number = _number_text(text, comma=comma)
-        counts += [
-            is_whole.sum().alias(f"{place}:integers"),
-            (is_whole & exact).sum().alias(f"{place}:exact"),
-            (_is_same(number) & ~is_whole).sum().alias(f"{place}:same"),
-            _float_text(number).count().alias(f"{place}:numeric"),
-        ]
-    if booleans:
+    if check.numbers == "integers":
+        counts.append(_is_whole(text).sum().alias(f"{place}:integers"))
+    elif check.numbers == "floats":
+        same = _is_same(_number_text(text, comma=comma))
+        counts.append(same.sum().alias(f"{place}:same"))
+    elif check.numbers == "all":
+        counts += _number_counts(text, place, comma=comma)
+    if check.booleans:
         counts.append(text.str.to_lowercase().is_in(_BOOLEANS).sum().alias(f"{place}:booleans"))
     return counts
 
 
-def _odd_counts(name: str, place: int, *, comma: bool) -> list[pl.Expr]:
+def _number_counts(text: pl.Expr, place: int, *, comma: bool) -> list[pl.Expr]:
+    """Build the counts of every kind of number, for a column that may hold more than one."""
+    whole = text.cast(pl.Int64, strict=False)
+    is_whole = _is_whole(text)
+    exact = whole.cast(pl.Float64).cast(pl.Int64, strict=False) == whole
+    number = _number_text(text, comma=comma)
+    return [
+        is_whole.sum().alias(f"{place}:integers"),
+        (is_whole & exact).sum().alias(f"{place}:exact"),
+        (_is_same(number) & ~is_whole).sum().alias(f"{place}:same"),
+        _float_text(number).count().alias(f"{place}:numeric"),
+    ]
+
+
+def _odd_counts(text: pl.Expr, place: int, *, comma: bool) -> list[pl.Expr]:
     """Build the counts for the values of a column that read as numbers and are written another way.
 
     Such a value is an integer too wide for 64 bits when the 128-bit integer
     read from it is written back as the same text. It is a float when it is a
     plain decimal whose significant digits are those of the float read from
-    it: `10.50` and `1e3` are, and a number of 20 digits is not, since the
-    float nearest to it is also the float of other numbers.
+    it: `.5` and `1e3` are, and a number of 20 digits is not, since the
+    float nearest to it is also the float of other numbers. Digits around a
+    capital `E` alone, such as `1E5`, are a code and no float.
 
     Args:
-        name (str): The column, which holds text.
-        place (int): The column's place among those typed, which labels its counts.
+        text (pl.Expr): The column, which holds text.
+        place (int): The column's place in the frame, which labels its counts.
         comma (bool): Whether a comma is the decimal separator.
 
     Returns:
         list[pl.Expr]: The two counts, labeled `wide` and `loose`.
     """
-    text = pl.col(name)
     number = _number_text(text, comma=comma)
     odd = ~_is_whole(text) & ~_is_same(number)
     as_written = text.filter(odd)
     other = number.filter(odd)
     wide = as_written.cast(pl.Int128, strict=False).cast(pl.String) == as_written
-    loose = other.str.contains(_PLAIN_DECIMAL) & (_digits(other) == _digits(_float_text(other)))
+    loose = (
+        other.str.contains(_PLAIN_DECIMAL)
+        & ~other.str.contains(_CODE_WITH_AN_E)
+        & (_digits(other) == _digits(_float_text(other)))
+    )
     return [wide.sum().alias(f"{place}:wide"), loose.sum().alias(f"{place}:loose")]
 
 
@@ -142,6 +190,8 @@ def _decide(counted: Mapping[str, int], place: int) -> tuple[pl.DataType, bool]:
     integers = counted.get(f"{place}:integers", 0)
     if integers == values:
         return pl.Int64(), False
+    if counted.get(f"{place}:same", 0) == values:
+        return pl.Float64(), False
     if counted.get(f"{place}:numeric", 0) == values:
         if integers + counted.get(f"{place}:wide", 0) == values:
             return pl.Int128(), False
@@ -152,6 +202,24 @@ def _decide(counted: Mapping[str, int], place: int) -> tuple[pl.DataType, bool]:
     if counted.get(f"{place}:booleans", 0) == values:
         return pl.Boolean(), False
     return pl.String(), False
+
+
+def _still(dtype: pl.DataType, values: int) -> _Check:
+    """Say what a column can still be in the whole file, from its type in the first rows.
+
+    Text there is text everywhere. A number there cannot be a boolean, nor a
+    boolean a number. Integers there are counted as integers alone, and floats
+    as floats alone, which are the cheap counts.
+    """
+    if not values:
+        return _EVERYTHING
+    if dtype == pl.String:
+        return _NOTHING
+    if dtype == pl.Boolean:
+        return _Check("none", booleans=True)
+    if dtype == pl.Int64:
+        return _Check("integers", booleans=False)
+    return _Check("floats" if dtype == pl.Float64 else "all", booleans=False)
 
 
 def column_types(text: pl.LazyFrame, names: Sequence[str], *, comma: bool = False) -> ColumnTypes:
@@ -172,52 +240,72 @@ def column_types(text: pl.LazyFrame, names: Sequence[str], *, comma: bool = Fals
             every value in them reads as a number.
     """
     head = text.head(HEAD_ROWS).collect().lazy()
-    first = _typed(head, dict.fromkeys(names, (True, True)), comma=comma)
-    checks = {
-        name: (
-            (False, False)
-            if values and dtype == pl.String
-            else (dtype != pl.Boolean or not values, dtype == pl.Boolean or not values)
-        )
-        for name, (dtype, _, values) in first.items()
-    }
+    first = _typed(head, dict.fromkeys(names, _EVERYTHING), comma=comma)
+    checks = {name: _still(dtype, values) for name, (dtype, _, values) in first.items()}
     whole = _typed(text, checks, comma=comma)
-    settled = {
-        name: first[name] if checks[name] == (False, False) else whole[name] for name in names
-    }
+    settled = {name: first[name] if checks[name] == _NOTHING else whole[name] for name in names}
     return ColumnTypes(
         {name: settled[name][0] for name in names},
         [name for name in names if settled[name][1]],
     )
 
 
+def _counted(text: pl.LazyFrame, counts: Sequence[pl.Expr]) -> dict[str, int]:
+    """Collect counts over a frame's rows in one pass, or none when there is nothing to count."""
+    return text.select(counts).collect().row(0, named=True) if counts else {}
+
+
 def _typed(
-    text: pl.LazyFrame, checks: Mapping[str, tuple[bool, bool]], *, comma: bool
+    text: pl.LazyFrame, checks: Mapping[str, _Check], *, comma: bool
 ) -> dict[str, tuple[pl.DataType, bool, int]]:
     """Type columns over a frame's rows: each one's type, whether numbers stayed text, and its values.
 
-    One pass counts every column. A second reads only the columns that hold a
-    number written another way than Polars writes it, which the first cannot settle.
+    One pass counts every column. A second counts every kind of number in the
+    columns that were counted for one kind alone and hold another. A third reads only
+    the columns that hold a number written another way than Polars writes it,
+    which the counts before cannot settle. A column is read by its place in
+    the frame and never by its name, which Polars would take for a pattern
+    when it is written like one, such as `^b$` or `*`.
     """
-    counts = [
-        count
-        for place, (name, (numbers, booleans)) in enumerate(checks.items())
-        for count in _counts(name, place, numbers=numbers, booleans=booleans, comma=comma)
-    ]
-    counted: dict[str, int] = text.select(counts).collect().row(0, named=True) if counts else {}
-    odd = [
-        count
-        for place, name in enumerate(checks)
-        if counted[f"{place}:values"]
-        == counted.get(f"{place}:numeric", 0)
-        != counted.get(f"{place}:integers", 0) + counted.get(f"{place}:same", 0)
-        for count in _odd_counts(name, place, comma=comma)
-    ]
-    if odd:
-        counted.update(text.select(odd).collect().row(0, named=True))
+    stored = text.collect_schema().names()
+    places = {name: stored.index(name) for name in checks}
+    counted = _counted(
+        text,
+        [
+            count
+            for name, check in checks.items()
+            for count in _counts(pl.nth(places[name]), places[name], check, comma=comma)
+        ],
+    )
+    counted.update(
+        _counted(
+            text,
+            [
+                count
+                for name, check in checks.items()
+                if check.numbers in _ONE_KIND
+                and counted[f"{places[name]}:values"]
+                != counted[f"{places[name]}:{_ONE_KIND[check.numbers]}"]
+                for count in _number_counts(pl.nth(places[name]), places[name], comma=comma)
+            ],
+        )
+    )
+    counted.update(
+        _counted(
+            text,
+            [
+                count
+                for place in places.values()
+                if counted[f"{place}:values"]
+                == counted.get(f"{place}:numeric", 0)
+                != counted.get(f"{place}:integers", 0) + counted.get(f"{place}:same", 0)
+                for count in _odd_counts(pl.nth(place), place, comma=comma)
+            ],
+        )
+    )
     return {
         name: (*_decide(counted, place), counted[f"{place}:values"])
-        for place, name in enumerate(checks)
+        for name, place in places.items()
     }
 
 

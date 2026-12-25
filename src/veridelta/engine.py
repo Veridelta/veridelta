@@ -53,6 +53,7 @@ from veridelta._reading import (
     ParquetLoader,
     describe_sides,
     schema_frame,
+    settle_csv_types,
 )
 from veridelta._resolution import (
     CAST_TARGETS,
@@ -263,7 +264,8 @@ class DiffEngine:
     @classmethod
     def _on_sources(cls, diff: DiffConfig, source: SourceRef, target: SourceRef) -> "DiffEngine":
         """Load both sides and build an engine whose errors name them."""
-        engine = cls(diff, LoaderFactory.load(source), LoaderFactory.load(target))
+        frames = LoaderFactory.load(source), LoaderFactory.load(target)
+        engine = cls(diff, *settle_csv_types(diff, source, target, frames))
         engine._sides = describe_sides(source, target)
         return engine
 
@@ -492,7 +494,7 @@ class DiffEngine:
         """Read one side's columns and their types, and return none of its rows.
 
         Each side is read as a run reads it before its first row. A file is
-        read by its loader, and a CSV file's types come from its first rows; a
+        read by its loader, and a CSV file's types come from every value in it; a
         lakehouse table gives its schema; a database or DuckDB `table` is read
         with a probe that returns no rows. A warehouse table, or a table with
         `pushdown`, gets the probe a pushdown run starts with, in a session of
@@ -535,7 +537,9 @@ class DiffEngine:
         if queries:
             return queries
         try:
-            source_frame, target_frame = schema_frame(source), schema_frame(target)
+            source_frame, target_frame = settle_csv_types(
+                diff, source, target, (schema_frame(source), schema_frame(target))
+            )
         except (VerideltaError, OSError, pl.exceptions.PolarsError) as exc:
             message = shown_message(exc, quote_data=quote_data)
             return [error_finding(f"Could not read the schemas: {message}")]

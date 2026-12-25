@@ -60,31 +60,36 @@ A CSV file holds text and no types, so the reader decides each column's type. Ve
 | The column holds | It is read as |
 | :--- | :--- |
 | Whole numbers written as a number writes itself, such as `7`, `-12`, and `0` | `Int64`, or `Int128` past 64 bits |
-| Decimals such as `10.50`, `.5`, and `1e5`, with whole numbers among them or not | `Float64` |
+| Decimals such as `10.50`, `.5`, and `1.5e3`, with whole numbers among them or not | `Float64` |
 | `true` and `false`, in any case | `Boolean` |
 | A value with a leading zero before another digit, such as `00123` | Text |
 | A value with a leading plus sign, such as `+5` | Text |
 | A decimal with more digits than a 64-bit float holds, such as `0.12345678901234567891` | Text |
 | A whole number past 128 bits, or a decimal past the range of a float, such as `1e400` | Text |
+| Digits around a capital `E` alone, such as the part number `1E5` | Text |
 | Anything else, in any one value | Text |
 
 An empty field is a missing value and decides nothing. A column with no value at all is text.
 
-A column kept as text is compared as text, so a source `00123` against a target `123` is a difference, and so is a twentieth digit. The other direction is not caught yet. A target value is converted to the source column's type before the two are compared, so a target `00123` matches a source column of numbers that holds `123`. Until that changes, read the source column as text too, with `schema_overrides`. Two things stay as Polars reads them. Zeros after a decimal point are not kept: `10.50` and `10.5` are one number. The case of a boolean is not kept: `TRUE` and `true` are one value.
+A column kept as text is compared as text, so `00123` against `123` is a difference, and so is a twentieth digit. Two things stay as Polars reads them. Zeros after a decimal point are not kept: `10.50` and `10.5` are one number. The case of a boolean is not kept: `TRUE` and `true` are one value.
+
+An exponent is a way to write a number, so `1.5e3`, `1e5`, and `1.0E+5` are numbers. No program writes a float as digits around a capital `E` alone, so `1E5` is taken for a code, and its column stays text.
+
+When both sides are CSV files, a column that is text on one side is read as text on the other side too. Each file's own values type its columns, so one `00123` makes a column text in that file alone. Compared across the two types, the other file's numbers would be converted, and a `10.50` there would no longer equal the `10.50` here. Read as text on both sides, cells with the same characters match, and a cell that differs in any character is reported, whichever side holds it. Columns pair by the names the comparison gives them, after `normalize_column_names` and each `rename_to`. A type you give a column with `schema_overrides` or `schema` stays as you gave it. A CSV file compared with a file of another format, or with a table, keeps the types its own values give it.
 
 A decimal is a number when the float it parses to is written back with the same digits, zeros at either end aside. So a float printed in full, such as `0.30000000000000004`, stays a number.
 
-Deciding the types reads the file once before the comparison, which then scans it with every type named. On a pair of files with 1,000,000 rows and 8 columns, a run takes about a third longer than under Polars' own inference from 100 rows.
+Deciding the types reads the file once before the comparison, which then scans it with every type named. A run takes about a third longer than under Polars' own inference from 100 rows. Measured on pairs of files, each as the median of three runs: 2.2 s became 2.6 s on 1,000,000 rows of 8 mixed columns, 2.2 s became 2.7 s on 1,000,000 rows of 7 amounts written with two decimals, and 3.1 s became 4.1 s on 50,000 rows of 400 whole-number columns.
 
-`run --verbose` logs each column of numbers that was read as text. A numeric rule setting, such as `absolute_tolerance`, has no effect on a text column. Give such a column a type with [`cast_to`](rules.md#casts) in a rule, or with `schema_overrides` in the file's options, when the lost text does not matter.
+`run --verbose` logs each column whose values all read as numbers and that was read as text, and each column read as text because the other side holds text there. A numeric rule setting, such as `absolute_tolerance`, has no effect on a text column. Give such a column a type with [`cast_to`](rules.md#casts) in a rule, or with `schema_overrides` in the file's options, when the lost text does not matter.
 
 ### How JSON, JSON Lines, and Excel types are read
 
-A JSON Lines or JSON file names its fields in each record, and Veridelta reads every record to find them. A field that first appears on the last line is a column, with no value in the records before it.
+A JSON Lines or JSON file names its fields in each record, and Veridelta reads every record to find them. A field that first appears on the last line is a column, with no value in the records before it. Reading a JSON Lines file for its fields takes about as long as reading its rows: a run on a pair of 1,000,000 records took 6.6 s where Polars' own inference from 100 lines took 3.9 s.
 
 JSON has one number type. A number with more than about 17 significant digits is read as the nearest 64-bit float, so write a long identifier as a string.
 
-An Excel sheet's types come from every row of the sheet. A text cell under a column of numbers makes the column text.
+An Excel sheet's types come from every row of the sheet. A text cell under a column of numbers makes the column text. That holds for the cells the Excel reader alone would read as empty: `N/A`, `NA`, `n/a`, `null`, `NULL`, `None`, `#N/A`, and `nan`. To read such a cell as empty, clear it in the workbook. A sheet with an empty cell in a column of numbers, dates, or booleans is read once more as text to find such cells.
 
 ### Reader options
 
@@ -95,7 +100,7 @@ These options matter most:
 | Option | Formats | What it does |
 | :--- | :--- | :--- |
 | `separator` | `csv` | The character between fields. The default is a comma. |
-| `encoding` | `csv` | The file's text encoding. The default is `utf8`. `utf8-lossy` replaces what is not UTF-8. Any other name Python knows, such as `windows-1252` or `latin-1`, reads a local file whole into memory and decodes it first. |
+| `encoding` | `csv` | The file's text encoding. The default is `utf8`. Any other name Python knows, such as `windows-1252` or `latin-1`, reads a local file whole into memory and decodes it first. |
 | `has_header` | `csv`, `excel` | Whether the first row names the columns. The default is `true`. |
 | `null_values` | `csv` | The text, or list of texts, read as a missing value, such as `NA`. |
 | `quote_char` | `csv` | The character around a quoted field. `null` turns quoting off. |
@@ -103,11 +108,12 @@ These options matter most:
 | `schema_overrides` | `csv`, `ndjson`, `json`, `excel` | The type of each column you name. The other columns keep the type the file gives them. |
 | `schema` | `csv`, `ndjson`, `json` | The type of every column, in the file's order. |
 | `infer_schema` | `csv` | `false` reads every column as text. |
-| `infer_schema_length` | `csv`, `ndjson`, `json` | The number of rows that decide the types. Leave it out to read the whole file. |
+| `infer_schema_length` | `csv`, `ndjson`, `json` | The number of rows that decide the types. A later row that does not fit them stops the run. Leave it out to read the whole file. |
 | `try_parse_dates` | `csv` | Reads a column of ISO dates or timestamps as dates. A column kept as text stays text. |
 | `truncate_ragged_lines` | `csv` | Reads a line with too many fields without the extra ones, which are then compared with nothing. |
 | `sheet_name`, `sheet_id` | `excel` | The worksheet to read. |
-| `columns`, `n_rows` | most | The columns and the number of rows to read. |
+| `n_rows` | most | The number of rows to read. |
+| `columns` | `avro`, `excel` | The columns to read. |
 | `storage_options` | lazy formats | Settings for object storage, as Polars takes them. |
 
 A configuration file cannot hold a Polars type, so `schema` and `schema_overrides` name each type as [`cast_to`](rules.md#casts) does: `Int64`, `Float64`, `String`, `Boolean`, `Date`, or `Datetime`. This side reads its account numbers as text and its amounts as numbers:
@@ -123,14 +129,15 @@ source:
       amount: Float64
 ```
 
-A type you give wins for its column. A value that the type cannot hold stops the run as the file loads, with an error that names the column. The same holds for types read from the first rows under `infer_schema_length`.
+A type you give wins for its column. A value that the type cannot hold stops the run as the file loads, with an error that names the column. In an Excel file, that covers a type from `schema_overrides` and from the `dtypes` of `read_options`: a cell the type cannot hold is never read as empty. A name under a CSV file's `schema_overrides` that the file's header does not hold is a `ConfigError`.
 
-Under `infer_schema_length`, a JSON Lines file drops a field that first appears past those lines, as Polars does. Leave the option out unless the file is too large to read twice.
+Under `infer_schema_length`, the first rows give the types, and the rest of the file is held to them. A CSV value past those rows stops the run when it does not fit its column's type, or would lose a leading zero, a plus sign, or digits as that type. A JSON Lines or JSON record past them stops the run when it holds a field or a type the first records did not. The file is still read whole, so the option saves no time: leave it out unless you want the run to stop on such a file.
 
-Two options are refused when the configuration loads:
+Three options are refused when the configuration loads:
 
 - `ignore_errors`. It reads each value that does not fit its column's type as missing, on both sides. Two missing values match, so the difference between them would pass.
 - `infer_schema_length` on an Excel file. A cell past those rows that does not fit its column's type is read as missing, with no error.
+- `encoding: utf8-lossy`. It reads every byte that is not UTF-8 as one replacement character, on both sides, so two different characters would match. Name the encoding the file was written in, or `latin-1`, which reads every byte as a character of its own.
 
 ## Lakehouse tables
 

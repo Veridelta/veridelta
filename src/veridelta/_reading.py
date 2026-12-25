@@ -14,16 +14,16 @@ import logging
 import os
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, ClassVar, Final, cast
+from typing import Any, ClassVar, Final, NamedTuple, cast
 
 import polars as pl
 
-from veridelta._csv_types import column_types, given_types
-from veridelta._resolution import CAST_TARGETS, quoted_list
+from veridelta._csv_types import ColumnTypes, column_types, given_types
+from veridelta._resolution import CAST_TARGETS, quoted_list, rename_pairs
 from veridelta.connectors.base import (
     ReaderConnector,
     driver_text,
@@ -37,11 +37,13 @@ from veridelta.exceptions import ConfigError, ConfigLocation, ConnectorError, mi
 from veridelta.models import (
     DatabaseConfig,
     DeltaLakeConfig,
+    DiffConfig,
     DuckDBConfig,
     IcebergConfig,
     SourceConfig,
     SourceRef,
     infer_format,
+    normalize_column_name,
 )
 
 # Named for the module the loaders lived in. `--verbose` prints the name, and the
@@ -171,8 +173,8 @@ It only words a hint. The options a reader takes come from its own signature.
 _CSV_TYPING: Final = frozenset({"infer_schema", "infer_schema_length", "schema_overrides"})
 """The CSV reader options that `CSVLoader` reads itself, in place of handing them to Polars."""
 
-_POLARS_ENCODINGS: Final = ("utf8", "utf8-lossy")
-"""The values of a CSV file's `encoding` that Polars' lazy reader takes."""
+_TEXT_CELL_TYPE: Final = "string"
+"""The type fastexcel is given to read every cell of a sheet as the text it shows."""
 
 _PAST_SCHEMA: Final = (
     "got non-null value for NULL-typed column",
@@ -180,6 +182,11 @@ _PAST_SCHEMA: Final = (
     "error deserializing value",
 )
 """How Polars opens its message for a JSON record that a schema read from earlier ones cannot hold."""
+
+_UNPARSED_JSON: Final = re.compile(
+    r"cannot parse '.*' \((?P<kind>\w+)\) as (?P<dtype>\w+)", re.DOTALL
+)
+"""Polars' message for a JSON value that does not fit its field's type, which quotes the value."""
 
 _UNPARSED: Final = re.compile(
     r"could not parse .* as dtype `(?P<dtype>[^`]+)` "
@@ -350,14 +357,19 @@ class CSVLoader(BaseLoader):
     The reader options still say how the file is read. `infer_schema: false`
     reads every column as text, `schema` gives every type, `schema_overrides`
     gives some, and `infer_schema_length` types the columns from that many
-    rows in place of the whole file. A type is a Polars type, or the name
-    `cast_to` gives it, such as `String`. Under any of them the file is read
-    through once more, so a value its type cannot hold fails as the file loads.
+    rows in place of the whole file, and then holds every later value to the
+    same rule. A type is a Polars type, or the name `cast_to` gives it, such
+    as `String`. Under any of them the file is read through once more, so a
+    value its type cannot hold fails as the file loads.
 
-    With an `encoding` other than Polars' own `utf8` and `utf8-lossy`, such as
-    `windows-1252`, the loader is eager: it reads the file whole, decodes it,
-    and scans the result in memory, since Polars' lazy reader takes only UTF-8.
-    Such a file is one file on this machine.
+    With an `encoding` other than `utf8`, such as `windows-1252`, the loader
+    is eager: it reads the file whole, decodes it, and scans the result in
+    memory, since Polars' lazy reader takes only UTF-8. Such a file is one
+    file on this machine. `SourceConfig` refuses `utf8-lossy`, which reads
+    every byte that is not UTF-8 as one character.
+
+    `settle_csv_types` reads a column as text on both sides of a comparison
+    where either file's own text made it text, through `with_text`.
     """
 
     @staticmethod
@@ -384,22 +396,26 @@ class CSVLoader(BaseLoader):
         source = _csv_source(config, options)
         if options.get("infer_schema") is False or "schema" in options:
             frame = pl.scan_csv(source, **options)
-            _refuse_undecoded_names(config, options, frame.collect_schema().names())
+            _refuse_undecoded_names(config, frame.collect_schema().names())
             _read_through(config, frame)
             return frame
         plain = {name: value for name, value in options.items() if name not in _CSV_TYPING}
         text = pl.scan_csv(source, **plain, infer_schema=False)
         names = text.collect_schema().names()
-        _refuse_undecoded_names(config, options, names)
+        _refuse_undecoded_names(config, names)
         added = (options.get("row_index_name"), options.get("include_file_paths"))
         held = [name for name in names if name not in added]
         given = given_types(options.get("schema_overrides"), held)
+        _refuse_types_for_no_column(config, given, names)
         length = options.get("infer_schema_length")
+        comma = bool(options.get("decimal_comma"))
         decided = column_types(
             text if length is None else text.head(length),
             [name for name in held if name not in given],
-            comma=bool(options.get("decimal_comma")),
+            comma=comma,
         )
+        if length is not None:
+            _hold_to_first_rows(config, text, decided, comma=comma)
         types = {**decided.types, **given}
         if decided.kept_as_text:
             logger.info(
@@ -425,6 +441,88 @@ class CSVLoader(BaseLoader):
             _read_through(config, frame)
         return frame
 
+    def with_text(
+        self, config: SourceConfig, frame: pl.LazyFrame, columns: Collection[str]
+    ) -> pl.LazyFrame:
+        """Scan a CSV file again with some columns as text, and every other type as it was read.
+
+        No value is typed again, so this costs no pass over the file.
+
+        Args:
+            config (SourceConfig): The file side, as `load` took it.
+            frame (pl.LazyFrame): What `load` returned for it, or a frame with that schema.
+            columns (Collection[str]): The columns to read as the text the file holds.
+
+        Returns:
+            pl.LazyFrame: The unevaluated rows.
+        """
+        options = _reader_options(config)
+        source = _csv_source(config, options)
+        plain = {name: value for name, value in options.items() if name not in _CSV_TYPING}
+        added = (options.get("row_index_name"), options.get("include_file_paths"))
+        types = {
+            name: pl.String() if name in columns else dtype
+            for name, dtype in frame.collect_schema().items()
+            if name not in added
+        }
+        return pl.scan_csv(source, **plain, infer_schema=False, schema_overrides=types)
+
+
+def _refuse_types_for_no_column(
+    config: SourceConfig, given: Mapping[str, Any], names: Sequence[str]
+) -> None:
+    """Refuse a `schema_overrides` that types a column the CSV file does not hold.
+
+    Polars passes over such a name without a word, so a misspelled one would
+    leave its column to be typed as if the option were not set.
+
+    Raises:
+        ConfigError: If a name is no column of the file. It names what the
+            option wrote, and none of the file's columns.
+    """
+    unheld = [name for name in given if name not in names]
+    if unheld:
+        raise ConfigError(
+            f"The reader option schema_overrides names {quoted_list(unheld)}, and the csv file "
+            f"'{shown_location(config.path)}' holds no such column. Write each name as the "
+            "file's header does, before normalize_column_names or a rename_to changes it."
+        )
+
+
+def _hold_to_first_rows(
+    config: SourceConfig, text: pl.LazyFrame, decided: ColumnTypes, *, comma: bool
+) -> None:
+    """Refuse a CSV file whose later rows would lose text under the types its first rows gave.
+
+    Under `infer_schema_length`, the first rows alone type each column. A
+    later `00150` in a column of integers would parse as 150 with no error,
+    so every value of such a column is held to the rule that typed the first.
+
+    Args:
+        config (SourceConfig): The file side, which sets `infer_schema_length`.
+        text (pl.LazyFrame): The whole file, read as text.
+        decided (ColumnTypes): The types the first rows gave.
+        comma (bool): Whether a comma is the decimal separator.
+
+    Raises:
+        ConnectorError: If the whole file gives a column another type. The
+            message names the column and never a value.
+    """
+    numbers = [name for name, dtype in decided.types.items() if dtype != pl.String]
+    whole = column_types(text, numbers, comma=comma)
+    changed = [name for name in numbers if whole.types[name] != decided.types[name]]
+    if changed:
+        raise ConnectorError(
+            f"The csv file '{shown_location(config.path)}' sets infer_schema_length, so its "
+            f"first {config.options['infer_schema_length']} rows alone gave "
+            f"{quoted_list(changed)} a type, and a later value does not fit that type, or "
+            "would lose a leading zero, a plus sign, or digits as it. Remove "
+            "infer_schema_length from the file's options, so that the whole file decides "
+            "each column's type, or give the column a type under schema_overrides, such as "
+            "String.",
+            quotes_data=True,
+        )
+
 
 def _csv_source(config: SourceConfig, options: dict[str, Any]) -> str | bytes:
     """Return what `pl.scan_csv` reads for a file: its path, or its text decoded into UTF-8.
@@ -446,7 +544,7 @@ def _csv_source(config: SourceConfig, options: dict[str, Any]) -> str | bytes:
         ConnectorError: If the file does not decode as the encoding.
     """
     encoding = options.get("encoding")
-    if encoding is None or encoding in _POLARS_ENCODINGS:
+    if encoding is None or encoding == "utf8":
         return config.path
     del options["encoding"]
     unknown = ConfigError(
@@ -499,15 +597,13 @@ def _not_utf8(config: SourceConfig) -> ConnectorError:
     )
 
 
-def _refuse_undecoded_names(
-    config: SourceConfig, options: Mapping[str, Any], names: Sequence[str]
-) -> None:
+def _refuse_undecoded_names(config: SourceConfig, names: Sequence[str]) -> None:
     """Refuse a CSV file whose header is not UTF-8, which Polars reads with no error.
 
     Polars writes U+FFFD for each byte of a header that is not UTF-8, so a
     column named `Größe` in Windows-1252 would be compared under another name.
     """
-    if options.get("encoding") != "utf8-lossy" and any("\ufffd" in name for name in names):
+    if any("\ufffd" in name for name in names):
         raise _not_utf8(config)
 
 
@@ -544,9 +640,10 @@ class NDJSONLoader(BaseLoader):
     Polars takes a file's fields and types from its first 100 lines, and drops
     a field that first appears later without a word. This loader reads the
     schema from the whole file once and hands it to the scan, so no field is
-    dropped and the comparison infers nothing. `infer_schema_length` and
-    `schema` are the user's to set: under either, Polars reads the schema as
-    they say, and the file is read through once, so a line the schema cannot
+    dropped and the comparison infers nothing. Under `infer_schema_length`,
+    the first lines give the schema, and a file whose later lines hold another
+    field or type is refused. Under `schema`, Polars reads the fields it
+    names, and the file is read through once, so a line the schema cannot
     hold fails as the file loads.
     """
 
@@ -565,11 +662,17 @@ class NDJSONLoader(BaseLoader):
             pl.LazyFrame: The unevaluated rows.
         """
         options = _reader_options(config)
-        if "schema" in options or "infer_schema_length" in options:
+        if "schema" in options:
             frame = pl.scan_ndjson(config.path, **options)
             _read_through(config, frame)
             return frame
-        whole = pl.scan_ndjson(config.path, **options, infer_schema_length=None).collect_schema()
+        everything: dict[str, Any] = {**options, "infer_schema_length": None}
+        whole = pl.scan_ndjson(config.path, **everything).collect_schema()
+        if options.get("infer_schema_length") is not None:
+            frame = pl.scan_ndjson(config.path, **options)
+            if frame.collect_schema() != whole:
+                raise _past_schema(config)
+            return frame
         added = (options.get("row_index_name"), options.get("include_file_paths"))
         schema = {name: dtype for name, dtype in whole.items() if name not in added}
         rest = {name: value for name, value in options.items() if name != "schema_overrides"}
@@ -661,6 +764,12 @@ class ExcelLoader(BaseLoader):
     Polars alone reads the first 100, and a later cell that does not fit the
     type comes back empty, with no error, so `SourceConfig` refuses an
     `infer_schema_length` on a workbook.
+
+    The Excel reader also reads a few text cells under numbers as empty, such
+    as `N/A` and `null`, and any cell that a type from the reader options
+    cannot hold. So a sheet with an empty cell in a typed column is read once
+    more as text. A text cell found that way makes its column text, as any
+    other text cell does, or stops the run when the options gave the type.
     """
 
     @staticmethod
@@ -685,15 +794,114 @@ class ExcelLoader(BaseLoader):
         if fastexcel is None:
             raise ConfigError(missing_extra("excel", "Reading an Excel file"))
         options: dict[str, Any] = {"infer_schema_length": None, **_reader_options(config)}
+        # Empty rows go last, here: the two reads below pair their rows by place.
+        drop_empty_rows = options.pop("drop_empty_rows", True)
+        try:
+            loaded = self._sheet(config, options)
+            if _may_hide_text(loaded):
+                loaded = _with_hidden_text(config, loaded, self._sheet(config, _as_text(options)))
+        except fastexcel.FastExcelError as exc:
+            detail = driver_text(str(exc), config.path).split("\n", 1)[0]
+            raise ConnectorError(
+                f"Reading the excel file '{shown_location(config.path)}' failed: "
+                f"{_with_the_suffix_format(config, detail)}",
+                quotes_data=True,
+            ) from None
+        if drop_empty_rows:
+            loaded = loaded.filter(~pl.all_horizontal(pl.all().is_null()))
+        return loaded.lazy()
+
+    @staticmethod
+    def _sheet(config: SourceConfig, options: Mapping[str, Any]) -> pl.DataFrame:
+        """Read the one worksheet the options select, with its empty rows kept."""
         loaded = pl.read_excel(  # pyright: ignore[reportUnknownVariableType] - untyped **options
-            config.path, **options
+            config.path, **options, drop_empty_rows=False
         )
         if not isinstance(loaded, pl.DataFrame):
             raise ConfigError(
                 f"Excel source '{shown_location(config.path)}' resolved to multiple worksheets. "
                 "Name exactly one with the 'sheet_name' or 'sheet_id' option."
             )
-        return loaded.lazy()
+        return loaded
+
+
+def _empty_cells(column: pl.Series) -> pl.Series:
+    """Say of each cell of a typed column whether it holds no value, or no number."""
+    empty = column.is_null()
+    return empty | column.is_nan().fill_null(value=False) if column.dtype.is_float() else empty
+
+
+def _may_hide_text(sheet: pl.DataFrame) -> bool:
+    """Say whether a sheet read with types has a column that could hold a text cell read as empty.
+
+    The Excel reader types a column of numbers that also holds `N/A`, `NA`,
+    `null`, `#N/A`, or `nan` as numbers, and reads those cells as empty, or
+    as no number. A type that the reader options give does the same to any
+    cell it cannot hold. A column of text hides nothing, nor does one with a
+    value in every row.
+    """
+    return any(column.dtype != pl.String and _empty_cells(column).any() for column in sheet)
+
+
+def _as_text(options: Mapping[str, Any]) -> dict[str, Any]:
+    """Return an Excel reader's options changed to read every cell as the text it shows."""
+    given: Mapping[str, Any] = options.get("read_options") or {}
+    kept = {name: value for name, value in options.items() if name != "schema_overrides"}
+    return {**kept, "read_options": {**given, "dtypes": _TEXT_CELL_TYPE}}
+
+
+def _with_hidden_text(
+    config: SourceConfig, typed: pl.DataFrame, text: pl.DataFrame
+) -> pl.DataFrame:
+    """Give back the text of each cell that a sheet's types read as empty.
+
+    A column whose type the Excel reader chose is read as text, cell by cell,
+    as the reader reads a column that mixes numbers with any other text. A
+    column whose type the reader options gave stops the run, since the user
+    asked for that type and a cell does not fit it.
+
+    Args:
+        config (SourceConfig): The file side.
+        typed (pl.DataFrame): The sheet as its types read it, with empty rows kept.
+        text (pl.DataFrame): The same sheet with every cell read as text.
+
+    Returns:
+        pl.DataFrame: The typed sheet, with each column that hid a text cell read as text.
+
+    Raises:
+        ConnectorError: If a column typed by the reader options holds a cell
+            its type cannot hold. The message names the column and never the cell.
+    """
+    given = _given_excel_types(config)
+    hiding = [
+        column.name
+        for column in typed
+        if (_empty_cells(column) & text[column.name].is_not_null()).any()
+    ]
+    refused = [name for name in hiding if given is None or name in given]
+    if refused:
+        raise ConnectorError(
+            f"{'Column' if len(refused) == 1 else 'Columns'} {quoted_list(refused)} of the "
+            f"excel file '{shown_location(config.path)}' "
+            f"{'holds' if len(refused) == 1 else 'hold'} a cell that does not read as the "
+            "type the reader options give it, through schema_overrides or the dtypes of "
+            "read_options. Such a cell would be read as empty, and two empty cells match. "
+            "Give the column a type that every cell fits, such as String, or remove the "
+            "type, so that the sheet's own cells decide it.",
+            quotes_data=True,
+        )
+    return typed.with_columns(text[name] for name in hiding)
+
+
+def _given_excel_types(config: SourceConfig) -> Collection[str] | None:
+    """Name the columns whose type an Excel file's reader options give, or None for every column."""
+    options = _reader_options(config)
+    read_options: Mapping[str, object] = options.get("read_options") or {}
+    dtypes = read_options.get("dtypes")
+    if dtypes is not None and not isinstance(dtypes, Mapping):
+        return None
+    named = cast("Mapping[str, object]", dtypes or {})
+    return {*named, *given_types(options.get("schema_overrides"), ())}
 
 
 def _describe_source(config: SourceRef) -> str:
@@ -803,9 +1011,17 @@ class LoaderFactory:
             if name in known:
                 continue
             likely = _OTHER_NAMES.get(name)
-            if likely not in known:
+            takers = sorted(
+                kind for kind, loader in cls._loaders.items() if name in loader.option_names()
+            )
+            if likely not in known and not takers:
                 likely = next(iter(difflib.get_close_matches(name, sorted(known), n=1)), None)
-            hint = f" Its name for that is '{likely}'." if likely else ""
+            if likely in known:
+                hint = f" Its name for that is '{likely}'."
+            elif takers:
+                hint = f" It is an option of another format alone: {', '.join(takers)}."
+            else:
+                hint = ""
             path = () if block is None else (ConfigLocation(path=(block, "options", name)),)
             raise ConfigError(
                 f"The {config.format} reader takes no option '{name}'.{hint} "
@@ -883,6 +1099,16 @@ class LoaderFactory:
         )
 
 
+def _past_schema(config: SourceConfig) -> ConnectorError:
+    """Build the error for a JSON file whose later records do not fit its first ones' schema."""
+    return ConnectorError(
+        f"A record of the {config.format} file '{shown_location(config.path)}' holds a field "
+        "or a value that its schema does not, and the file sets infer_schema_length, so its "
+        "first records alone decided the schema. Remove infer_schema_length from the file's "
+        "options, so that every record decides it."
+    )
+
+
 def _read_failure(config: SourceConfig, exc: Exception) -> ConnectorError:
     """Build the error for a file that a reader could not read.
 
@@ -923,18 +1149,123 @@ def _read_failure(config: SourceConfig, exc: Exception) -> ConnectorError:
                 f"The csv file '{shown}' is empty: it holds no header and no rows."
             )
     if "infer_schema_length" in config.options and any(cause in text for cause in _PAST_SCHEMA):
+        return _past_schema(config)
+    unparsed = _UNPARSED_JSON.search(text)
+    if unparsed is not None:
         return ConnectorError(
-            f"A record of the {config.format} file '{shown}' holds a field or a value that "
-            "its schema does not, and the file sets infer_schema_length, so its first records "
-            "alone decided the schema. Remove infer_schema_length from the file's options, so "
-            "that every record decides it."
+            f"A record of the {config.format} file '{shown}' holds a {unparsed['kind']} value "
+            f"that does not read as {unparsed['dtype']}, the type its reader options give the "
+            "field. In the file's options, give the field a type that every record fits, or "
+            "remove the type, so that every record decides it.",
+            # The two words come from the reader's own message.
+            quotes_data=True,
         )
-    detail = driver_text(text, config.path).split("\n\n", 1)[0]
+    # Polars follows its first sentence with advice written for Python, such as a keyword
+    # to pass, and its first paragraph with more of it.
+    detail, advice, _ = driver_text(text, config.path).split("\n\n", 1)[0].partition(", or pass `")
+    if advice:
+        detail += "."
     return ConnectorError(
         f"Reading the {config.format} file '{shown}' failed: "
         f"{_with_the_suffix_format(config, detail)}",
         quotes_data=True,
     )
+
+
+class _CsvSide(NamedTuple):
+    """One CSV side of a comparison, as `settle_csv_types` pairs its columns with the other's."""
+
+    config: SourceConfig
+    frame: pl.LazyFrame
+    schema: pl.Schema
+    by_rule: frozenset[str]
+    """The columns whose type the loader's own rule decided, and no reader option."""
+    stored: dict[str, str]
+    """Each column's stored name, by the name the comparison pairs it under."""
+
+
+def _csv_side(
+    diff: DiffConfig, config: SourceConfig, frame: pl.LazyFrame, *, renames: bool
+) -> _CsvSide:
+    """Describe one CSV side: its types, which of them a rule decided, and its paired names."""
+    schema = frame.collect_schema()
+    options = _reader_options(config)
+    added = (options.get("row_index_name"), options.get("include_file_paths"))
+    held = [name for name in schema.names() if name not in added]
+    by_rule: frozenset[str] = frozenset()
+    if options.get("infer_schema") is not False and "schema" not in options:
+        by_rule = frozenset(held) - frozenset(given_types(options.get("schema_overrides"), held))
+    pairs = rename_pairs(diff.rules) if renames else {}
+    stored: dict[str, str] = {}
+    for name in schema.names():
+        shown = normalize_column_name(name) if diff.normalize_column_names else name
+        stored[pairs.get(shown, shown)] = name
+    return _CsvSide(config, frame, schema, by_rule, stored)
+
+
+def _text_on_the_other_side(side: _CsvSide, other: _CsvSide) -> list[str]:
+    """Name the columns one side reads as another type, and the other side as text."""
+    return [
+        name
+        for paired, name in side.stored.items()
+        if name in side.by_rule
+        and side.schema[name] != pl.String
+        and (theirs := other.stored.get(paired)) is not None
+        and other.schema[theirs] == pl.String
+    ]
+
+
+def settle_csv_types(
+    diff: DiffConfig,
+    source: SourceRef,
+    target: SourceRef,
+    frames: tuple[pl.LazyFrame, pl.LazyFrame],
+) -> tuple[pl.LazyFrame, pl.LazyFrame]:
+    """Read a column of two CSV files as text on both sides, where it is text on one.
+
+    Each file's own values type its columns, so `00123` makes a column text
+    in one file while `123` leaves it a number in the other. Compared across
+    the two types, a number is converted, which drops the zeros or writes
+    `10.50` as `10.5`. So a column that `CSVLoader` typed by its rule is read
+    as text where the other side's column of the same name is text: equal
+    cells then match, and cells that differ in any character are reported.
+    Names pair as the comparison pairs them, after `normalize_column_names`
+    and each `rename_to`. A type the reader options give is the user's, and stays.
+
+    Args:
+        diff (DiffConfig): The comparison's settings, for how names pair.
+        source (SourceRef): The source side.
+        target (SourceRef): The target side.
+        frames (tuple[pl.LazyFrame, pl.LazyFrame]): What `LoaderFactory.load`
+            returned for each, or frames with those schemas.
+
+    Returns:
+        tuple[pl.LazyFrame, pl.LazyFrame]: The frames, each scanned again where
+            a column changes type, and unchanged for any other pair of sources.
+    """
+    if not (
+        isinstance(source, SourceConfig)
+        and isinstance(target, SourceConfig)
+        and source.format == target.format == "csv"
+    ):
+        return frames
+    sides = (
+        _csv_side(diff, source, frames[0], renames=True),
+        _csv_side(diff, target, frames[1], renames=False),
+    )
+    settled: list[pl.LazyFrame] = []
+    for side, other in (sides, sides[::-1]):
+        columns = _text_on_the_other_side(side, other)
+        if not columns:
+            settled.append(side.frame)
+            continue
+        logger.info(
+            "Read %s of the csv file '%s' as text, as the other side holds text there",
+            quoted_list(columns),
+            shown_location(side.config.path),
+        )
+        settled.append(CSVLoader().with_text(side.config, side.frame, columns))
+    return settled[0], settled[1]
 
 
 def schema_frame(config: SourceRef) -> pl.LazyFrame:

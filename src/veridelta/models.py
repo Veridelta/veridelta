@@ -329,7 +329,9 @@ class SourceConfig(BaseModel):
         Two empty values match, so a difference between two such values would
         pass. `ignore_errors` does that in every reader that takes it, and
         Polars' own errors recommend it. An Excel sheet typed from its first
-        rows does the same to a later cell.
+        rows does the same to a later cell. A CSV file read as `utf8-lossy`
+        holds one replacement character for every byte that is not UTF-8, so
+        two different characters match the same way.
         """
         if self.options.get("ignore_errors"):
             raise ValueError(
@@ -338,6 +340,14 @@ class SourceConfig(BaseModel):
                 "match, so a difference between them would pass. Remove it. A CSV column "
                 "that mixes numbers and text is read as text, and schema_overrides gives a "
                 "column a type by name."
+            )
+        if self.options.get("encoding") == "utf8-lossy":
+            raise ValueError(
+                "The reader option encoding: utf8-lossy is refused. It reads every byte that "
+                "is not UTF-8 as one replacement character, on both sides, so two different "
+                "characters would match. Set encoding to the encoding the file was written "
+                "in, such as windows-1252, or to latin-1, which reads every byte as a "
+                "character of its own."
             )
         if self.format == "excel" and self.options.get("infer_schema_length") is not None:
             raise ValueError(

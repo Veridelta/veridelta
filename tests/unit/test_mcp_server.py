@@ -10218,7 +10218,7 @@ _OPTION_PROBES: dict[str, list[object]] = {
     "drop_empty_cols": [True, False],
     "has_header": [True, False],
     "separator": [",", ";", "\t", "|", " ", "1", "i", "\n", "\r", '"'],
-    "encoding": ["utf8", "utf8-lossy"],
+    "encoding": ["utf8"],
     "new_columns": [["a", "b"]],
     "row_index_name": ["row"],
     "row_index_offset": [5],
@@ -10354,7 +10354,7 @@ class TestRowsAsNames:
     def test_it_refuses_an_encoding_that_moves_the_line_breaks(self, tmp_path: Path) -> None:
         """Ensure no tool decodes a CSV file with an encoding that runs its header over its rows.
 
-        The loader decodes any encoding but Polars' own two before the reader
+        The loader decodes any encoding but UTF-8 before the reader
         splits the file, and `cp037` reads the byte that ends a line as a
         letter. The loader is asked first, so a change in what it does fails here.
         """
@@ -10369,7 +10369,7 @@ class TestRowsAsNames:
 
             assert result.is_error is True, tool
             assert (
-                "ConfigError: The source reader option 'encoding' takes only utf8 or utf8-lossy"
+                "ConfigError: The source reader option 'encoding' takes only utf8 on this server"
                 in _text(result)
             ), tool
 
@@ -11268,9 +11268,9 @@ class TestServer:
     ) -> None:
         """Ensure a CSV value past the rows the reader infers types from stays out of any answer.
 
-        Polars quotes the value it cannot parse, and a third party who writes
-        the file chooses that text. The file's own message names the column,
-        which a server without row values leaves out too, and never the value.
+        A third party who writes the file chooses that text. The file's own
+        message names the column, which a server without row values leaves out
+        too, and never the value.
         """
         monkeypatch.chdir(tmp_path)
         rows = "".join(f"{i},{i}\n" for i in range(200))
@@ -11296,7 +11296,7 @@ class TestServer:
             "with veridelta run to read the message."
         )
         assert allowed.is_error is True
-        assert "Column 'amount' (column 2)" in _text(allowed)
+        assert "first 100 rows alone gave 'amount' a type" in _text(allowed)
         assert _CANARY not in _text(allowed)
 
     def test_it_leaves_out_a_cell_a_pushdown_cast_cannot_convert_unless_rows_are_allowed(

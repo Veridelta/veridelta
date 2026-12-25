@@ -116,7 +116,7 @@ Such a file is read whole into memory and must be on this machine. For a large f
 
 ## Codes with leading zeros differ
 
-A ZIP code or an account number written `00123` in the source and `123` in the target is a difference, and the report lists it. A CSV column that holds a leading zero is read as text, so nothing is lost before the comparison. Zeros that only the target holds are not reported yet, unless the source column is read as text too. [How CSV types are read](../sources.md#how-csv-types-are-read) gives the whole rule.
+A ZIP code or an account number written `00123` on one side and `123` on the other is a difference, and the report lists it, whichever side holds the zeros. A CSV column that holds a leading zero is read as text, and with two CSV files it is read as text on both sides, so nothing is lost before the comparison. In a primary key, `00123` and `123` are two keys, so the row is reported once as removed and once as added. [How CSV types are read](../sources.md#how-csv-types-are-read) gives the whole rule.
 
 When the zeros carry no meaning, say so in a rule. [`pad_zeros`](../rules.md#zero-padding) pads both sides to one width:
 
@@ -128,7 +128,7 @@ rules:
 
 ## A numeric column holds text on some rows
 
-A CSV column of numbers with one `N/A` far down the file is read as text, whole. Each value is then compared as text, and a tolerance on the column has no effect. `run --verbose` names such columns.
+A CSV column of numbers with one `N/A` far down the file is read as text, whole. Each value is then compared as text, and a tolerance on the column has no effect.
 
 Declare the text that stands for a missing value, and the column is a number again:
 

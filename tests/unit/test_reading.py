@@ -23,7 +23,7 @@ from veridelta.config import load_config
 from veridelta.connectors.base import driver_text
 from veridelta.engine import DiffEngine, LoaderFactory
 from veridelta.exceptions import ConfigError, ConnectorError
-from veridelta.models import DiffConfig, SourceConfig, SourceType
+from veridelta.models import DiffConfig, DiffRule, SourceConfig, SourceType
 
 pytestmark = [pytest.mark.unit, pytest.mark.fast]
 
@@ -50,6 +50,11 @@ def _load(folder: Path, text: str | bytes, name: str = "data.csv", **options: An
     return LoaderFactory.load(SourceConfig(path=path, options=options)).collect()
 
 
+def _load_file(path: str, **options: Any) -> pl.DataFrame:
+    """Read a file that is already written, through the loader its suffix names."""
+    return LoaderFactory.load(SourceConfig(path=path, options=options)).collect()
+
+
 def _failure(folder: Path, text: str | bytes, name: str = "data.csv", **options: Any) -> str:
     """Return the message of the `ConnectorError` a file fails to load with."""
     path = _csv(folder, text, name)
@@ -72,6 +77,7 @@ _KEPT_AS_TEXT: list[Any] = [
     pytest.param(["1e400", "1.5"], id="exponent-past-the-largest-float"),
     pytest.param(["1e-400", "1.5"], id="exponent-below-the-smallest-float"),
     pytest.param(["\u0661\u0662\u0663", "5"], id="digits-of-another-script"),
+    pytest.param(["1E5", "12E3", "100000"], id="digits-around-a-capital-e"),
 ]
 """Columns whose every value reads as a number, and that lose text as one."""
 
@@ -81,7 +87,7 @@ _READ_AS_NUMBERS: list[Any] = [
     pytest.param(["9223372036854775808", "1"], pl.Int128, id="integer-past-64-bits"),
     pytest.param(["0.5", "-0.5", "10.50", "3.10"], pl.Float64, id="trailing-zeros"),
     pytest.param(["1", "1.5"], pl.Float64, id="integers-among-decimals"),
-    pytest.param(["1e5", "1E5", "1.5e+3", "1e05"], pl.Float64, id="exponents"),
+    pytest.param(["1e5", "1.0E5", "1E+5", "1.5e+3", "1e05"], pl.Float64, id="exponents"),
     pytest.param([".5", "5.", "-.5"], pl.Float64, id="digits-left-out-around-the-point"),
     pytest.param(["0.7263440012345678", "0.30000000000000004"], pl.Float64, id="a-float-in-full"),
     pytest.param(["1.2345678901234568e+18"], pl.Float64, id="a-large-float-in-full"),
@@ -212,6 +218,39 @@ class TestCsvTypes:
         }
         assert frame["a"].to_list() == [1.5, 2.5]
 
+    def test_a_header_written_like_a_pattern_names_its_own_column(self, tmp_path: Path) -> None:
+        """Ensure `^b$` is typed from its own values, and not from the column `b` it would match.
+
+        Polars takes such a name for a pattern over every column, and `*` for
+        all of them, wherever an expression names a column by its text.
+        """
+        frame = _load(tmp_path, "id,b,^b$,*\n1,7,007,x\n2,8,008,y\n")
+
+        assert frame.schema == {"id": pl.Int64, "b": pl.Int64, "^b$": pl.String, "*": pl.String}
+        assert frame.rows() == [(1, 7, "007", "x"), (2, 8, "008", "y")]
+
+    @settings(max_examples=100, deadline=None)
+    @given(
+        names=st.lists(
+            st.text(alphabet="ab^$*.+?[](){}|\\1", min_size=1, max_size=5),
+            min_size=1,
+            max_size=4,
+            unique=True,
+        ),
+        padded=st.lists(st.booleans(), min_size=4, max_size=4),
+    )
+    def test_a_column_is_typed_by_its_place_whatever_its_name(
+        self, tmp_path_factory: pytest.TempPathFactory, names: list[str], padded: list[bool]
+    ) -> None:
+        """Ensure no header, read as a pattern, lends a column another column's type."""
+        values = ["007" if zeros else "7" for zeros in padded[: len(names)]]
+        text = ",".join(names) + "\n" + ",".join(values) + "\n"
+
+        frame = _load(tmp_path_factory.mktemp("names"), text)
+
+        assert frame.columns == names
+        assert frame.row(0) == tuple(value if value == "007" else 7 for value in values)
+
     def test_it_logs_the_columns_it_keeps_as_text(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -258,6 +297,9 @@ class TestCsvTypes:
 def _is_a_plain_number(text: str) -> bool:
     """Say whether a text writes a number that a float or an integer holds, in a plain form."""
     if not re.fullmatch(r"-?((0|[1-9][0-9]*)(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?", text):
+        return False
+    if re.fullmatch(r"-?[0-9]+E[0-9]+", text):
+        # Digits around a capital E alone are a code, such as a part number, and no float.
         return False
     if text.lstrip("-").isdigit():
         return text == str(int(text)) and abs(int(text)) < 2**127
@@ -307,12 +349,186 @@ class TestCsvTypesInAComparison:
 
         assert summary.changed_count == 1
 
-    def test_keys_that_differ_by_a_leading_zero_do_not_pair(self, tmp_path: Path) -> None:
-        """Ensure `007` and `7` are not taken for one key: the run stops on the two types."""
-        with pytest.raises(
-            ConfigError, match=r"'id' \(String in the source, Int64 in the target\)"
-        ):
-            self._run(tmp_path, "id,v\n007,a\n008,b\n", "id,v\n7,a\n8,b\n")
+    @pytest.mark.parametrize("zeros_in", ["source", "target"])
+    def test_keys_that_differ_by_a_leading_zero_do_not_pair(
+        self, tmp_path: Path, zeros_in: str
+    ) -> None:
+        """Ensure `007` and `7` are not taken for one key: no row pairs."""
+        padded, plain = "id,v\n007,a\n008,b\n", "id,v\n7,a\n8,b\n"
+        sides = (padded, plain) if zeros_in == "source" else (plain, padded)
+
+        summary = self._run(tmp_path, *sides)
+
+        assert (summary.removed_count, summary.added_count, summary.changed_count) == (2, 2, 0)
+
+    @pytest.mark.parametrize(
+        ("odd", "plain", "changed"),
+        [
+            pytest.param(
+                "id,zip,acct,amount,flag\n1,00123,0004501,10.50,TRUE\n2,02134,0000077,3.10,FALSE\n",
+                "id,zip,acct,amount,flag\n1,123,4501,10.5,true\n2,2134,77,3.1,false\n",
+                {"zip": 2, "acct": 2},
+                id="leading-zeros",
+            ),
+            pytest.param("id,n\n1,+5\n2,6\n", "id,n\n1,5\n2,6\n", {"n": 1}, id="plus-sign"),
+            pytest.param(
+                "id,rate\n1,0.10000000000000001\n2,0.5\n",
+                "id,rate\n1,0.1\n2,0.5\n",
+                {"rate": 1},
+                id="digits-past-a-float",
+            ),
+            pytest.param(
+                "id,code\n"
+                + "".join(f"{row},{'00150' if row == 150 else row}\n" for row in range(200)),
+                "id,code\n" + "".join(f"{row},{row}\n" for row in range(200)),
+                {"code": 1},
+                id="one-late-leading-zero",
+            ),
+            pytest.param(
+                "id,code\n1,1E5\n2,2000\n", "id,code\n1,100000\n2,2000\n", {"code": 1}, id="code"
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("odd_side", ["source", "target"])
+    def test_text_only_one_side_holds_is_reported_from_either_side(
+        self, tmp_path: Path, odd: str, plain: str, changed: dict[str, int], odd_side: str
+    ) -> None:
+        """Ensure a zero, a plus sign, or a digit that one file alone holds is a difference.
+
+        Each file types its own columns, so the column is text in one file
+        and a number in the other. Converted across the two types, the text
+        would lose what the other file never held, and the pair would pass.
+        Only the cells that differ are reported: `10.50` against `10.5` is one
+        amount, and `6` in both files is one text.
+        """
+        sides = (odd, plain) if odd_side == "source" else (plain, odd)
+
+        summary = self._run(tmp_path, *sides)
+
+        assert summary.is_match is False
+        assert summary.column_mismatches == changed
+
+    @pytest.mark.parametrize("odd_side", ["source", "target"])
+    def test_cells_that_hold_one_text_match_beside_a_cell_that_does_not(
+        self, tmp_path: Path, odd_side: str
+    ) -> None:
+        """Ensure one `+1.00` does not make every other amount of its column differ.
+
+        Read as text on one side alone, `10.50` would meet the float 10.5 of
+        the other side, which is written `10.5`, and each such row would be
+        reported though both files hold the same characters.
+        """
+        odd, plain = "id,amt\n1,+1.00\n2,10.50\n3,3\n", "id,amt\n1,1.00\n2,10.50\n3,3\n"
+        sides = (odd, plain) if odd_side == "source" else (plain, odd)
+
+        summary = self._run(tmp_path, *sides)
+
+        assert summary.changed_count == 1
+        assert summary.column_mismatches == {"amt": 1}
+
+    def test_a_word_among_numbers_leaves_the_other_cells_equal(self, tmp_path: Path) -> None:
+        """Ensure a column with one `N/A` is compared as text against a column of floats."""
+        summary = self._run(
+            tmp_path, "id,amt\n1,N/A\n2,10.50\n3,3.0\n", "id,amt\n1,7.25\n2,10.50\n3,3.0\n"
+        )
+
+        assert summary.column_mismatches == {"amt": 1}
+
+    def test_columns_pair_by_the_names_the_comparison_gives_them(self, tmp_path: Path) -> None:
+        """Ensure a renamed column and a header in another case are settled with their pair."""
+        summary = self._run(
+            tmp_path,
+            "id,ZIP,acct_no\n1,123,77\n2,2134,78\n",
+            "id,zip,account\n1,00123,0077\n2,02134,0078\n",
+            normalize_column_names=True,
+            rules=[DiffRule(column_names=["acct_no"], rename_to="account")],
+        )
+
+        assert summary.column_mismatches == {"zip": 2, "account": 2}
+
+    def test_a_type_the_user_gave_is_not_changed_for_the_other_side(self, tmp_path: Path) -> None:
+        """Ensure `schema_overrides` on one side keeps its type, whatever the other side holds."""
+        left = _csv(tmp_path, "id,zip\n1,123\n", "legacy.csv")
+        right = _csv(tmp_path, "id,zip\n1,00123\n", "modern.csv")
+
+        summary = DiffEngine.run_from_configs(
+            DiffConfig(primary_keys=["id"]),
+            SourceConfig(path=left, options={"schema_overrides": {"zip": "Int64"}}),
+            SourceConfig(path=right),
+        ).summary
+
+        assert summary.is_match is True
+
+    def test_text_the_user_gave_one_side_is_text_on_the_other(self, tmp_path: Path) -> None:
+        """Ensure `schema_overrides: {zip: String}` on one side alone compares the column as text."""
+        left = _csv(tmp_path, "id,zip\n1,123\n2,5\n", "legacy.csv")
+        right = _csv(tmp_path, "id,zip\n1,123.0\n2,5\n", "modern.csv")
+
+        summary = DiffEngine.run_from_configs(
+            DiffConfig(primary_keys=["id"]),
+            SourceConfig(path=left, options={"schema_overrides": {"zip": "String"}}),
+            SourceConfig(path=right),
+        ).summary
+
+        assert summary.column_mismatches == {"zip": 1}
+
+    def test_a_side_typed_whole_by_its_options_is_left_as_it_is(self, tmp_path: Path) -> None:
+        """Ensure `infer_schema: false` on one side makes the other side's columns text too."""
+        left = _csv(tmp_path, "id,n\n1,5\n", "legacy.csv")
+        right = _csv(tmp_path, "id,n\n1,5.0\n", "modern.csv")
+
+        summary = DiffEngine.run_from_configs(
+            DiffConfig(primary_keys=["id"]),
+            SourceConfig(path=left),
+            SourceConfig(path=right, options={"infer_schema": False}),
+        ).summary
+
+        assert summary.column_mismatches == {"n": 1}
+
+    def test_it_logs_the_columns_it_reads_as_text_for_the_other_side(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Ensure `--verbose` names a column read as text because the other file holds text."""
+        caplog.set_level(logging.INFO, logger="veridelta.engine")
+
+        self._run(tmp_path, "id,zip\n1,123\n", "id,zip\n1,00123\n")
+
+        assert (
+            f"Read 'zip' of the csv file '{tmp_path / 'legacy.csv'}' as text, as the other "
+            "side holds text there"
+        ) in caplog.messages
+
+    def test_validate_reads_the_types_a_run_compares(self, tmp_path: Path) -> None:
+        """Ensure `validate --schemas` settles a CSV pair's types as a run does.
+
+        The key is text in one file alone. Checked with each file's own
+        types, the pair would be refused for a key of two types, and a run
+        compares it.
+        """
+        left = _csv(tmp_path, "id,v\n007,a\n", "legacy.csv")
+        right = _csv(tmp_path, "id,v\n7,a\n", "modern.csv")
+
+        findings = DiffEngine.check_configs(
+            DiffConfig(primary_keys=["id"]),
+            SourceConfig(path=left),
+            SourceConfig(path=right),
+            schemas=True,
+        )
+
+        assert findings == []
+
+    def test_a_pair_of_other_formats_is_not_settled(self, tmp_path: Path) -> None:
+        """Ensure only two CSV files are typed together: a Parquet file holds its own types."""
+        left = _csv(tmp_path, "id,zip\n1,00123\n", "legacy.csv")
+        pl.DataFrame({"id": [1], "zip": [123]}).write_parquet(tmp_path / "modern.parquet")
+
+        summary = DiffEngine.run_from_configs(
+            DiffConfig(primary_keys=["id"]),
+            SourceConfig(path=left),
+            SourceConfig(path=str(tmp_path / "modern.parquet")),
+        ).summary
+
+        assert summary.column_mismatches == {"zip": 1}
 
     def test_a_late_change_of_type_is_a_difference_not_a_crash(self, tmp_path: Path) -> None:
         """Ensure a column that holds `N/A` against `LOST` past row 100 reports those rows.
@@ -400,16 +616,90 @@ class TestCsvTypeOptions:
         self, tmp_path: Path
     ) -> None:
         """Ensure the rule reads only the rows the user asked for, and zero rows means text."""
-        text = "id,code\n1,5\n2,007\n"
+        text = "id,code\n1,5\n2,x7\n"
 
-        assert _load(tmp_path, text, infer_schema_length=1)["code"].to_list() == [5, 7]
-        assert _load(tmp_path, text, infer_schema_length=None)["code"].to_list() == ["5", "007"]
+        assert _load(tmp_path, text, infer_schema_length=2)["code"].to_list() == ["5", "x7"]
+        assert _load(tmp_path, text, infer_schema_length=None)["code"].to_list() == ["5", "x7"]
         assert _load(tmp_path, text, infer_schema_length=0)["id"].to_list() == ["1", "2"]
+        assert _load(tmp_path, "id,n\n1,5\n2,7\n", infer_schema_length=1)["n"].to_list() == [5, 7]
+
+    @pytest.mark.parametrize(
+        "later",
+        [
+            pytest.param("007", id="leading-zero"),
+            pytest.param("+7", id="plus-sign"),
+            pytest.param("7.5", id="another-number"),
+            pytest.param(_CANARY, id="text"),
+        ],
+    )
+    def test_a_later_value_is_held_to_the_rule_that_typed_the_first_rows(
+        self, tmp_path: Path, later: str
+    ) -> None:
+        """Ensure `infer_schema_length` never reads a later `007` as the number 7.
+
+        Polars parses it as an integer with no error, so both sides of a
+        comparison would hold 7 where one file holds `007`.
+        """
+        message = _failure(tmp_path, f"id,code\n1,5\n2,{later}\n", infer_schema_length=1)
+
+        assert message == (
+            f"The csv file '{tmp_path / 'data.csv'}' sets infer_schema_length, so its first 1 "
+            "rows alone gave 'code' a type, and a later value does not fit that type, or would "
+            "lose a leading zero, a plus sign, or digits as it. Remove infer_schema_length from "
+            "the file's options, so that the whole file decides each column's type, or give "
+            "the column a type under schema_overrides, such as String."
+        )
+
+    def test_a_pair_typed_from_its_first_rows_does_not_pass_on_a_late_zero(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure `00150` on row 150 against `150` stops a run that types from 100 rows."""
+        rows = [(row, str(row)) for row in range(1, 201)]
+        source = "".join(f"{row},{'00150' if row == 150 else code}\n" for row, code in rows)
+        target = "".join(f"{row},{code}\n" for row, code in rows)
+        options = {"infer_schema_length": 100}
+
+        with pytest.raises(ConnectorError, match="gave 'code' a type"):
+            DiffEngine.run_from_configs(
+                DiffConfig(primary_keys=["id"]),
+                SourceConfig(path=_csv(tmp_path, "id,code\n" + source, "a.csv"), options=options),
+                SourceConfig(path=_csv(tmp_path, "id,code\n" + target, "b.csv"), options=options),
+            )
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            pytest.param({"nocol": "String"}, id="by-name"),
+            pytest.param({"code": "String", "Amount": "Float64"}, id="one-of-two"),
+        ],
+    )
+    def test_schema_overrides_for_a_column_the_file_does_not_hold_is_refused(
+        self, tmp_path: Path, overrides: dict[str, str]
+    ) -> None:
+        """Ensure a misspelled name is not passed over, which would leave its column untyped."""
+        path = _csv(tmp_path, self._FILE)
+        missing = next(name for name in overrides if name != "code")
+
+        with pytest.raises(ConfigError) as caught:
+            LoaderFactory.load(SourceConfig(path=path, options={"schema_overrides": overrides}))
+
+        assert str(caught.value) == (
+            f"The reader option schema_overrides names '{missing}', and the csv file '{path}' "
+            "holds no such column. Write each name as the file's header does, before "
+            "normalize_column_names or a rename_to changes it."
+        )
+
+    def test_schema_overrides_may_type_the_row_index(self, tmp_path: Path) -> None:
+        """Ensure a name the reader adds counts as a column of the file."""
+        options: dict[str, Any] = {"row_index_name": "row", "schema_overrides": {"row": pl.UInt32}}
+
+        frame = _load(tmp_path, self._FILE, **options)
+
+        assert frame["row"].to_list() == [0, 1]
 
     @pytest.mark.parametrize(
         "options",
         [
-            pytest.param({"infer_schema_length": 1}, id="typed-from-the-first-row"),
             pytest.param({"schema_overrides": {"code": "Int64"}}, id="schema-overrides"),
             pytest.param({"schema": {"id": "Int64", "code": "Int64"}}, id="schema"),
         ],
@@ -518,11 +808,42 @@ class TestCsvEncoding:
         assert all(call.args == (path,) for call in scan.call_args_list)
         assert all("encoding" not in call.kwargs for call in scan.call_args_list)
 
-    def test_utf8_lossy_is_left_to_polars(self, tmp_path: Path) -> None:
-        """Ensure the user can still ask Polars to replace what is not UTF-8."""
-        frame = _load(tmp_path, "id,name\n1,caf\u00e9\n".encode("latin-1"), encoding="utf8-lossy")
+    def test_utf8_lossy_is_refused(self) -> None:
+        """Ensure no side reads two different bytes as one replacement character.
 
-        assert frame["name"].to_list() == ["caf\ufffd"]
+        `Größe` and `Grüäe` in Windows-1252 both read as `Gr??e` under it, on
+        both sides, and the pair would pass.
+        """
+        with pytest.raises(ValidationError, match="encoding: utf8-lossy is refused") as caught:
+            SourceConfig(path="names.csv", options={"encoding": "utf8-lossy"})
+
+        assert "such as windows-1252, or to latin-1" in str(caught.value)
+
+    def test_latin_1_tells_apart_what_utf8_lossy_would_not(self, tmp_path: Path) -> None:
+        """Ensure the encoding the refusal names reports two different bytes as a difference."""
+        left = _csv(tmp_path, b"id,name\n1,Gr\xf6\xdfe\n", "legacy.csv")
+        right = _csv(tmp_path, b"id,name\n1,Gr\xfc\xe4e\n", "modern.csv")
+        options = {"encoding": "latin-1"}
+
+        summary = DiffEngine.run_from_configs(
+            DiffConfig(primary_keys=["id"]),
+            SourceConfig(path=left, options=options),
+            SourceConfig(path=right, options=options),
+        ).summary
+
+        assert summary.column_mismatches == {"name": 1}
+
+    def test_a_configuration_built_around_the_refusal_names_no_such_encoding(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure the loader itself reads nothing as `utf8-lossy`, whatever built the side."""
+        path = _csv(tmp_path, "id\n1\n")
+        side = SourceConfig.model_construct(
+            path=path, format="csv", options={"encoding": "utf8-lossy"}
+        )
+
+        with pytest.raises(ConfigError, match="names 'utf8-lossy', which is no text encoding"):
+            LoaderFactory.load(side)
 
     @pytest.mark.parametrize(
         "text",
@@ -600,6 +921,11 @@ class TestReaderOptions:
             pytest.param("delimiter", " Its name for that is 'separator'.", id="another-reader"),
             pytest.param("seperator", " Its name for that is 'separator'.", id="misspelled"),
             pytest.param("zzz", "", id="unknown"),
+            pytest.param(
+                "columns",
+                " It is an option of another format alone: avro, excel.",
+                id="another-formats-option",
+            ),
         ],
     )
     def test_an_option_the_reader_does_not_take_is_refused_by_name(
@@ -737,6 +1063,144 @@ class TestReaderOptions:
             LoaderFactory.load(SourceConfig(path="legacy.parquet"))
 
 
+def _workbook(folder: Path, rows: list[list[object]], name: str = "sheet.xlsx") -> str:
+    """Write rows to the first sheet of a workbook, with None for an empty cell, and return its path."""
+    xlsxwriter = pytest.importorskip("xlsxwriter")
+    path = folder / name
+    workbook = xlsxwriter.Workbook(str(path))
+    sheet = workbook.add_worksheet()
+    for row, cells in enumerate(rows):
+        for place, cell in enumerate(cells):
+            if cell is not None:
+                sheet.write(row, place, cell)
+    workbook.close()
+    return str(path)
+
+
+def _numbers_and(cell: object, rows: int = 5) -> list[list[object]]:
+    """Build a sheet of `id` and `v`, both numbers, with one other cell in `v` on the third row."""
+    return [["id", "v"], *([row, cell if row == 3 else row * 10] for row in range(1, rows + 1))]
+
+
+class TestExcelCells:
+    """How a text cell under numbers is read from a workbook."""
+
+    @pytest.fixture(autouse=True)
+    def _excel_extra(self) -> None:
+        """Skip each test where the `excel` extra is not installed."""
+        pytest.importorskip("fastexcel")
+
+    @pytest.mark.parametrize("cell", ["N/A", "NA", "n/a", "null", "NULL", "#N/A", "None", "nan"])
+    def test_a_cell_the_reader_takes_for_no_value_keeps_its_text(
+        self, tmp_path: Path, cell: str
+    ) -> None:
+        """Ensure `N/A` under numbers is read as text, as `ABC` is, and not as an empty cell."""
+        frame = _load_file(_workbook(tmp_path, _numbers_and(cell)))
+
+        assert frame["v"].to_list() == ["10", "20", cell, "40", "50"]
+        assert frame["id"].to_list() == [1, 2, 3, 4, 5]
+
+    @pytest.mark.parametrize(("source", "target"), [("N/A", "NA"), ("N/A", "ZZZ"), ("ZZZ", "N/A")])
+    def test_two_such_cells_that_differ_are_reported(
+        self, tmp_path: Path, source: str, target: str
+    ) -> None:
+        """Ensure `N/A` against `NA` on row 150 of 200 is a changed row, from either side."""
+        summary = DiffEngine.run_from_configs(
+            DiffConfig(primary_keys=["id"]),
+            SourceConfig(path=_workbook(tmp_path, _numbers_and(source, 200), "legacy.xlsx")),
+            SourceConfig(path=_workbook(tmp_path, _numbers_and(target, 200), "modern.xlsx")),
+        ).summary
+
+        assert summary.column_mismatches == {"v": 1}
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            pytest.param({"schema_overrides": {"v": "Float64"}}, id="schema-overrides"),
+            pytest.param({"read_options": {"dtypes": {"v": "float"}}}, id="dtypes-by-name"),
+            pytest.param({"read_options": {"dtypes": "float"}}, id="one-dtype-for-every-column"),
+        ],
+    )
+    def test_a_cell_its_given_type_cannot_hold_stops_the_read(
+        self, tmp_path: Path, options: dict[str, Any]
+    ) -> None:
+        """Ensure a type from the reader options never reads a text cell as empty.
+
+        Two sheets that hold `ABC` and `ZZZ` there would both read as empty
+        under `schema_overrides: {v: Float64}`, and pass.
+        """
+        path = _workbook(tmp_path, _numbers_and(_CANARY))
+
+        with pytest.raises(ConnectorError) as caught:
+            LoaderFactory.load(SourceConfig(path=path, options=options))
+
+        assert str(caught.value).startswith(
+            f"Column 'v' of the excel file '{path}' holds a cell that does not read as the "
+            "type the reader options give it"
+        )
+        assert _CANARY not in str(caught.value)
+
+    def test_the_error_names_each_column_that_holds_such_a_cell(self, tmp_path: Path) -> None:
+        """Ensure two columns are named together, in the sheet's order."""
+        path = _workbook(tmp_path, [["id", "a", "b"], [1, "x", "y"], [2, 5, 6]])
+        options = {"schema_overrides": {"a": "Float64", "b": "Float64"}}
+
+        with pytest.raises(
+            ConnectorError, match=r"^Columns 'a' and 'b' of the excel file .* hold a"
+        ):
+            LoaderFactory.load(SourceConfig(path=path, options=options))
+
+    def test_a_type_every_cell_fits_is_taken(self, tmp_path: Path) -> None:
+        """Ensure an empty cell under a given type is still an empty cell, and no error."""
+        path = _workbook(tmp_path, [["id", "v"], [1, 10], [2, None], [3, 30]])
+
+        frame = _load_file(path, schema_overrides={"v": "Float64"})
+
+        assert frame["v"].to_list() == [10.0, None, 30.0]
+
+    def test_text_given_as_the_type_reads_each_cell_as_text(self, tmp_path: Path) -> None:
+        """Ensure a column the options type as text is left as the reader reads it."""
+        frame = _load_file(
+            _workbook(tmp_path, _numbers_and("N/A")), schema_overrides={"v": "String"}
+        )
+
+        assert frame["v"].to_list() == ["10", "20", "N/A", "40", "50"]
+
+    def test_a_sheet_with_a_value_in_every_cell_is_read_once(
+        self, tmp_path: Path, mocker: MockerFixture
+    ) -> None:
+        """Ensure only a sheet with an empty cell in a typed column pays for a second read."""
+        full = _workbook(tmp_path, _numbers_and(30), "full.xlsx")
+        holed = _workbook(tmp_path, _numbers_and(None), "holed.xlsx")
+        read = mocker.spy(pl, "read_excel")
+
+        _load_file(full)
+        once = read.call_count
+        _load_file(holed)
+
+        assert (once, read.call_count - once) == (1, 2)
+
+    def test_empty_rows_are_dropped_after_the_text_is_given_back(self, tmp_path: Path) -> None:
+        """Ensure a row that holds `N/A` alone is kept, and a row with no cell is dropped.
+
+        Read with types, both rows are empty. The option that keeps empty
+        rows still keeps both.
+        """
+        path = _workbook(tmp_path, [["id", "v"], [1, 10], [None, None], [None, "N/A"], [4, 40]])
+
+        assert _load_file(path).rows() == [(1, "10"), (None, "N/A"), (4, "40")]
+        assert _load_file(path, drop_empty_rows=False).height == 4
+
+    def test_a_file_that_is_no_workbook_is_a_failed_read(self, tmp_path: Path) -> None:
+        """Ensure the Excel reader's own error class does not reach the user as a bug."""
+        message = _failure(tmp_path, "not a workbook", "broken.xlsx")
+
+        assert message.startswith(
+            f"Reading the excel file '{tmp_path / 'broken.xlsx'}' failed: calamine error"
+        )
+        assert "\n" not in message
+
+
 class TestReadFailures:
     """What a file that cannot be read fails with."""
 
@@ -807,6 +1271,33 @@ class TestReadFailures:
         assert str(caught.value) == "Reading the csv file 'legacy.csv' failed: a reader stopped"
         assert caught.value.quotes_data is True
 
+    def test_a_json_value_its_given_type_cannot_hold_is_left_out(self, tmp_path: Path) -> None:
+        """Ensure a JSON Lines `schema` that a record does not fit names the type, and no value."""
+        message = _failure(
+            tmp_path,
+            f'{{"id": 1, "v": 5}}\n{{"id": 2, "v": "{_CANARY}"}}\n',
+            "events.ndjson",
+            schema={"id": "Int64", "v": "Int64"},
+        )
+
+        assert message == (
+            f"A record of the ndjson file '{tmp_path / 'events.ndjson'}' holds a string value "
+            "that does not read as Int64, the type its reader options give the field. In the "
+            "file's options, give the field a type that every record fits, or remove the "
+            "type, so that every record decides it."
+        )
+
+    def test_a_schema_that_names_too_few_columns_passes_on_no_python_advice(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure Polars' advice to pass a keyword, which no option is, is cut off."""
+        message = _failure(tmp_path, "id,a,b\n1,2,3\n", schema={"id": "Int64", "a": "Int64"})
+
+        assert message == (
+            f"Reading the csv file '{tmp_path / 'data.csv'}' failed: CSV file contained column "
+            "names not specified in schema (n_extra = 1). Specify these names in the schema."
+        )
+
     def test_a_failure_while_the_rows_are_read_through_is_passed_on(
         self, tmp_path: Path, mocker: MockerFixture
     ) -> None:
@@ -854,6 +1345,17 @@ class TestDriverText:
                 id="colour-codes",
             ),
             pytest.param("why? because", "why? because", id="a-question-mark"),
+            pytest.param("why? since a=b", "why? since a=b", id="a-question-before-a-value"),
+            pytest.param(
+                "403 (location: lake/o.csv?flag&sig=SECRET)",
+                "403 (location: lake/o.csv)",
+                id="query-that-opens-with-a-bare-name",
+            ),
+            pytest.param(
+                "403 (location: lake/o.csv?&sig=SECRET) for path lake/o.csv?&sig=SECRET: denied",
+                "403 (location: lake/o.csv) for path lake/o.csv: denied",
+                id="query-that-opens-with-a-separator",
+            ),
             pytest.param(
                 "GET lake/orders.csv?sig=SECRET",
                 "GET lake/orders.csv",
@@ -922,13 +1424,41 @@ class TestJsonSchemas:
         assert "schema_overrides" not in final
         assert frame.collect().rows() == [(0, "1", None), (1, "2", "A")]
 
-    def test_infer_schema_length_is_the_users_to_set_on_json_lines(self, tmp_path: Path) -> None:
-        """Ensure Polars reads the schema from the lines the user names, and drops what is past them."""
+    def test_infer_schema_length_reads_a_json_lines_file_its_first_lines_describe(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure the option is taken where every later line holds the first lines' fields."""
         frame = _load(
+            tmp_path,
+            '{"id": 1, "v": "A"}\n{"id": 2, "v": "B"}\n',
+            "events.ndjson",
+            infer_schema_length=1,
+        )
+
+        assert frame.rows() == [(1, "A"), (2, "B")]
+
+    def test_a_schema_gives_a_json_lines_file_its_fields(self, tmp_path: Path) -> None:
+        """Ensure `schema` reads the fields it names, with the types it gives them."""
+        frame = _load(
+            tmp_path,
+            '{"id": 1, "v": 5}\n{"id": 2, "v": 6}\n',
+            "events.ndjson",
+            schema={"id": "Int64", "v": "Float64"},
+        )
+
+        assert frame.schema == {"id": pl.Int64, "v": pl.Float64}
+        assert frame.rows() == [(1, 5.0), (2, 6.0)]
+
+    def test_a_field_past_the_lines_infer_schema_length_names_is_not_dropped(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure a later field stops the read, where Polars alone drops it on both sides."""
+        message = _failure(
             tmp_path, '{"id": 1}\n{"id": 2, "late": "A"}\n', "events.ndjson", infer_schema_length=1
         )
 
-        assert frame.columns == ["id"]
+        assert message.startswith(f"A record of the ndjson file '{tmp_path / 'events.ndjson'}'")
+        assert "Remove infer_schema_length from the file's options" in message
 
     @pytest.mark.parametrize(
         ("name", "text"),

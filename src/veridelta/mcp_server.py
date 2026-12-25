@@ -520,10 +520,10 @@ the installed Polars is asked about in `tests/unit/test_mcp_server.py`. The
 set holds the names of both Polars 1.x and 2.x. A key outside it is refused,
 so an option a later Polars adds is refused until a test shows it here."""
 
-_NAME_ENCODINGS: Final = frozenset({"utf8", "utf8-lossy"})
+_NAME_ENCODINGS: Final = frozenset({"utf8"})
 """The values of a CSV side's `encoding` that a server passes on without `--allow-row-values`.
 
-Polars reads both itself, and splits the file into lines before it decodes
+Polars reads UTF-8 itself, and splits the file into lines before it decodes
 any text. Under any other value, the loader decodes the whole file first, and
 an encoding chooses which bytes are line breaks: `cp037` reads `0x25` as one
 and `0x0A` as a letter. So the header of a file written in UTF-8 would run on
@@ -4154,8 +4154,8 @@ def _refuse_rows_as_names(settings: Settings, source: SourceRef, target: SourceR
             continue
         if config.options.get("encoding", "utf8") not in _NAME_ENCODINGS:
             raise ConfigError(
-                f"The {side} reader option 'encoding' takes only utf8 or utf8-lossy on this "
-                "server, since it was started without --allow-row-values. Another encoding "
+                f"The {side} reader option 'encoding' takes only utf8 on this server, since "
+                "it was started without --allow-row-values. Another encoding "
                 "decides which bytes of the file end a line, so a row could come back as "
                 "column names, and a tool returns column names. Convert the file to UTF-8, "
                 "ask the person who started the server to add the flag, or run the "
