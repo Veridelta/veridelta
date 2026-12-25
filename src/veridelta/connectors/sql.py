@@ -18,7 +18,7 @@ dialect's syntax.
 
 import math
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import date, datetime
 from enum import StrEnum
 from typing import Final, Literal, NamedTuple, cast
@@ -85,6 +85,9 @@ sample and in the value map query."""
 SAMPLE_MATCH_PREFIX = "_veridelta_match_"
 """Positional alias prefix for each compared column's match flag in a sample."""
 
+UNPARSED_PREFIX = "_veridelta_unparsed_"
+"""Positional alias prefix for each count in a `compile_unparsed_query` statement."""
+
 FLAG_PREFIX = "_veridelta_flag_"
 """Alias prefix of each match flag a baseline run fetches for a changed row it names."""
 
@@ -116,6 +119,23 @@ class SampleQuery(NamedTuple):
 
     statement: str
     renames: dict[str, str]
+
+
+class UnparsedQuery(NamedTuple):
+    """A count of the values a `datetime_format` or a `cast_to` cannot read, per column.
+
+    Attributes:
+        statement (str): The SQL to run, which returns one row.
+        columns (tuple[tuple[str, str], ...]): For each of the first counts, in
+            the order the statement selects them, the column as the target
+            names it and its `datetime_format`.
+        casts (tuple[tuple[str, str], ...]): For each count after those, the
+            column as the target names it and its `cast_to`.
+    """
+
+    statement: str
+    columns: tuple[tuple[str, str], ...]
+    casts: tuple[tuple[str, str], ...] = ()
 
 
 SAMPLE_BUCKETS: Final = 1_000_000
@@ -339,20 +359,42 @@ _PARSE_FUNCTIONS: Final[dict[SQLDialect, str]] = {
     SQLDialect.DUCKDB: "try_strptime",
     SQLDialect.BIGQUERY: "SAFE.PARSE_DATETIME",
 }
-"""Each dialect's non-throwing parse, matching Polars `strptime(strict=False)`."""
+"""Each dialect's non-throwing parse. It reads a value the format does not fit as NULL,
+which `compile_unparsed_query` counts before any comparison runs."""
+
+_WIDENED_FLOAT_SENTINELS: Final[dict[SQLDialect, str]] = {
+    SQLDialect.DUCKDB: "CAST({} AS DOUBLE)",
+}
+"""How a dialect reads a 32-bit float before it meets a numeric sentinel.
+
+Polars compares the column with the sentinel as two 64-bit floats, where the
+stored `0.1` is `0.10000000149`, so the sentinel `0.1` never meets it. DuckDB
+narrows the sentinel to 32 bits instead, unless the column is widened first.
+Postgres widens the column by itself, and no run has shown what the others do.
+"""
+
+_PARSED_PAST_THE_FORMAT: Final[dict[SQLDialect, str]] = {
+    SQLDialect.DUCKDB: r"regexp_matches({}, '[ \t\n\r\f\v]$')",
+}
+"""How a dialect tests for text its parse reads although the format does not fit it.
+
+DuckDB's `try_strptime` reads a value with whitespace after the date, where
+Polars stops on it, so `compile_unparsed_query` counts such a value too. No
+run has shown what the other dialects' parsers read past a format.
+"""
 
 _DATETIME_FORMAT_REFUSALS: Final[dict[SQLDialect, str]] = {
     SQLDialect.POSTGRES: (
-        "it has no parse that returns NULL for a value it cannot read, as a local run does, "
-        "so one bad row would fail the whole statement"
+        "it has no parse that returns NULL for a value it cannot read, so one bad row would "
+        "fail the whole statement, where a local run counts such values"
     ),
     SQLDialect.TSQL: (
         "its TRY_CONVERT reads a fixed list of numbered styles, not a format string, so most "
         "formats have no spelling"
     ),
     SQLDialect.REDSHIFT: (
-        "its TO_TIMESTAMP fails on a value it cannot read, where a local run returns NULL, so "
-        "one bad row would fail the whole statement"
+        "its TO_TIMESTAMP fails on a value it cannot read, so one bad row would fail the "
+        "whole statement, where a local run counts such values"
     ),
 }
 """Why each dialect without a format-string parse refuses `datetime_format`."""
@@ -486,6 +528,159 @@ def _group_number(pattern: str, replacement: str, name: str) -> int:
             f"{where} refers to group {number}, but warehouses refer to groups 0 through 9 only."
         )
     return number
+
+
+_SHORTHAND_CLASSES: Final[dict[str, str | None]] = {
+    "d": "[0-9]",
+    "D": "[^0-9]",
+    "w": "[A-Za-z0-9_]",
+    "W": "[^A-Za-z0-9_]",
+    "s": r"[ \t\n\r\f\v]",
+    "S": r"[^ \t\n\r\f\v]",
+    "b": None,
+    "B": None,
+}
+r"""Each shorthand class a pattern can hold after a backslash, and the characters to write instead.
+
+Polars reads `\d`, `\w`, `\s`, and the word boundary `\b` over every script:
+a full-width digit is a digit, `ü` is a letter, and a no-break space is a
+space. DuckDB reads each as ASCII, Postgres reads some by the database's
+locale, and no run has shown what the other engines read. The explicit class
+names its characters, so every engine and a local run read it alike. No class
+stands for a boundary.
+"""
+
+
+def _shorthand_class(pattern: str) -> str | None:
+    r"""Return the letter of the first shorthand class a pattern holds, or None.
+
+    A backslash escapes the character after it, so `\\d` is a backslash and
+    the letter `d`, and holds no class.
+    """
+    index = 0
+    while index < len(pattern) - 1:
+        if pattern[index] != "\\":
+            index += 1
+            continue
+        if pattern[index + 1] in _SHORTHAND_CLASSES:
+            return pattern[index + 1]
+        index += 2
+    return None
+
+
+_NAMED_CLASSES: Final[dict[str, str]] = {
+    "alnum": "0-9A-Za-z",
+    "alpha": "A-Za-z",
+    "ascii": r"\x00-\x7F",
+    "blank": r" \t",
+    "cntrl": r"\x00-\x1F\x7F",
+    "digit": "0-9",
+    "graph": "!-~",
+    "lower": "a-z",
+    "print": " -~",
+    "punct": r"!-/:-@\[-`{-~",
+    "space": r" \t\n\r\f\v",
+    "upper": "A-Z",
+    "word": "0-9A-Za-z_",
+    "xdigit": "0-9A-Fa-f",
+}
+"""Each class a pattern can name inside a bracket class, as in `[[:alpha:]]`, and the
+characters to write there instead.
+
+Polars reads each name over ASCII, so `ü` is no letter. Postgres reads most of them by
+the database's locale, where `ü` is one, and refuses the negated `[:^alpha:]`. The
+characters read alike in both.
+"""
+
+_NAMED_CLASS_READERS: Final = frozenset({SQLDialect.DUCKDB})
+"""The dialects a run has shown to read every named class as Polars does, over ASCII."""
+
+_NAMED_CLASS: Final = re.compile(r"\[:(\^?)([a-z]+):\]")
+"""A class named inside a bracket class, with the `^` that negates it."""
+
+_SET_OPERATORS: Final = ("&&", "--", "~~")
+"""What Polars reads inside a bracket class as the intersection, the difference, and the
+symmetric difference of two sets, and a database reads as characters."""
+
+
+def _sets_in_classes(pattern: str) -> list[str]:
+    r"""List what a pattern holds inside a bracket class that Polars reads as a set.
+
+    That is each named class, such as `[:alpha:]`, then the first `[` that
+    opens a class inside a class or the first set operator, where the walk
+    ends. A backslash escapes the character after it, and a `]` that opens a
+    class, or follows its `^`, is text.
+    """
+    found: list[str] = []
+    index = 0
+    in_class = False
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\":
+            index += 2
+        elif not in_class:
+            index += 1
+            if char == "[":
+                in_class = True
+                index += pattern.startswith("^", index)
+                index += pattern.startswith("]", index)
+        elif char == "[":
+            named = _NAMED_CLASS.match(pattern, index)
+            # Polars reads a name it does not know as a class of those characters.
+            if named is None or named.group(2) not in _NAMED_CLASSES:
+                return [*found, "["]
+            found.append(named.group(0))
+            index = named.end()
+        elif pattern.startswith(_SET_OPERATORS, index):
+            return [*found, pattern[index : index + 2]]
+        else:
+            in_class = char != "]"
+            index += 1
+    return found
+
+
+_FLAG_GROUP: Final = re.compile(r"\(\?([A-Za-z]+)")
+"""The flags a group such as `(?is)` sets, at the parenthesis that opens it."""
+
+
+def _dot_within_a_line(pattern: str) -> str:
+    r"""Write each `.` of a Polars pattern so that Postgres stops it at a line break.
+
+    Polars reads `.` as any character but a line break, and Postgres as any
+    character. `[^\n]` reads in Postgres what `.` reads in Polars. A `.`
+    inside a class or after a backslash is text and stays, and so does every
+    `.` of a pattern that sets the `s` flag, which lets it cross lines in both.
+    """
+    written: list[str] = []
+    index = 0
+    in_class = False
+    while index < len(pattern):
+        char = pattern[index]
+        end = index + 1
+        if char == "\\":
+            end = index + 2
+        elif in_class:
+            named = pattern.find(":]", index + 2) if pattern.startswith("[:", index) else -1
+            if named != -1:
+                end = named + 2
+            elif char == "]":
+                in_class = False
+        elif char == "[":
+            in_class = True
+            # A `]` that opens a class, or follows its `^`, is text and does not close it.
+            end += pattern.startswith("^", end)
+            end += pattern.startswith("]", end)
+        elif char == ".":
+            written.append("[^\\n]")
+            index = end
+            continue
+        else:
+            flags = _FLAG_GROUP.match(pattern, index)
+            if flags is not None and "s" in flags.group(1):
+                return pattern
+        written.append(pattern[index:end])
+        index = end
+    return "".join(written)
 
 
 # Zero-width spaces and byte-order marks are not whitespace to Polars, so they stay out.
@@ -626,9 +821,13 @@ _NULL_SAFE_EQUALITY: Final[dict[SQLDialect, _NullSafeEquality]] = {
 _EXACT_TEXT: Final[dict[SQLDialect, str | None]] = {
     SQLDialect.SNOWFLAKE: None,
     SQLDialect.DATABRICKS: None,
-    SQLDialect.DUCKDB: None,
+    # A column, or the session's `default_collation`, can be NOCASE or NOACCENT, and the
+    # collation follows the value through every function. `C` compares bytes.
+    SQLDialect.DUCKDB: "({} COLLATE C)",
     SQLDialect.BIGQUERY: None,
-    SQLDialect.POSTGRES: None,
+    # A column can carry a collation that calls different text equal, as an ICU collation
+    # created with `deterministic = false` does. `"C"` compares bytes.
+    SQLDialect.POSTGRES: '({} COLLATE "C")',
     # The default collation ignores case and accents, and `=` ignores trailing spaces under
     # every collation. A binary collation compares code points, and a sentinel after the
     # value makes trailing spaces count. A NULL stays NULL, as the session checks.
@@ -637,14 +836,21 @@ _EXACT_TEXT: Final[dict[SQLDialect, str | None]] = {
     SQLDialect.REDSHIFT: "COLLATE({} || '|', 'case_sensitive')",
 }
 """How each dialect wraps a text operand so `=`, `IN`, and `GROUP BY` compare it as Polars
-does, character for character, or None where they already do."""
+does, character for character, or None where no run has shown the dialect needs it."""
 
 _TEXT_ENTRIES: Final[dict[SQLDialect, str | None]] = {
     SQLDialect.SNOWFLAKE: None,
     SQLDialect.DATABRICKS: None,
-    SQLDialect.DUCKDB: None,
+    # A UUID or a JSON column is text to Polars, and DuckDB takes a collation, a trim, a
+    # case fold, and a regular expression only on a VARCHAR. The cast leaves a VARCHAR as
+    # it is, and writes the other two as the text a local run reads.
+    SQLDialect.DUCKDB: "CAST({} AS VARCHAR)",
     SQLDialect.BIGQUERY: None,
-    SQLDialect.POSTGRES: None,
+    # `citext` and `character(n)` compare by their own rules, a `jsonb` by its parsed value,
+    # and a regular expression refuses a nondeterministic collation. `concat` writes each
+    # as the text a local run reads, a `character(n)` with its padding, which a cast to
+    # `text` drops. It writes a NULL as empty text, so the NULL is kept first.
+    SQLDialect.POSTGRES: '(CASE WHEN {0} IS NULL THEN NULL ELSE concat({0}) END COLLATE "default")',
     # So TRIM, LOWER, and IN match characters by code point, not by collation weight.
     SQLDialect.TSQL: "CAST({} AS NVARCHAR(MAX)) COLLATE Latin1_General_100_BIN2",
     SQLDialect.REDSHIFT: None,
@@ -674,6 +880,158 @@ _FLOAT_TEXT_REFUSALS: Final[dict[SQLDialect, str]] = {
     ),
 }
 """Why each dialect that writes floats as text another way than Polars refuses to."""
+
+
+_YEAR_TEXT: Final = "([1-9][0-9]{3}|0[1-9][0-9]{2}|00[1-9][0-9]|000[1-9])"
+_DATE_TEXT: Final = _YEAR_TEXT + "-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
+
+_CAST_TEXT_PATTERNS: Final[dict[CastTarget, str]] = {
+    "Int64": "[+-]?[0-9]+",
+    "Float64": "[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]{1,3})?",
+    "Date": _DATE_TEXT,
+    "Datetime": _DATE_TEXT + "T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,6})?",
+}
+"""The text `cast_to` reads as each target in a pushdown run, as a regular expression.
+
+Each is text Polars reads too, and reads as the same value: digits for an
+integer, plain or exponent notation for a float, `2026-01-31` for a date, and
+`2026-01-31T10:30:00` with up to six fraction digits for a timestamp. Polars
+reads a little more, such as `inf`, a day written `2026-1-5`, or a seventh
+fraction digit, which databases read in other ways or not at all. A pattern
+holds no quote and no backslash, so every dialect writes it as it stands.
+"""
+
+_POSTGRES_DAY_IN_MONTH: Final = (
+    "EXTRACT(MONTH FROM make_date(CAST(SUBSTR({0}, 1, 4) AS INTEGER), "
+    "CAST(SUBSTR({0}, 6, 2) AS INTEGER), 1) + (CAST(SUBSTR({0}, 9, 2) AS INTEGER) - 1)) "
+    "= CAST(SUBSTR({0}, 6, 2) AS INTEGER)"
+)
+"""Whether text shaped as a date names a day its month has, where Postgres has no `TRY_CAST`."""
+
+_CAST_TEXT_CHECKS: Final[dict[SQLDialect, dict[CastTarget, str]]] = {
+    # The pattern keeps out what DuckDB reads and Polars does not, such as `' 7 '` or `1.5`
+    # for an integer. `TRY_CAST` keeps out what the pattern cannot: a number past the type's
+    # range, or the day `2026-02-30`.
+    SQLDialect.DUCKDB: {
+        "Int64": "(regexp_full_match({0}, {1}) AND TRY_CAST({0} AS BIGINT) IS NOT NULL)",
+        "Float64": "(regexp_full_match({0}, {1}) AND TRY_CAST({0} AS DOUBLE) IS NOT NULL)",
+        "Date": "(regexp_full_match({0}, {1}) AND TRY_CAST({0} AS DATE) IS NOT NULL)",
+        "Datetime": "(regexp_full_match({0}, {1}) AND TRY_CAST({0} AS TIMESTAMP) IS NOT NULL)",
+    },
+    # Postgres has no cast that returns NULL, so each test past the pattern is arithmetic. A
+    # `CASE` runs its `THEN` only for text the pattern fits. Postgres refuses text beyond a
+    # float's range, where Polars reads infinity or zero, so such text is held not to convert.
+    SQLDialect.POSTGRES: {
+        "Int64": (
+            "(CASE WHEN {0} ~ {1} THEN CAST({0} AS NUMERIC) BETWEEN -9223372036854775808 "
+            "AND 9223372036854775807 ELSE FALSE END)"
+        ),
+        "Float64": (
+            "(CASE WHEN {0} ~ {1} THEN ABS(CAST({0} AS NUMERIC)) < 1e308 AND "
+            "(CAST({0} AS NUMERIC) = 0 OR ABS(CAST({0} AS NUMERIC)) >= 1e-307) ELSE FALSE END)"
+        ),
+        "Date": "(CASE WHEN {0} ~ {1} THEN " + _POSTGRES_DAY_IN_MONTH + " ELSE FALSE END)",
+        "Datetime": "(CASE WHEN {0} ~ {1} THEN " + _POSTGRES_DAY_IN_MONTH + " ELSE FALSE END)",
+    },
+}
+"""How each dialect tests that text converts to a `cast_to` target, given the text and its pattern.
+
+A local run stops on text its cast cannot read. A database's own cast reads
+more: DuckDB rounds `'1.5'` to the integer `2`, and both it and Postgres read
+`' 7 '` as `7`. So a run counts the text that fails the test and stops on a
+count above zero, before any comparison. A dialect with no entry refuses to
+cast text, since no run has shown which text its cast reads.
+"""
+
+_CAST_TEXT_ANCHORS: Final[dict[SQLDialect, str]] = {
+    SQLDialect.DUCKDB: "{}",
+    SQLDialect.POSTGRES: "^({})$",
+}
+"""How each dialect in `_CAST_TEXT_CHECKS` holds a pattern to the whole of the text."""
+
+_INT64_DIGITS: Final = 18
+"""The most digits every one of whose values a 64-bit signed integer holds."""
+
+_INT64_RANGE_CHECKS: Final[dict[str, str]] = {
+    "float": "({0} >= -9223372036854775808 AND {0} < 9223372036854775808)",
+    "exact": "({0} > -9223372036854775809 AND {0} < 9223372036854775808)",
+}
+"""Whether a number fits a 64-bit integer once its fraction is dropped, false for NaN.
+
+A float holds no number between the bound and the bound less one, and
+comparing it with the wider literal would round the literal to a float.
+"""
+
+
+_HELD_BY_FLOATS: Final[dict[type[pl.DataType], frozenset[type[pl.DataType]]]] = {
+    pl.Float32: frozenset({pl.Int8, pl.Int16, pl.UInt8, pl.UInt16}),
+    pl.Float64: frozenset({pl.Int8, pl.Int16, pl.Int32, pl.UInt8, pl.UInt16, pl.UInt32}),
+}
+"""The integer types whose every value a float type holds, so `=` compares the pair
+exactly whichever side a database converts."""
+
+_HELD_BY_BIGINT: Final[frozenset[type[pl.DataType]]] = frozenset(
+    {pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.UInt16, pl.UInt32}
+)
+"""The integer types whose every value a 64-bit signed integer holds. A float is
+compared with one of these as that integer, in `_integer_float_equality`."""
+
+_BIGINT_BOUND: Final = float(2**63)
+"""The first float past the 64-bit signed integers, and the negative of the least of them."""
+
+RoundedSide = Literal["source", "target"]
+"""The side of a numeric pair that a database rounds to compare it with the other side's float."""
+
+
+class _Integers(NamedTuple):
+    """Where a compared column holds integers a database would not read as a local run does.
+
+    Attributes:
+        rounded (RoundedSide | None): The side whose integer meets a float too
+            narrow for it, which `=` would round to that float.
+        source (bool): Whether the source holds integers as stored, whose `ABS`
+            overflows at the type's least value.
+    """
+
+    rounded: RoundedSide | None = None
+    source: bool = False
+
+
+_NO_INTEGERS: Final = _Integers()
+"""A compared column whose integers, if it holds any, need no care."""
+
+
+def rounded_side(source: pl.DataType, target: pl.DataType) -> RoundedSide | None:
+    """Name the side whose integer or decimal a database rounds to the other side's float.
+
+    Every database converts an integer or a decimal to a float before it
+    compares the two, and a float holds every integer only up to 2**53, so
+    `9007199254740993` would equal `9007199254740992.0`. A local run compares
+    the pair exactly.
+
+    Args:
+        source (pl.DataType): The source column's type after normalization.
+        target (pl.DataType): The target column's type after normalization.
+
+    Returns:
+        RoundedSide | None: The side that holds the integer or the decimal, or
+            None when neither side holds one against a float, or the float
+            holds every value of the integer type.
+    """
+    sides: tuple[tuple[RoundedSide, pl.DataType, pl.DataType], ...] = (
+        ("source", source, target),
+        ("target", target, source),
+    )
+    for side, exact, floats in sides:
+        if floats.is_float() and (exact.is_integer() or exact.is_decimal()):
+            held = _HELD_BY_FLOATS.get(floats.base_type(), frozenset())
+            return None if exact.base_type() in held else side
+    return None
+
+
+def compares_as_bigint(dtype: pl.DataType) -> bool:
+    """Whether pushdown can compare a float with this type exactly: an integer BIGINT holds."""
+    return dtype.base_type() in _HELD_BY_BIGINT
 
 
 def _reads_offset(fmt: str) -> bool:
@@ -1157,14 +1515,16 @@ class SQLPushdownCompiler:
     with these statements, in this order:
 
     1. `compile_schema_probe_query` per side, to learn column names and types.
-    2. `compile_duplicate_key_query` per side, to assert normalized keys are
+    2. `compile_unparsed_query` per side that parses a column, to stop on a
+       value its `datetime_format` does not fit.
+    3. `compile_duplicate_key_query` per side, to assert normalized keys are
        unique before anything joins on them.
-    3. `compile_count_query` per side, for the `threshold` denominator.
-    4. `compile_query` for inner-join rows where a compared column differs.
-    5. `compile_added_query` and `compile_missing_query` for the anti-joins.
-    6. `compile_column_mismatch_query` for the per-column tally.
+    4. `compile_count_query` per side, for the `threshold` denominator.
+    5. `compile_query` for inner-join rows where a compared column differs.
+    6. `compile_added_query` and `compile_missing_query` for the anti-joins.
+    7. `compile_column_mismatch_query` for the per-column tally.
 
-    A value map proposal runs steps 1 and 2, then `compile_value_map_query`.
+    A value map proposal runs steps 1 to 3, then `compile_value_map_query`.
 
     Every join reads keys through the same stages 1-7 as compared columns,
     driven by `key_rules`, so rows match on the keys the local engine sees.
@@ -1250,7 +1610,13 @@ class SQLPushdownCompiler:
         floats = self._output_is_float(rule, source_dtype) or self._output_is_float(
             rule, target_dtype
         )
-        return self._compare(src_expr, tgt_expr, rule, floats=floats)
+        return self._compare(
+            src_expr,
+            tgt_expr,
+            rule,
+            floats=floats,
+            integers=self._integers(rule, source_dtype, target_dtype),
+        )
 
     def compile_query(
         self,
@@ -1328,6 +1694,7 @@ class SQLPushdownCompiler:
             type_drift=type_drift,
             text=text,
             floats=self._float_columns(compared, source_types, target_types),
+            integers=self._integer_columns(compared, source_types, target_types),
         )
         if not predicates:
             # Nothing to compare means nothing can have changed. Without this
@@ -1409,6 +1776,7 @@ class SQLPushdownCompiler:
             type_drift=type_drift,
             text=text,
             floats=self._float_columns(compared, source_types, target_types),
+            integers=self._integer_columns(compared, source_types, target_types),
         )
         renames: dict[str, str] = {}
         projections: list[str] = []
@@ -1518,6 +1886,7 @@ class SQLPushdownCompiler:
             type_drift=type_drift,
             text=text,
             floats=self._float_columns(compared, source_types, target_types),
+            integers=self._integer_columns(compared, source_types, target_types),
         )
         renames: dict[str, str] = {}
         projections: list[str] = []
@@ -1751,6 +2120,7 @@ class SQLPushdownCompiler:
             type_drift=type_drift,
             text=text,
             floats=self._float_columns(compared, source_types, target_types),
+            integers=self._integer_columns(compared, source_types, target_types),
         )
         terms = [
             f"{self._mismatch_sum(predicate)} AS {self._quote_ident(target_column)}"
@@ -2018,6 +2388,135 @@ class SQLPushdownCompiler:
             f"GROUP BY {key_list} HAVING {count} > 1) AS {self._quote_ident(DUPLICATES_ALIAS)}"
         )
 
+    def compile_unparsed_query(
+        self,
+        table: str,
+        primary_keys: list[str],
+        rules: list[DiffRule],
+        *,
+        is_source: bool,
+        key_rules: Sequence[DiffRule] | None = None,
+        types: ColumnTypes | None = None,
+    ) -> UnparsedQuery | None:
+        """Assemble a count, per column, of the values a `datetime_format` or a `cast_to` cannot read.
+
+        Each dialect's parser returns NULL for text it cannot read, and two
+        NULLs match, so a format with a typo would pass a whole column. A
+        database's cast reads text that Polars refuses, such as `'1.5'` as
+        the integer `2`. The local engine stops on such a value, and a run
+        stops on a count above zero here, before any comparison. A value
+        that is NULL once `null_values` and the text stages apply is not
+        counted.
+
+        Args:
+            table (str): Relation to check (optionally dotted catalog path).
+            primary_keys (list[str]): Keys, spelled as the target stores them.
+            rules (list[DiffRule]): Per-column semantic overrides.
+            is_source (bool): Whether the relation is the source, which reads a
+                renamed column under its stored name and applies `value_map`.
+            key_rules (Sequence[DiffRule] | None): Key normalization, as for
+                `compile_query`.
+            types (ColumnTypes | None): Probed dtypes for this relation.
+
+        Returns:
+            UnparsedQuery | None: A single-row statement with one count per
+            column this side parses, then one per column whose cast it tests,
+            or None when it does neither.
+
+        Raises:
+            ConfigError: If this dialect cannot parse a `datetime_format`.
+            ConnectorError: If the table or a column is not allowlisted, or a
+                key rule does not name exactly one primary key.
+        """
+        alias = _SOURCE_ALIAS if is_source else _TARGET_ALIAS
+        unparsed: list[str] = []
+        columns: list[tuple[str, str]] = []
+        unconverted: list[str] = []
+        casts: list[tuple[str, str]] = []
+        for source_column, target_column, rule in (
+            *self._key_columns(primary_keys, key_rules),
+            *self._compared_columns(rules),
+        ):
+            raw_name = source_column if is_source else target_column
+            dtype = None if types is None else types.get(raw_name)
+            if rule is None:
+                continue
+            parses = bool(rule.datetime_format) and self._parses(rule, dtype)
+            converts = None if parses else self._conversion_test(rule, dtype)
+            if not parses and converts is None:
+                continue
+            text = self._before_parse(
+                self._entry(self._qualify(alias, raw_name), dtype), rule, dtype, is_source=is_source
+            )
+            if converts is None:
+                parsed = self._apply_datetime_format(text, rule, dtype)
+                misfit = f"{parsed} IS NULL"
+                past = _PARSED_PAST_THE_FORMAT.get(self.dialect)
+                # Under a format that ends in a space, both parsers read whitespace there.
+                if past is not None and not str(rule.datetime_format).endswith(" "):
+                    misfit = f"({misfit} OR {past.format(text)})"
+                unparsed.append(f"{text} IS NOT NULL AND {misfit}")
+                columns.append((target_column, str(rule.datetime_format)))
+            else:
+                unconverted.append(f"{text} IS NOT NULL AND NOT {converts(text)}")
+                casts.append((target_column, str(rule.cast_to)))
+        if not unparsed and not unconverted:
+            return None
+        counts = [
+            f"COALESCE(SUM(CASE WHEN {found} THEN 1 ELSE 0 END), 0) AS "
+            f"{self._quote_ident(f'{UNPARSED_PREFIX}{index}')}"
+            for index, found in enumerate((*unparsed, *unconverted))
+        ]
+        statement = (
+            f"SELECT {', '.join(counts)} "
+            f"FROM {self._quote_relation(table)} AS {self._quote_ident(alias)}"
+        )
+        return UnparsedQuery(statement, tuple(columns), tuple(casts))
+
+    def _conversion_test(
+        self, rule: DiffRule, dtype: pl.DataType | None
+    ) -> Callable[[str], str] | None:
+        """Return what writes the test that a value converts to `cast_to`, or None for no test.
+
+        Text is tested against what Polars reads as the target. A float, a
+        decimal wider than 18 digits, or an unsigned 64-bit integer cast to
+        `Int64` is tested against the range, which Polars refuses a value
+        beyond, NaN included. Every other value converts. Only a dialect in `_CAST_TEXT_CHECKS`
+        writes either test.
+        """
+        checks = _CAST_TEXT_CHECKS.get(self.dialect)
+        source = self._cast_source(rule, dtype)
+        if checks is None or source is None or rule.cast_to is None:
+            return None
+        if isinstance(source, pl.String):
+            check = checks.get(rule.cast_to)
+            if check is None:
+                return None
+            pattern = self._literal(
+                _CAST_TEXT_ANCHORS[self.dialect].format(_CAST_TEXT_PATTERNS[rule.cast_to])
+            )
+            return lambda expr: check.format(expr, pattern)
+        if rule.cast_to != "Int64":
+            return None
+        if source.is_float():
+            return _INT64_RANGE_CHECKS["float"].format
+        # A decimal with at most 18 digits before its point fits whatever it holds.
+        wide = isinstance(source, pl.Decimal) and source.precision - source.scale > _INT64_DIGITS
+        if wide or isinstance(source, pl.UInt64):
+            return _INT64_RANGE_CHECKS["exact"].format
+        return None
+
+    def _cast_source(self, rule: DiffRule, dtype: pl.DataType | None) -> pl.DataType | None:
+        """Return the type `cast_to` reads on one side, or None when the probe did not say.
+
+        `pad_zeros` leaves text behind, and `datetime_format` a timestamp.
+        """
+        if rule.datetime_format and self._parses(rule, dtype):
+            return pl.Datetime()
+        if rule.pad_zeros is not None:
+            return pl.String()
+        return dtype
+
     def compile_schema_probe_query(self, table: str) -> str:
         """Assemble a zero-row projection used to read a relation's columns.
 
@@ -2091,23 +2590,34 @@ class SQLPushdownCompiler:
         is_source: bool,
     ) -> str:
         """Apply stages 1 through 7 to one side of a comparison."""
+        expr = self._before_parse(expr, rule, dtype, is_source=is_source)
+        expr = self._apply_datetime_format(expr, rule, dtype)
+        # Stage 6b, `timezone`, emits no SQL; see `reject_unzoned_timezone` in `_resolution.py`.
+        return self._apply_cast(expr, rule, dtype)
+
+    def _before_parse(
+        self,
+        expr: str,
+        rule: DiffRule,
+        dtype: pl.DataType | None,
+        *,
+        is_source: bool,
+    ) -> str:
+        """Apply stages 1 through 5 to one side: the value `datetime_format` reads."""
         # With no probed dtype, every sentinel is emitted as configured.
         sentinels = (
             list(rule.null_values or [])
             if dtype is None
             else usable_sentinels(rule.null_values, dtype)
         )
-        expr = self._apply_null_values(expr, sentinels)
+        expr = self._apply_null_values(expr, sentinels, dtype)
         if self._is_text_side(dtype):
             expr = self._apply_regex_replace(expr, rule)
             expr = self._apply_whitespace(expr, rule)
             expr = self._apply_case(expr, rule)
             if is_source:
                 expr = self._apply_value_map(expr, rule)
-        expr = self._apply_pad_zeros(expr, rule, dtype)
-        expr = self._apply_datetime_format(expr, rule, dtype)
-        # Stage 6b, `timezone`, emits no SQL; see `reject_unzoned_timezone` in `_resolution.py`.
-        return self._apply_cast(expr, rule, dtype)
+        return self._apply_pad_zeros(expr, rule, dtype)
 
     def _key_columns(
         self, primary_keys: list[str], key_rules: Sequence[DiffRule] | None
@@ -2136,8 +2646,10 @@ class SQLPushdownCompiler:
         type_drift: frozenset[str],
         text: frozenset[str],
         floats: frozenset[str] = frozenset(),
+        integers: Mapping[str, _Integers] | None = None,
     ) -> list[str]:
         """Build each compared column's match predicate over the normalized CTEs."""
+        held = integers or {}
         return [
             self._compare(
                 self._qualify(_SOURCE_ALIAS, target_column),
@@ -2147,6 +2659,7 @@ class SQLPushdownCompiler:
                 drift=target_column in type_drift,
                 exact=target_column in text,
                 floats=target_column in floats,
+                integers=held.get(target_column, _NO_INTEGERS),
             )
             for _source_column, target_column, rule in compared
         ]
@@ -2222,6 +2735,43 @@ class SQLPushdownCompiler:
             if self._output_is_float(rule, self._stored_type(source_types, source, target, True))
             or self._output_is_float(rule, self._stored_type(target_types, source, target, False))
         )
+
+    def _integer_columns(
+        self,
+        compared: Sequence[tuple[str, str, DiffRule]],
+        source_types: ColumnTypes | None,
+        target_types: ColumnTypes | None,
+    ) -> dict[str, _Integers]:
+        """Say where each compared column holds integers, by target name."""
+        return {
+            target: self._integers(
+                rule,
+                self._stored_type(source_types, source, target, True),
+                self._stored_type(target_types, source, target, False),
+            )
+            for source, target, rule in compared
+        }
+
+    @staticmethod
+    def _integers(
+        rule: DiffRule, source: pl.DataType | None, target: pl.DataType | None
+    ) -> _Integers:
+        """Say where one compared column holds integers as stored.
+
+        A `cast_to` gives both sides one type and `pad_zeros` makes both text,
+        so only stored types make such a column. The planner refuses a decimal
+        or a wider integer against a float, which no `BIGINT` holds.
+        """
+        if rule.cast_to is not None or rule.pad_zeros is not None or source is None:
+            return _NO_INTEGERS
+        rounded = None
+        if target is not None:
+            rounded = rounded_side(source, target)
+            if rounded is not None and not compares_as_bigint(
+                source if rounded == "source" else target
+            ):
+                rounded = None
+        return _Integers(rounded=rounded, source=source.is_integer())
 
     @staticmethod
     def _output_is_float(rule: DiffRule, dtype: pl.DataType | None) -> bool:
@@ -2357,7 +2907,9 @@ class SQLPushdownCompiler:
             raise ConnectorError(f"SQL integer operands must be int, got {value!r}.")
         return str(value)
 
-    def _apply_null_values(self, expr: str, sentinels: Sequence[SentinelValue]) -> str:
+    def _apply_null_values(
+        self, expr: str, sentinels: Sequence[SentinelValue], dtype: pl.DataType | None
+    ) -> str:
         """Coerce sentinel values to NULL with a single `CASE` expression."""
         if not sentinels:
             return expr
@@ -2365,6 +2917,9 @@ class SQLPushdownCompiler:
         # Sentinels are stage 1, so `expr` is a bare column and repeating it costs nothing.
         # Text sentinels survive type filtering only on a text column, so they compare exactly.
         test = self._exact(expr) if any(isinstance(value, str) for value in sentinels) else expr
+        widened = _WIDENED_FLOAT_SENTINELS.get(self.dialect)
+        if widened is not None and isinstance(dtype, pl.Float32):
+            test = widened.format(expr)
         return f"CASE WHEN {test} IN ({rendered}) THEN NULL ELSE {expr} END"
 
     def _sentinel_literal(self, value: SentinelValue) -> str:
@@ -2390,12 +2945,74 @@ class SQLPushdownCompiler:
             )
         wrapped = expr
         for pattern, replacement in rule.regex_replace.items():
+            self._refuse_shorthand(pattern)
+            self._refuse_sets_in_classes(pattern)
             written = self._regex_replacement(pattern, replacement)
+            if self.dialect is SQLDialect.POSTGRES:
+                pattern = _dot_within_a_line(pattern)
             wrapped = (
                 f"REGEXP_REPLACE({wrapped}, {self._literal(pattern)}, "
                 f"{self._literal(written)}{flags})"
             )
         return wrapped
+
+    @staticmethod
+    def _refuse_shorthand(pattern: str) -> None:
+        """Refuse a pattern that holds a class each engine reads over other characters.
+
+        Raises:
+            ConfigError: If the pattern holds a shorthand class or a word
+                boundary. The error names the explicit class to write.
+        """
+        letter = _shorthand_class(pattern)
+        if letter is None:
+            return
+        explicit = _SHORTHAND_CLASSES[letter]
+        remedy = (
+            "Match the characters beside the word instead, such as a space or the start of "
+            "the text,"
+            if explicit is None
+            else f"Write the characters out, as in {explicit},"
+        )
+        raise ConfigError(
+            f"regex_replace pattern {pattern!r} holds \\{letter}, which SQL pushdown cannot "
+            "read as a local run does: a local run reads it over every script, so that a "
+            "letter such as 'ü' is a word character, and each database reads it by its own "
+            f"rules. {remedy} which both read alike, or compare locally instead "
+            "(pushdown: false)."
+        )
+
+    def _refuse_sets_in_classes(self, pattern: str) -> None:
+        """Refuse a pattern whose bracket class holds a set the dialect reads as characters.
+
+        Raises:
+            ConfigError: If a class holds a class inside it or a set operator,
+                or names a class and no run has shown the dialect to read the
+                name over ASCII. The error names what to write instead.
+        """
+        where = f"regex_replace pattern {pattern!r} holds"
+        for found in _sets_in_classes(pattern):
+            named = _NAMED_CLASS.fullmatch(found)
+            if named is None:
+                what = "a class inside a class" if found == "[" else f"'{found}' inside a class"
+                raise ConfigError(
+                    f"{where} {what}, which SQL pushdown cannot read as a local run does: a "
+                    "local run reads a class inside a class as a set of its own, and '&&', "
+                    "'--', and '~~' as operations on two sets, where a database reads the "
+                    "characters themselves. Write one class that lists its characters, with a "
+                    "backslash before a '[', '&', '-', or '~' that stands for itself, which "
+                    "both read alike, or compare locally instead (pushdown: false)."
+                )
+            if self.dialect in _NAMED_CLASS_READERS:
+                continue
+            explicit = f"[{named.group(1)}{_NAMED_CLASSES[named.group(2)]}]"
+            raise ConfigError(
+                f"{where} {found}, which SQL pushdown cannot read as a local run does in "
+                f"{self.dialect.value}: a local run reads a named class over ASCII, so that a "
+                "letter such as 'ü' is no letter, and a database can read it by its locale, "
+                f"as Postgres does. Write the characters out, as in {explicit}, which both "
+                "read alike, or compare locally instead (pushdown: false)."
+            )
 
     def _regex_replacement(self, pattern: str, replacement: str) -> str:
         """Rewrite a Polars replacement in the dialect's replacement syntax.
@@ -2529,11 +3146,13 @@ class SQLPushdownCompiler:
                 f"floats: {reason}. Compare locally instead (pushdown: false)."
             )
 
+    def _parses(self, rule: DiffRule, dtype: pl.DataType | None) -> bool:
+        """Return whether `datetime_format` has text to parse on one side."""
+        return rule.pad_zeros is not None or self._is_text_side(dtype)
+
     def _apply_datetime_format(self, expr: str, rule: DiffRule, dtype: pl.DataType | None) -> str:
         """Parse text timestamps with the dialect's non-throwing parser."""
-        if not rule.datetime_format:
-            return expr
-        if rule.pad_zeros is None and not self._is_text_side(dtype):
+        if not rule.datetime_format or not self._parses(rule, dtype):
             return expr
         parse_function = _PARSE_FUNCTIONS.get(self.dialect)
         if parse_function is None:
@@ -2603,12 +3222,36 @@ class SQLPushdownCompiler:
         """Cast to the configured target type using the dialect's keyword."""
         if rule.cast_to is None:
             return expr
-        # Every earlier stage that fires on a number leaves text or a timestamp
-        # behind, so the probed dtype reaches the cast only when none of them does.
-        earlier = rule.pad_zeros is not None or rule.datetime_format or rule.timezone
-        precast = None if earlier else dtype
+        precast = self._cast_source(rule, dtype)
         if rule.cast_to == "String":
             self._refuse_float_text("cast_to: String", precast)
+        if (
+            isinstance(precast, pl.String)
+            and rule.cast_to in _CAST_TEXT_PATTERNS
+            and self.dialect not in _CAST_TEXT_CHECKS
+        ):
+            raise ConfigError(
+                f"cast_to cannot be pushed down to {self.dialect.value} on a column of text: "
+                f"no run has shown that its cast to {rule.cast_to} refuses the text a local "
+                "run refuses, such as ' 7 ' with its spaces. Cast the column to String "
+                "instead, or compare locally (pushdown: false)."
+            )
+        if (
+            self.dialect is SQLDialect.POSTGRES
+            and isinstance(precast, pl.Boolean)
+            and rule.cast_to in {"Int64", "Float64"}
+        ):
+            # Postgres casts a boolean to INTEGER and to no other number.
+            expr = f"CAST({expr} AS INTEGER)"
+        if (
+            self.dialect is SQLDialect.POSTGRES
+            and isinstance(precast, pl.Datetime)
+            and precast.time_zone is not None
+            and rule.cast_to in {"Date", "Datetime"}
+        ):
+            # Postgres reads the day and the hour of a `timestamptz` in the session's time
+            # zone, which a role or a database sets. A local run reads them in UTC.
+            expr = f"({expr} AT TIME ZONE 'UTC')"
         if (
             rule.cast_to == "Boolean"
             and self.dialect in _ZERO_TEST_BOOLEANS
@@ -2617,13 +3260,15 @@ class SQLPushdownCompiler:
         ):
             # Polars reads every nonzero number as true, NaN included, as `<> 0` does.
             return f"({expr} <> 0)"
-        if rule.cast_to == "Int64" and precast is not None and precast.is_float():
-            # Polars truncates a float toward zero on the way to an integer.
-            # Snowflake and DuckDB round instead, so 10.7 would compare as 11
-            # under pushdown and 10 locally. Truncate explicitly rather than
-            # inherit whichever behavior the warehouse happens to have. Only
-            # floats need this: `Decimal` rounds to integers in Polars exactly
-            # as SQL does.
+        if (
+            rule.cast_to == "Int64"
+            and precast is not None
+            and (precast.is_float() or precast.is_decimal())
+        ):
+            # The local engine truncates a float or a decimal toward zero on the
+            # way to an integer. Snowflake and DuckDB round instead, so 10.7 would
+            # compare as 11 under pushdown and 10 locally. Truncate explicitly
+            # rather than inherit whichever behavior the warehouse happens to have.
             ceiling = _CEIL_FUNCTIONS[self.dialect]
             expr = f"CASE WHEN {expr} < 0 THEN {ceiling}({expr}) ELSE FLOOR({expr}) END"
         return f"CAST({expr} AS {self._cast_keyword(rule.cast_to)})"
@@ -2643,6 +3288,7 @@ class SQLPushdownCompiler:
         *,
         wide: bool = False,
         floats: bool = False,
+        integer_source: bool = False,
     ) -> str:
         """Build the engine-equivalent absolute/relative tolerance predicate."""
         abs_tol = repr(rule.absolute_tolerance or 0.0)
@@ -2655,9 +3301,16 @@ class SQLPushdownCompiler:
                 f"({self._value_equality(src, tgt)} OR "
                 f"ABS({tgt} - {src}) <= {abs_tol} + ({rel_tol} * ABS({src})))"
             )
-        limit = f"{abs_tol} + ({rel_tol} * ABS({src_expr}))"
+        # An integer's own `ABS` overflows at its least value, such as -128 in a TINYINT.
+        # The local engine measures such a source as a float too, in `tolerance_match`.
+        magnitude = (
+            f"ABS(CAST({src_expr} AS {self._cast_keyword('Float64')}))"
+            if integer_source
+            else f"ABS({src_expr})"
+        )
+        limit = f"{abs_tol} + ({rel_tol} * {magnitude})"
         if floats:
-            limit = f"{limit} + ({ROUNDING_SLACK!r} * ({limit} + ABS({src_expr})))"
+            limit = f"{limit} + ({ROUNDING_SLACK!r} * ({limit} + {magnitude}))"
         allowance = f"ABS({tgt_expr} - {src_expr}) <= {limit}"
         # The allowance needs a finite source, since `0 * ABS(inf)` is NaN. Every supported engine
         # sorts NaN above all numbers, so `ABS(diff) <= NaN` would accept any target.
@@ -2665,7 +3318,7 @@ class SQLPushdownCompiler:
         if infinity is None:
             return f"({self._value_equality(src_expr, tgt_expr)} OR {allowance})"
         return (
-            f"({self._value_equality(src_expr, tgt_expr)} OR (ABS({src_expr}) < {infinity} AND "
+            f"({self._value_equality(src_expr, tgt_expr)} OR ({magnitude} < {infinity} AND "
             f"{allowance}))"
         )
 
@@ -2688,6 +3341,7 @@ class SQLPushdownCompiler:
         *,
         wide: bool = False,
         floats: bool = False,
+        integer_source: bool = False,
     ) -> str | None:
         """Build the stage 8 predicate for a rule that loosens equality."""
         if rule.min_jaro_winkler_similarity is not None:
@@ -2698,7 +3352,9 @@ class SQLPushdownCompiler:
                 "max_levenshtein_distance, or compare the tables locally."
             )
         if rule.absolute_tolerance or rule.relative_tolerance:
-            return self._numeric_predicate(src_expr, tgt_expr, rule, wide=wide, floats=floats)
+            return self._numeric_predicate(
+                src_expr, tgt_expr, rule, wide=wide, floats=floats, integer_source=integer_source
+            )
         if rule.max_levenshtein_distance is not None:
             return self._edit_distance_predicate(src_expr, tgt_expr, rule.max_levenshtein_distance)
         return None
@@ -2713,13 +3369,23 @@ class SQLPushdownCompiler:
         drift: bool = False,
         exact: bool = False,
         floats: bool = False,
+        integers: _Integers = _NO_INTEGERS,
     ) -> str:
         """Build the final match predicate, including null-safe equality."""
         if drift:
             if rule.treat_null_as_equal:
                 return f"({src_expr} IS NULL AND {tgt_expr} IS NULL)"
             return self._never()
-        loosened = self._loosened_predicate(src_expr, tgt_expr, rule, wide=wide, floats=floats)
+        loosened = self._loosened_predicate(
+            src_expr, tgt_expr, rule, wide=wide, floats=floats, integer_source=integers.source
+        )
+        if loosened is None and integers.rounded is not None:
+            # A declared tolerance governs the pair instead, as in a local run.
+            loosened = (
+                self._integer_float_equality(src_expr, tgt_expr)
+                if integers.rounded == "source"
+                else self._integer_float_equality(tgt_expr, src_expr)
+            )
         if loosened is not None:
             if rule.treat_null_as_equal:
                 return f"({src_expr} IS NULL AND {tgt_expr} IS NULL) OR ({loosened})"
@@ -2730,17 +3396,35 @@ class SQLPushdownCompiler:
 
         return self._value_equality(src_expr, tgt_expr, exact)
 
+    def _integer_float_equality(self, integer: str, floats: str) -> str:
+        """Build equality between an integer and a float that holds for the same number only.
+
+        `=` converts the integer to a float, which rounds past 2**53. Here the
+        float becomes a `BIGINT` instead, once it is known to lie in that
+        type's range, so the cast cannot overflow, and it must come back from
+        the cast unchanged, so a fraction, a NaN, or an infinity matches no
+        integer. A local run reaches the same verdict in `_matching.exact_match`.
+        """
+        bigint = self._cast_keyword("Int64")
+        in_range = f"{floats} >= {-_BIGINT_BOUND!r} AND {floats} < {_BIGINT_BOUND!r}"
+        whole = f"CAST(CASE WHEN {in_range} THEN {floats} END AS {bigint})"
+        return (
+            f"(CAST({whole} AS {self._cast_keyword('Float64')}) = {floats} AND {whole} = {integer})"
+        )
+
     def _null_safe_equality(self, src_expr: str, tgt_expr: str, exact: bool) -> str:
         """Build equality that holds for two NULLs, in the dialect's form."""
         form = _NULL_SAFE_EQUALITY[self.dialect]
+        if form == "spelled_out":
+            both_null = f"({src_expr} IS NULL AND {tgt_expr} IS NULL)"
+            return f"({self._equality(src_expr, tgt_expr, exact)} OR {both_null})"
+        if exact:
+            src_expr, tgt_expr = self._exact(src_expr), self._exact(tgt_expr)
         if form == "equal_null":
             return f"EQUAL_NULL({src_expr}, {tgt_expr})"
         if form == "spaceship":
             return f"{src_expr} <=> {tgt_expr}"
-        if form == "distinct":
-            return f"{src_expr} IS NOT DISTINCT FROM {tgt_expr}"
-        both_null = f"({src_expr} IS NULL AND {tgt_expr} IS NULL)"
-        return f"({self._equality(src_expr, tgt_expr, exact)} OR {both_null})"
+        return f"{src_expr} IS NOT DISTINCT FROM {tgt_expr}"
 
     def _value_equality(self, src_expr: str, tgt_expr: str, exact: bool = False) -> str:
         """Build equality that, like Polars, treats two NaNs as equal."""

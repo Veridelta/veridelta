@@ -9,6 +9,7 @@ for a signed-in one where a test needs DuckDB's own answer, and
 `test_motherduck_hold.py` asks MotherDuck itself, with an account.
 """
 
+import logging
 import os
 import sqlite3
 import sys
@@ -552,6 +553,374 @@ class TestDuckDBPushdown:
         assert pushdown.summary.model_dump() == local.summary.model_dump()
         assert pushdown.summary.column_mismatches == {"tier": 1}
 
+    @pytest.mark.parametrize(
+        ("columns", "legacy", "modern", "expected"),
+        [
+            pytest.param(
+                "id INTEGER, v VARCHAR COLLATE NOCASE",
+                "(1, 'ABC')",
+                "(1, 'abc')",
+                {"changed_count": 1, "column_mismatches": {"v": 1}},
+                id="a-value-that-differs-in-case",
+            ),
+            pytest.param(
+                "id INTEGER, v VARCHAR COLLATE NOACCENT",
+                "(1, 'é')",
+                "(1, 'e')",
+                {"changed_count": 1, "column_mismatches": {"v": 1}},
+                id="a-value-that-differs-in-an-accent",
+            ),
+            pytest.param(
+                "id VARCHAR COLLATE NOCASE, v INTEGER",
+                "('A', 1)",
+                "('a', 2)",
+                {"added_count": 1, "removed_count": 1, "changed_count": 0},
+                id="a-key-that-differs-in-case",
+            ),
+        ],
+    )
+    def test_it_compares_text_exactly_under_a_column_collation(
+        self, tmp_path: Path, columns: str, legacy: str, modern: str, expected: dict[str, object]
+    ) -> None:
+        """Ensure a `NOCASE` or `NOACCENT` column gives the local verdict, for values and keys.
+
+        DuckDB's `=` follows the column's collation, so it would call `ABC` and
+        `abc` one value and pair the keys `A` and `a`, where a local run
+        reports both.
+        """
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            f"CREATE TABLE legacy ({columns})",
+            f"CREATE TABLE modern ({columns})",
+            f"INSERT INTO legacy VALUES {legacy}",
+            f"INSERT INTO modern VALUES {modern}",
+        )
+        config = DiffConfig(primary_keys=["id"])
+
+        pushdown = DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+        local = DiffEngine.run_from_configs(config, *_sides(database, pushdown=False))
+
+        assert pushdown.summary.model_dump() == local.summary.model_dump()
+        assert {key: getattr(pushdown.summary, key) for key in expected} == expected
+
+    @pytest.mark.parametrize(
+        ("columns", "legacy", "modern", "expected"),
+        [
+            pytest.param(
+                "id INTEGER, v UUID",
+                "(1, '00000000-0000-0000-0000-000000000001')",
+                "(1, '00000000-0000-0000-0000-000000000001')",
+                {"is_match": True},
+                id="one-uuid-value",
+            ),
+            pytest.param(
+                "id INTEGER, v UUID",
+                "(1, '00000000-0000-0000-0000-000000000001')",
+                "(1, '00000000-0000-0000-0000-000000000002')",
+                {"changed_count": 1, "column_mismatches": {"v": 1}},
+                id="two-uuid-values",
+            ),
+            pytest.param(
+                "id UUID, v INTEGER",
+                "('00000000-0000-0000-0000-000000000001', 1), "
+                "('00000000-0000-0000-0000-000000000002', 1)",
+                "('00000000-0000-0000-0000-000000000001', 1), "
+                "('00000000-0000-0000-0000-000000000003', 1)",
+                {"added_count": 1, "removed_count": 1, "changed_count": 0},
+                id="uuid-keys",
+            ),
+            pytest.param(
+                "id INTEGER, v JSON",
+                """(1, '{"a": 1}')""",
+                """(1, '{"a": 1}')""",
+                {"is_match": True},
+                id="one-json-value",
+            ),
+            pytest.param(
+                "id INTEGER, v JSON",
+                """(1, '{"a": 1}')""",
+                """(1, '{"a": 2}')""",
+                {"changed_count": 1, "column_mismatches": {"v": 1}},
+                id="two-json-values",
+            ),
+            pytest.param(
+                "id JSON, v INTEGER",
+                """('{"a": 1}', 1)""",
+                """('{"a": 1}', 2)""",
+                {"added_count": 0, "removed_count": 0, "changed_count": 1},
+                id="json-keys",
+            ),
+        ],
+    )
+    def test_it_compares_a_type_duckdb_hands_over_as_text(
+        self, tmp_path: Path, columns: str, legacy: str, modern: str, expected: dict[str, object]
+    ) -> None:
+        """Ensure a `UUID` or `JSON` column gives the local verdict, for values and keys.
+
+        DuckDB hands both to Polars as text, so pushdown compares them as
+        text, and DuckDB takes a collation only on a `VARCHAR`.
+        """
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            f"CREATE TABLE legacy ({columns})",
+            f"CREATE TABLE modern ({columns})",
+            f"INSERT INTO legacy VALUES {legacy}",
+            f"INSERT INTO modern VALUES {modern}",
+        )
+        config = DiffConfig(primary_keys=["id"])
+
+        pushdown = DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+        local = DiffEngine.run_from_configs(config, *_sides(database, pushdown=False))
+
+        assert pushdown.summary.model_dump() == local.summary.model_dump()
+        assert {key: getattr(pushdown.summary, key) for key in expected} == expected
+
+    @pytest.mark.parametrize(
+        ("rule", "is_match"),
+        [
+            pytest.param({"regex_replace": {"[12]$": ""}}, True, id="a-regex"),
+            pytest.param({"whitespace_mode": "both"}, False, id="a-trim"),
+            pytest.param({"case_insensitive": True}, False, id="a-case-fold"),
+        ],
+    )
+    def test_it_applies_a_text_rule_to_a_uuid(
+        self, tmp_path: Path, rule: dict[str, Any], is_match: bool
+    ) -> None:
+        """Ensure a rule that reads text reads a `UUID` column as a local run does.
+
+        DuckDB's `TRIM`, `LOWER`, and `regexp_replace` take a `VARCHAR` and
+        refuse a `UUID`.
+        """
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            "CREATE TABLE legacy (id INTEGER, v UUID)",
+            "CREATE TABLE modern (id INTEGER, v UUID)",
+            "INSERT INTO legacy VALUES (1, '00000000-0000-0000-0000-000000000001')",
+            "INSERT INTO modern VALUES (1, '00000000-0000-0000-0000-000000000002')",
+        )
+        config = DiffConfig(primary_keys=["id"], rules=[DiffRule(column_names=["v"], **rule)])
+
+        pushdown = DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+        local = DiffEngine.run_from_configs(config, *_sides(database, pushdown=False))
+
+        assert pushdown.summary.model_dump() == local.summary.model_dump()
+        assert pushdown.summary.is_match is is_match
+
+    @pytest.mark.parametrize(
+        ("rule", "match"),
+        [
+            pytest.param(
+                {"cast_to": "String"},
+                "cast_to='String' on Time, which pushdown cannot convert as a local run does",
+                id="cast-to-text",
+            ),
+            pytest.param(
+                {"pad_zeros": 3},
+                "sets pad_zeros, which writes Time as text, and a database writes it another way",
+                id="padded",
+            ),
+        ],
+    )
+    def test_it_refuses_to_write_a_time_of_day_as_text(
+        self, tmp_path: Path, rule: dict[str, Any], match: str
+    ) -> None:
+        """Ensure pushdown stops where DuckDB and Polars write one value as two texts.
+
+        Polars writes `10:00:00.5` without its fraction, so a local run
+        matches it with `10:00:00.7`, which DuckDB tells apart.
+        """
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            "CREATE TABLE legacy AS SELECT 1 AS id, TIME '10:00:00.5' AS at",
+            "CREATE TABLE modern AS SELECT 1 AS id, TIME '10:00:00.7' AS at",
+        )
+        config = DiffConfig(primary_keys=["id"], rules=[DiffRule(column_names=["at"], **rule)])
+
+        local = DiffEngine.run_from_configs(config, *_sides(database, pushdown=False))
+        with pytest.raises(ConfigError, match=match):
+            DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+
+        assert local.summary.is_match is True
+
+    @pytest.mark.parametrize(
+        ("columns", "config", "named"),
+        [
+            pytest.param(
+                ('id INT, "order date" INT', 'id INT, "order date" INT'),
+                DiffConfig(primary_keys=["id"]),
+                "column 'order date' of the source and the target",
+                id="a-column-no-rule-names",
+            ),
+            pytest.param(
+                ('"Customer ID" INT, v INT', '"Customer ID" INT, v INT'),
+                DiffConfig(primary_keys=["Customer ID"]),
+                "primary key 'Customer ID' of the source and the target",
+                id="a-primary-key",
+            ),
+            pytest.param(
+                ('id INT, "order date" INT', "id INT, order_date INT"),
+                DiffConfig(
+                    primary_keys=["id"],
+                    rules=[DiffRule(column_names=["order date"], rename_to="order_date")],
+                ),
+                "column 'order date' of the source",
+                id="a-source-column-renamed-to-a-plain-name",
+            ),
+            pytest.param(
+                ("id INT, order_date INT", 'id INT, "order date" INT'),
+                DiffConfig(
+                    primary_keys=["id"],
+                    rules=[DiffRule(column_names=["order_date"], rename_to="order date")],
+                ),
+                "column 'order date' of the target",
+                id="a-target-column",
+            ),
+            pytest.param(
+                ('id INT, "order date" INT, "été" INT', 'id INT, "order date" INT, "été" INT'),
+                DiffConfig(primary_keys=["id"]),
+                "column 'order date' of the source and the target, and column 'été' of the "
+                "source and the target",
+                id="every-such-column",
+            ),
+        ],
+    )
+    def test_a_column_name_sql_cannot_hold_is_named_with_what_to_do(
+        self, tmp_path: Path, columns: tuple[str, str], config: DiffConfig, named: str
+    ) -> None:
+        """Ensure the error for a name with a space says which column, which side, and the fix.
+
+        Pushdown writes a name into SQL only when it is letters, digits, and
+        underscores. The error once read `SQL identifier is not a valid
+        unquoted identifier.`, with no column and nothing to do about it.
+        """
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            f"CREATE TABLE legacy ({columns[0]})",
+            f"CREATE TABLE modern ({columns[1]})",
+        )
+
+        local = DiffEngine.run_from_configs(config, *_sides(database, pushdown=False))
+        with pytest.raises(ConnectorError) as stopped:
+            DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+
+        assert local.summary.is_match is True
+        assert str(stopped.value).startswith(f"Pushdown cannot write {named} into SQL: ")
+        assert str(stopped.value).endswith(
+            "Leave a column out with ignore: true, compare a view that renames it, or compare "
+            "locally (pushdown: false). A primary key cannot be left out."
+        )
+
+    @pytest.mark.parametrize(
+        ("columns", "rules"),
+        [
+            pytest.param(
+                ('id INT, "order date" INT', 'id INT, "order date" INT'),
+                [DiffRule(column_names=["order date"], ignore=True)],
+                id="an-ignored-column",
+            ),
+            pytest.param(('id INT, "x y" INT', "id INT, v INT"), [], id="a-column-of-one-side"),
+        ],
+    )
+    def test_a_column_pushdown_never_names_can_hold_any_name(
+        self, tmp_path: Path, columns: tuple[str, str], rules: list[DiffRule]
+    ) -> None:
+        """Ensure only a column a statement names is held to the plain names."""
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            f"CREATE TABLE legacy ({columns[0]})",
+            f"CREATE TABLE modern ({columns[1]})",
+        )
+        config = DiffConfig(primary_keys=["id"], rules=rules)
+
+        pushdown = DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+
+        assert pushdown.summary.is_match is True
+
+    def test_pushdown_compares_a_hugeint_of_39_digits(self, tmp_path: Path) -> None:
+        """Pin the documented difference: only pushdown reads a `HUGEINT` past 38 digits.
+
+        DuckDB hands the column to Polars as a decimal of 38 digits, which
+        cannot hold the value, so a local read stops inside Polars.
+        """
+        largest = 2**127 - 1
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            f"CREATE TABLE legacy AS SELECT 1 AS id, {largest}::HUGEINT AS total "
+            f"UNION ALL SELECT 2, {largest}::HUGEINT",
+            f"CREATE TABLE modern AS SELECT 1 AS id, {largest}::HUGEINT AS total "
+            f"UNION ALL SELECT 2, {largest - 1}::HUGEINT",
+        )
+        config = DiffConfig(primary_keys=["id"])
+
+        pushdown = DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+
+        assert pushdown.summary.changed_count == 1
+        assert pushdown.summary.column_mismatches == {"total": 1}
+
+    def test_a_failed_statement_quotes_no_cell_and_no_sql(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Ensure a cell DuckDB quotes in its own error reaches neither the error nor a shared log.
+
+        The cast sits in a view, where no rule can count its values first.
+        DuckDB names the value and shows the line of the statement, and the
+        error passed both on to stderr and to the `--json` error.
+        """
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            "CREATE TABLE raw AS SELECT 1 AS id, 'cell-078-05-1120' AS ssn",
+            "CREATE VIEW legacy AS SELECT id, CAST(ssn AS BIGINT) AS ssn FROM raw",
+            "CREATE TABLE modern AS SELECT 1 AS id, 78051120 AS ssn",
+        )
+        config = DiffConfig(primary_keys=["id"])
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="veridelta"),
+            pytest.raises(ConnectorError) as stopped,
+        ):
+            DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+
+        message = str(stopped.value)
+        assert message.startswith("DuckDB ")
+        assert "so this error leaves it out" in message
+        assert "cell-078-05-1120" not in message
+        assert "SELECT" not in message
+        shared = [r.getMessage() for r in caplog.records if r.levelno > logging.DEBUG]
+        assert not any("cell-078-05-1120" in line or "SELECT" in line for line in shared)
+        debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+        assert any("Could not convert string 'cell-078-05-1120'" in line for line in debug)
+
+    def test_a_missing_table_still_reads_as_one(self, tmp_path: Path) -> None:
+        """Ensure the probe, which reads no row, says what DuckDB said without its SQL."""
+        database = _duckdb(tmp_path / "warehouse.duckdb", "CREATE TABLE modern AS SELECT 1 AS id")
+
+        with pytest.raises(ConnectorError) as stopped:
+            DiffEngine.run_from_configs(
+                DiffConfig(primary_keys=["id"]), *_sides(database, pushdown=True)
+            )
+
+        message = str(stopped.value)
+        assert "Table with name legacy does not exist" in message
+        assert "LINE 1" not in message
+        assert "SELECT" not in message
+
+    def test_it_counts_repeated_keys_exactly_under_a_column_collation(self, tmp_path: Path) -> None:
+        """Ensure the keys `A` and `a` in one `NOCASE` column are two keys, as locally."""
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            "CREATE TABLE legacy (id VARCHAR COLLATE NOCASE, v INTEGER)",
+            "CREATE TABLE modern (id VARCHAR COLLATE NOCASE, v INTEGER)",
+            "INSERT INTO legacy VALUES ('A', 1), ('a', 2)",
+            "INSERT INTO modern VALUES ('A', 1), ('a', 3)",
+        )
+        config = DiffConfig(primary_keys=["id"])
+
+        pushdown = DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+        local = DiffEngine.run_from_configs(config, *_sides(database, pushdown=False))
+
+        assert pushdown.summary.model_dump() == local.summary.model_dump()
+        assert pushdown.summary.changed_count == 1
+
     @pytest.mark.parametrize("pushdown", [True, False], ids=["pushdown", "local"])
     def test_it_carries_the_run_record_on_either_engine(
         self, tmp_path: Path, pushdown: bool
@@ -1022,7 +1391,7 @@ class TestDuckDBFilesBesideTheDatabase:
 
     @pytest.mark.usefixtures("_little_memory")
     def test_it_spills_nowhere_when_sandboxed_where_duckdbs_folders_do_not_hold(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         """Ensure a sandboxed query that would spill fails, and leaves no file in the roots.
 
@@ -1034,10 +1403,13 @@ class TestDuckDBFilesBesideTheDatabase:
 
         with (
             sandboxed([tmp_path]),
-            pytest.raises(ConnectorError, match="File system LocalFileSystem has been disabled"),
+            caplog.at_level(logging.DEBUG, logger="veridelta.connectors"),
+            pytest.raises(ConnectorError, match=r"DuckDB mismatch statement on .* failed"),
         ):
             _spilled(database)
 
+        # The error of a statement that reads rows leaves out what DuckDB said; the log has it.
+        assert "File system LocalFileSystem has been disabled" in caplog.text
         assert sorted(path.name for path in tmp_path.iterdir()) == ["w.duckdb"]
 
 

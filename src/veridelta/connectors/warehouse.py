@@ -26,6 +26,7 @@ from veridelta.connectors.base import (
     PushdownSession,
     mask_secrets,
     optional_module,
+    statement_failure,
 )
 from veridelta.connectors.sql import SQLDialect, SQLPushdownCompiler
 from veridelta.exceptions import ConnectorError, missing_extra
@@ -86,14 +87,14 @@ def _run_arrow_query(
         raise
     except Exception as exc:
         # The statement itself stays out of the log: it can embed value_map
-        # and null_values literals. The raised error carries the driver text.
+        # and null_values literals.
         logger.warning(
             "%s %s statement failed after %.3fs",
             backend,
             query_type,
             time.perf_counter() - started,
         )
-        raise ConnectorError(f"Warehouse statement failed: {exc}", quotes_data=True) from exc
+        raise statement_failure(f"{backend} {query_type} statement", query_type, str(exc)) from exc
     else:
         logger.info(
             "%s %s statement completed in %.3fs",
@@ -120,7 +121,7 @@ def _run_bigquery_query(client: Any, statement: str, job_config: Any, *, query_t
         logger.warning(
             "BigQuery %s statement failed after %.3fs", query_type, time.perf_counter() - started
         )
-        raise ConnectorError(f"Warehouse statement failed: {exc}", quotes_data=True) from exc
+        raise statement_failure(f"BigQuery {query_type} statement", query_type, str(exc)) from exc
     logger.info(
         "BigQuery %s statement completed in %.3fs", query_type, time.perf_counter() - started
     )

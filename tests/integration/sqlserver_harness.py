@@ -57,7 +57,9 @@ if TYPE_CHECKING:
 URI_VARIABLE = "VERIDELTA_MSSQL_URI"
 """Environment variable naming the server the SQL Server backend loads tables into."""
 
-REFUSED_RULES = frozenset({"datetime_format", "max_levenshtein_distance", "regex_replace"})
+REFUSED_RULES = frozenset(
+    {"cast_to", "datetime_format", "max_levenshtein_distance", "regex_replace"}
+)
 """Rule fields SQL Server pushdown refuses with a `ConfigError` before any query."""
 
 TEXT_COLLATION = "Latin1_General_100_CI_AI"

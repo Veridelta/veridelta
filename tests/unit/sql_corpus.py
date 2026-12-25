@@ -28,6 +28,7 @@ from veridelta._pushdown import (
     compile_pushdown,
     plan_pushdown,
     type_drift_columns,
+    unparsed_statements,
     wide_integer_columns,
 )
 from veridelta._value_maps import collect_value_map_proposals
@@ -57,6 +58,7 @@ TABLES: Final = ("shop.orders_v1", "shop.orders_v2")
 
 STATEMENTS: Final[dict[str, str]] = {
     "compile_schema_probe_query": "probe",
+    "compile_unparsed_query": "unparsed",
     "compile_duplicate_key_query": "duplicates",
     "compile_count_query": "count",
     "compile_query": "changed",
@@ -174,7 +176,7 @@ def _regex_plain() -> Case:
         primary_keys=["id"],
         rules=[
             DiffRule(column_names=["sku"], regex_replace={"-": "", "[^A-Za-z0-9]": ""}),
-            DiffRule(column_names=["phone"], regex_replace={"\\(|\\)": "", "\\s+": " "}),
+            DiffRule(column_names=["phone"], regex_replace={"\\(|\\)": "", "[ \\t]+": " "}),
         ],
     )
     return Case("regex_plain", diff, source, target)
@@ -200,6 +202,7 @@ def _casts() -> Case:
             "id": pl.Int64(),
             "zip": pl.Int64(),
             "rounded": pl.Float64(),
+            "whole": pl.Decimal(12, 2),
             "ratio": pl.Int64(),
             "label": pl.Int64(),
             "flag": pl.Int64(),
@@ -212,6 +215,7 @@ def _casts() -> Case:
             "id": pl.Int64(),
             "zip": pl.String(),
             "rounded": pl.Int64(),
+            "whole": pl.Int64(),
             "ratio": pl.Float64(),
             "label": pl.String(),
             "flag": pl.Boolean(),
@@ -224,6 +228,7 @@ def _casts() -> Case:
         rules=[
             DiffRule(column_names=["zip"], pad_zeros=5),
             DiffRule(column_names=["rounded"], cast_to="Int64"),
+            DiffRule(column_names=["whole"], cast_to="Int64"),
             DiffRule(column_names=["ratio"], cast_to="Float64"),
             DiffRule(column_names=["label"], cast_to="String"),
             DiffRule(column_names=["flag"], cast_to="Boolean"),
@@ -268,6 +273,39 @@ def _type_drift() -> Case:
         ],
     )
     return Case("type_drift", diff, source, target)
+
+
+def _mixed_numbers() -> Case:
+    """An integer against a float: compared as integers, as stored, and under a tolerance."""
+    source = pl.Schema(
+        {
+            "id": pl.Int64(),
+            "units": pl.Int64(),
+            "seen": pl.Float32(),
+            "small": pl.Int32(),
+            "paid": pl.Int64(),
+            "kept": pl.Int64(),
+        }
+    )
+    target = pl.Schema(
+        {
+            "id": pl.Int64(),
+            "units": pl.Float64(),
+            "seen": pl.Int32(),
+            "small": pl.Float64(),
+            "paid": pl.Float64(),
+            "kept": pl.Float64(),
+        }
+    )
+    diff = DiffConfig(
+        primary_keys=["id"],
+        pushdown_sample_rows=3,
+        rules=[
+            DiffRule(column_names=["paid"], absolute_tolerance=0.5),
+            DiffRule(column_names=["kept"], treat_null_as_equal=False),
+        ],
+    )
+    return Case("mixed_numbers", diff, source, target, flags=({"id": 7},))
 
 
 def _edit_distance() -> Case:
@@ -336,14 +374,54 @@ def _jaro_winkler() -> Case:
     return Case("jaro_winkler", diff, source, target)
 
 
+def _text_casts() -> Case:
+    """Text cast to each type a run tests it against, and a float cast past an integer."""
+    source = pl.Schema(
+        {
+            "id": pl.Int64(),
+            "units": pl.String(),
+            "ratio": pl.String(),
+            "day": pl.String(),
+            "stamp": pl.String(),
+            "padded": pl.Int64(),
+            "wide": pl.Decimal(38, 2),
+        }
+    )
+    target = pl.Schema(
+        {
+            "id": pl.Int64(),
+            "units": pl.Int64(),
+            "ratio": pl.Float64(),
+            "day": pl.Date(),
+            "stamp": pl.Datetime(),
+            "padded": pl.String(),
+            "wide": pl.Int64(),
+        }
+    )
+    diff = DiffConfig(
+        primary_keys=["id"],
+        rules=[
+            DiffRule(column_names=["units"], cast_to="Int64", null_values=["N/A"]),
+            DiffRule(column_names=["ratio"], cast_to="Float64"),
+            DiffRule(column_names=["day"], cast_to="Date"),
+            DiffRule(column_names=["stamp"], cast_to="Datetime"),
+            DiffRule(column_names=["padded"], pad_zeros=5, cast_to="Int64"),
+            DiffRule(column_names=["wide"], cast_to="Int64"),
+        ],
+    )
+    return Case("text_casts", diff, source, target)
+
+
 CASES: Final[tuple[Case, ...]] = (
     _tolerances(),
     _text_rules(),
     _regex_plain(),
     _regex_groups(),
     _casts(),
+    _text_casts(),
     _datetime_formats(),
     _type_drift(),
+    _mixed_numbers(),
     _edit_distance(),
     _renamed(),
     _baseline_keys(),
@@ -421,7 +499,18 @@ def _run_statements(case: Case, session: _ProbeSession) -> list[str]:
     try:
         compiled = compile_pushdown(session.compiler, TABLES, case.diff, plan)
     except (ConfigError, ConnectorError) as exc:
-        return [*lines, *_refused("compile", exc)]
+        return [*lines, *_unparsed_refusal(case, session), *_refused("compile", exc)]
+    for side, query in zip(("source", "target"), compiled.unparsed, strict=True):
+        if query is not None:
+            columns = json.dumps(query.columns, ensure_ascii=False)
+            casts = json.dumps(query.casts, ensure_ascii=False)
+            lines += [
+                f"-- statement: unparsed {side}",
+                f"-- columns: {escape(columns)}",
+                *([f"-- casts: {escape(casts)}"] if query.casts else []),
+                escape(query.statement),
+                "",
+            ]
     for side, sql in zip(("source", "target"), compiled.duplicates, strict=True):
         lines += _statement(f"duplicates {side}", sql)
     for side, sql in zip(("source", "target"), compiled.counts, strict=True):
@@ -437,6 +526,18 @@ def _run_statements(case: Case, session: _ProbeSession) -> list[str]:
         source_types, target_types, key_rules, rules = plan
         lines += _flags(case, session.compiler, (source_types, target_types), key_rules, rules)
     return lines
+
+
+def _unparsed_refusal(case: Case, session: _ProbeSession) -> list[str]:
+    """Render the refusal of the unparsed-value count, where that is what stops the compile."""
+    source_types, target_types, key_rules, rules = plan_pushdown(session, *TABLES, case.diff)
+    try:
+        unparsed_statements(
+            session.compiler, case.diff, key_rules, rules, TABLES, (source_types, target_types)
+        )
+    except (ConfigError, ConnectorError) as exc:
+        return _refused("unparsed", exc)
+    return []
 
 
 def _flags(

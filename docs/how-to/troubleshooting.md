@@ -71,11 +71,23 @@ Pushdown refuses the same keys with the same message, an integer key against a f
 
 One systematic difference is the usual cause: rounding, case, padding, a placeholder for NULL, or a code for each value. `veridelta suggest` and `veridelta crosswalk` find these, with the evidence for each rule they propose. [From drift to rules](from-drift-to-rules.ipynb) walks through both.
 
-A column stored as two types compares as [Column types](../configuration.md#column-types) says: two numbers by value, and any other pair by casting the target to the source type.
+A column stored as two types compares as [Column types](../configuration.md#column-types) says: two numbers by exact value, and any other pair by converting the target to the source type, where a value matches only when it converts back to itself.
 
-## Timestamps differ by whole hours
+## A value does not fit a date format
 
-When one side stores a time zone and the other does not, the side without one is read as UTC. A `09:00` without a zone matches `09:00` UTC, and differs from `09:00` in New York, which is `14:00` UTC.
+```text
+Column 'placed_at' sets datetime_format='%d/%m/%Y', but 3 values do not fit it in the source dataset. Correct the format, or map such values to null with null_values.
+```
+
+A `datetime_format` reads every value of the column that is not NULL, and stops on one it does not fit. Read as NULL, such values would match each other, and a format that swaps the day and the month would pass the column. The error counts the values and quotes none, so look at the column in the dataset it names.
+
+Where the format is wrong, correct it. Where the column holds a placeholder such as `N/A` beside its dates, list the placeholder in the rule's `null_values`, which compares it as null. Values in two formats need one format in the data, or a `regex_replace` that rewrites one form into the other before the parse.
+
+## Only one side of a timestamp carries a timezone
+
+When one side stores a time zone and the other does not, the run stops with a `ConfigError` that names the column and both types. Veridelta assumes no zone for the side without one, since a wrong guess shifts every value by whole hours.
+
+If the side without a zone holds UTC, give the column a `cast_to: Datetime`. It reads the zoned side in UTC and drops the zone, so a `09:00` without a zone matches `09:00` UTC, and differs from `09:00` in New York, which is `14:00` UTC.
 
 If the side without a zone holds local time, export it with its zone. Where it is text, parse it with a `datetime_format` that reads the offset, such as `%Y-%m-%dT%H:%M:%S%z`. A `timezone` rule converts zoned timestamps only, and refuses a column without a zone; see [Dates and timezones](../rules.md#dates-and-timezones).
 
@@ -171,6 +183,20 @@ warning: Neither side has a column named 'vv', so the rules that name it do noth
 
 `veridelta validate --schemas` warns about a rule that names a column neither side has. Without `--schemas`, it reads no columns, so it cannot tell. With `normalize_column_names`, write the names in lower case.
 
+```text
+warning: rules[0] sets absolute_tolerance on 'placed_at', which holds Date in the source and Date in the target, so the setting does nothing there. It loosens only a column whose source holds numbers, or one that cast_to turns into numbers.
+```
+
+`validate --schemas` also warns about a setting the column's types skip, where the rule names the column. A tolerance applies to numbers, and `case_insensitive`, `whitespace_mode`, `regex_replace`, and `value_map` to text. Remove the setting, or give the column the `cast_to` the warning names.
+
+```text
+warning: rules[2] names 'amount', which rules[0] governs, so its settings do nothing for that column. One rule governs each column: merge the two.
+```
+
+`validate` warns about a second rule for one column, with or without `--schemas`. The first rule that names the column governs it, so move the settings of the other into it.
+
+`veridelta run` prints both warnings on stderr, as lines that start with `WARNING veridelta.engine:`.
+
 ## Pushdown refuses a column of two types
 
-A comparison inside a database refuses a column whose two sides hold two types, unless both are numeric, since the database would convert one side by its own rules. Give the column a `cast_to`, or set `strict_types`; [Upgrading](../upgrading.md#0330) shows both.
+A comparison inside a database refuses a column whose two sides hold two types, unless both are numeric, since the database would convert one side by its own rules. Give the column a `cast_to`, or set `strict_types`; [Upgrading](../upgrading.md#0330) shows both. It refuses a decimal against a float too, unless the column has a tolerance; see [Differences from a local run](../pushdown.md#differences-from-a-local-run).

@@ -95,6 +95,14 @@ A line names its source by host, account, project, database, or table, and masks
 
 When a read or a statement fails, a warning names it and how long it ran, and the error follows. `--verbose` changes nothing else: stdout keeps the report or the JSON, and `--quiet` still drops the progress messages.
 
+`veridelta run` prints two warnings without the flag: a rule that names a column another rule governs, and a setting the column's types skip. Each names rules, columns, and types, and no value:
+
+```text
+WARNING veridelta.engine: rules[1] names 'status', which rules[0] governs, so its settings do nothing for that column. One rule governs each column: merge the two.
+```
+
+`--quiet` and `--json` keep them, on stderr. `veridelta validate` reports the same two as findings. `suggest`, `crosswalk`, and `mcp` print them only with `--verbose`.
+
 ## Text from the data
 
 A column name, a key value, or an error can carry text from the data, and a terminal or a CI runner acts on some of it. A line break can start a line of its own, and an escape sequence can recolor or hide the output. GitHub Actions runs a line that opens with `::` as a command, and reads `##[` as one anywhere in a line.
@@ -134,6 +142,8 @@ By default, `validate` connects to nothing. It checks that:
 - a database `table` uses a URI scheme Veridelta can quote;
 - each `regex_replace` pattern compiles in Polars, whose regular expressions have no look-around and no backreferences, unlike Python's `re`.
 
+It warns about a rule that names a column another rule governs. [One rule governs each column](rules.md#selecting-columns), so the settings of the other do nothing for that column. A rule that only renames the column draws no warning.
+
 On a pair compared in place, such as two warehouse tables, it also warns about settings the backend refuses only for some stored names or types:
 
 - `normalize_column_names`;
@@ -150,6 +160,9 @@ With `--schemas`, `validate` also connects and checks the rules against each sid
 - A database `table` is read as a run reads it, with `WHERE 1 = 0` added, so no row is fetched. SQLite reports a `NUMERIC` column as text in that probe, although a full read returns numbers. A `query` is not run. If either side reads one, the rules are checked against neither side, and a warning names each `query` side.
 - A pair compared in place runs the column probes a run starts with, then compiles every comparison statement without running it. That settles each warning above one way or the other.
 - A name in a rule's `column_names` that neither side has, after `normalize_column_names` when it is on, is a warning. Such a rule does nothing. That is safe, since it only fails to forgive, but a misspelled name would otherwise go unnoticed.
+- A setting that the column's types skip is a warning, where the rule names the column. A tolerance on a column of dates or of text, `case_insensitive` on a column of numbers, and a `datetime_format` on a column both sides store as dates are such settings. A rule with a `pattern` draws none, since it is written for columns of several types, as a global default is.
+
+A run returns no findings, so `veridelta run` prints these two warnings, about a rule and about a setting it skips, on stderr as log lines, with no flag; see [Logging](#logging).
 
 Errors print to stdout as `error:` lines and warnings as `warning:` lines. With `--json`, they print as one object with `config`, `valid`, `errors`, `warnings`, and `findings`. Each finding carries its `severity`, its `message`, and its `locations` in the file. A location is a `path` of keys and indexes from the root, such as `["rules", 0, "regex_replace"]`, or the `line` and `column` of a parse error, both counted from 1. Each location has the message for that place. A problem the text does not place, such as a missing block, has no location. The verdict goes to stderr.
 
@@ -262,7 +275,7 @@ A column with text on one side and dates or timestamps on the other gets `dateti
 
 A column of any type gets `null_values` when a common spelling of NULL stands on one side where the other side is NULL. The spellings are an empty string, `N/A`, `NA`, `#N/A`, `NULL`, `(null)`, `<null>`, `None`, `nil`, `NaN`, `-`, `--`, and `?`, in any case, and the numbers -1, -9, -99, -999, -9999, and -99999. A suggested sentinel joins the sentinels the column already has, from its rule or from `default_null_values`. A real value beside NULL, such as a city, is a change, and `false` is never suggested, since it is usually a real value.
 
-Then the comparison runs again with the rule. The evidence counts the rows it makes match, of the rows that differ in that column, and gives up to three example keys. For a tolerance, it also gives the largest gap. A row with a NULL on one side is explained only by a null sentinel. A rule that would make a row that matches today differ is not suggested, such as case folding ahead of a `value_map` whose keys are capitals.
+Then the comparison runs again with the rule. The evidence counts the rows it makes match, of the rows that differ in that column, and gives up to three example keys. For a tolerance, it also gives the largest gap. A row with a NULL on one side is explained only by a null sentinel. A rule that would make a row that matches today differ is not suggested, such as case folding ahead of a `value_map` whose keys are capitals. Neither is a rule that would stop the run, such as a date format that some value does not fit.
 
 Each printed rule names its column alone. When a rule governs the column today, such as one that matches it by `pattern`, the suggestion keeps that rule's settings, and a note says to put it first in `rules`, where it wins over the other. In Python, `DiffEngine.suggest_rules()` returns the suggestions as `RuleSuggestion` models.
 

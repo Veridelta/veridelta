@@ -88,10 +88,19 @@ A looser mode still needs something to compare. When a column is on one side onl
 
 With `strict_types: false`, a column stored as different types on the two sides is still compared:
 
-- Two numeric types compare by value. An integer `10` and a float `10.7` differ, and a `Float32` `0.1` differs slightly from a `Float64` `0.1`. Add a tolerance to forgive precision gaps.
-- Any other pair casts the target to the source type: the text `"10"` matches the integer `10`.
+- Two numeric types compare by exact value. An integer `10` and a float `10.7` differ, and a `Float32` `0.1` differs slightly from a `Float64` `0.1`. An integer matches a float only when the float holds that exact number: `9007199254740993` differs from the float `9007199254740992.0`, which is the nearest number a float holds. Add a tolerance to forgive precision gaps.
+- A decimal matches a float when each writes as text the other reads back as itself. A float writes with the fewest digits that tell it from its neighbors, so the decimal `1.10` matches the float `1.1` at any scale, `decimal(38,18)` included. The decimal `0.1234567890123456789012` holds more digits than a float writes, so it matches no float.
+- Any other pair converts the target to the source type, and a target value matches only when it converts back to itself. The text `"10"` matches the integer `10`. The text `"007"` and the text `"n/a"` match no integer, and `"n/a"` does not match a NULL either. A timestamp matches a date only at midnight. The text `"-0.0"` matches the float `-0.0` and differs from `0.0`.
+- Text matches a timestamp with no timezone when it is the timestamp in ISO 8601 form, such as `2026-01-05T10:30:00` or `2026-01-05 10:30:00.500`. A `T` or a space parts the date from the time, as Polars, pandas, and a database write one, and the zeros that end a fraction do not count. Text in any other form, such as `05/01/2026 10:30`, differs on every row: give the column a `datetime_format`. Text never matches a timestamp that carries a timezone.
+- Text matches bytes that are its UTF-8 encoding, and no other bytes.
+- A pair of types with no conversion between them, such as a time of day against a timestamp, or a column with no type against any other, fails every row that holds a value.
+- A timestamp with a timezone against one without, or against a date, raises `ConfigError` before any row is compared. Veridelta assumes no zone for the side that has none. Store both sides with a timezone, or give the column a `cast_to: Datetime`, which reads a zoned timestamp in UTC. The same holds inside a list, an array, or a struct, where no `cast_to` applies.
 
-Pushdown compares two different types only when both are numeric, and refuses any other pair; see [Differences from a local run](pushdown.md#differences-from-a-local-run).
+A tolerance and a similarity limit follow the source's type. `absolute_tolerance: 1` forgives the integer `10` against the text `"11"`, and does nothing for the text `"10"` against the integer `11`, where `validate --schemas` warns that the setting is skipped. Give such a column a `cast_to`, so both sides hold the type the setting reads.
+
+Two NULLs still match under `treat_null_as_equal`, whatever the two types.
+
+Pushdown compares two different types only when both are numeric, and refuses any other pair. It also refuses a decimal against a float with no tolerance; see [Differences from a local run](pushdown.md#differences-from-a-local-run).
 
 With `strict_types: true`, a column whose two sides hold different types after normalization fails every row. A `cast_to` or `datetime_format` that brings both sides to one type keeps such a column comparable. Under `treat_null_as_equal`, two NULLs still match.
 

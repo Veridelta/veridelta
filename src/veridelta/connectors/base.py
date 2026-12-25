@@ -18,7 +18,7 @@ from typing import ClassVar, Final, Literal, Self
 import polars as pl
 
 from veridelta.connectors.sql import SQLPushdownCompiler
-from veridelta.exceptions import ConnectorError
+from veridelta.exceptions import ConnectorError, is_panic
 from veridelta.models import redacted_location
 
 logger = logging.getLogger(__name__)
@@ -242,6 +242,7 @@ PushdownQueryType = Literal[
     "missing",
     "count",
     "duplicates",
+    "unparsed",
     "columns",
     "flags",
     "schema",
@@ -250,8 +251,67 @@ PushdownQueryType = Literal[
     "samples",
 ]
 """Warehouse pushdown round-trip: comparison rows, tallies, totals, key checks,
-probes, value map evidence, a check of the server's settings, or a sample of
-changed rows with their values."""
+a count of the values a `datetime_format` does not fit, probes, value map
+evidence, a check of the server's settings, or a sample of changed rows with
+their values."""
+
+
+_PANIC_ADVICE: Final = (
+    "ConnectorX stops this way on a column type it cannot read, such as a Postgres interval "
+    "or money column. Read the table through a query or a view that leaves the column out or "
+    "casts it to text."
+)
+
+
+def driver_said(exc: BaseException) -> str:
+    """Return a driver's message, with what to do about it when the driver panicked.
+
+    Args:
+        exc (BaseException): An error ConnectorX raised.
+
+    Returns:
+        str: The message, which the caller masks.
+    """
+    return f"{exc}. {_PANIC_ADVICE}" if is_panic(exc) else str(exc)
+
+
+_STATEMENTS_OF_NO_ROW: Final = frozenset({"schema", "settings"})
+"""The pushdown statements that read no row: a zero-row probe and a check of the server."""
+
+_SQL_CONTEXT: Final = re.compile(r"\n+LINE \d+:.*", re.DOTALL)
+"""The line of the statement DuckDB shows below its message, from its `LINE n:` on."""
+
+
+def statement_failure(subject: str, query_type: str, said: str) -> ConnectorError:
+    """Build the error for a pushdown statement the database refused.
+
+    A probe or a server check reads no row, so what the database said holds
+    no value from the data: it says that a login, a database, or a table
+    failed, and the error passes it on without the line of SQL below it.
+    Every other statement reads rows, and the database can quote a cell or
+    part of the statement in what it says. A local run names a column, a side,
+    and a count, and never a value, so that error leaves the database's text
+    out and this module's logger records it at DEBUG.
+
+    Args:
+        subject (str): The statement and where it ran, such as `DuckDB mismatch
+            statement on 'sales.duckdb'`.
+        query_type (str): Which round-trip failed.
+        said (str): The database's own message, with every secret masked.
+
+    Returns:
+        ConnectorError: The error to raise.
+    """
+    if query_type in _STATEMENTS_OF_NO_ROW:
+        return ConnectorError(
+            f"{subject} failed: {_SQL_CONTEXT.sub('', said).strip()}", quotes_data=True
+        )
+    logger.debug("%s failed, and the database said: %s", subject, said)
+    return ConnectorError(
+        f"{subject} failed. The database's own message can quote a value from the data or "
+        "part of the statement, so this error leaves it out. The 'veridelta.connectors' "
+        "logger records it at DEBUG."
+    )
 
 
 class VerideltaConnector(ABC):
@@ -379,7 +439,8 @@ class PushdownSession(VerideltaConnector):
             statement (str): Compiler-produced SQL. Never user text.
             query_type (PushdownQueryType): Which round-trip the SQL represents
                 (`mismatch`, `added`, `missing`, `count`, `duplicates`,
-                `columns`, `schema`, `value_maps`, `settings`, or `samples`).
+                `unparsed`, `columns`, `flags`, `schema`, `value_maps`,
+                `settings`, or `samples`).
 
         Returns:
             pl.LazyFrame: Unevaluated result graph. Must not be collected here.

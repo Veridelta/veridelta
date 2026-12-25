@@ -9,7 +9,7 @@ this module sits below the other private modules and imports none of them.
 
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Final, NamedTuple, TypedDict, TypeGuard
 
 import polars as pl
@@ -58,6 +58,20 @@ def unusable_sentinel_error(
     )
 
 
+def unparsed_values_error(column: str, fmt: str, side: str, count: int) -> DataIntegrityError:
+    """Build the error for a `datetime_format` that meets values it does not fit.
+
+    Such a value read as NULL would match every other one, so a format with a
+    typo would pass a whole column. Like `unconverted_values_error`, this one
+    counts the values and quotes none.
+    """
+    counted = "1 value does" if count == 1 else f"{count} values do"
+    return DataIntegrityError(
+        f"Column '{column}' sets datetime_format='{fmt}', but {counted} not fit it in the "
+        f"{side} dataset. Correct the format, or map such values to null with null_values."
+    )
+
+
 def duplicate_keys_error(keys: list[str], side: str, count: int) -> DataIntegrityError:
     """Build the error for primary keys that repeat within one dataset."""
     return DataIntegrityError(
@@ -77,6 +91,15 @@ def unconverted_values_error(column: str, target: str, side: str, count: int) ->
         f"Column '{column}' sets cast_to='{target}', but {counted} not convert to it in "
         f"the {side} dataset. Map such values to null with null_values, or convert the "
         "column where it is read."
+    )
+
+
+def uncastable_error(column: str, target: str, dtype: pl.DataType) -> ConfigError:
+    """Build the error for a `cast_to` that no value of the column's type can take."""
+    return ConfigError(
+        f"Column '{column}' sets cast_to='{target}', but holds {dtype}, which "
+        f"cannot be cast to {target}. Convert it where it is read, such as in "
+        "a database query."
     )
 
 
@@ -119,6 +142,61 @@ def reject_unzoned_timezone(column: str, dtype: pl.DataType, zone: str) -> None:
         )
 
 
+def _carries_zone(dtype: object) -> bool:
+    """Whether a type is a timestamp that carries its timezone."""
+    return isinstance(dtype, pl.Datetime) and dtype.time_zone is not None
+
+
+def _guesses_zone(source: object, target: object) -> bool:
+    """Whether converting between two types reads a date or a naive timestamp as UTC.
+
+    A list, an array, or a struct converts its values one by one, so the pair
+    is read at every depth, and a struct by the fields both sides name. Polars
+    types a nested member as an instance or a bare class, and a schema holds
+    instances.
+    """
+    if isinstance(source, (pl.List, pl.Array)) and isinstance(target, (pl.List, pl.Array)):
+        return _guesses_zone(source.inner, target.inner)
+    if isinstance(source, pl.Struct) and isinstance(target, pl.Struct):
+        fields = {field.name: field.dtype for field in target.fields}
+        return any(
+            field.name in fields and _guesses_zone(field.dtype, fields[field.name])
+            for field in source.fields
+        )
+    if _carries_zone(source) == _carries_zone(target):
+        return False
+    return all(isinstance(dtype, (pl.Date, pl.Datetime)) for dtype in (source, target))
+
+
+def reject_zone_guess(column: str, source: pl.DataType, target: pl.DataType) -> None:
+    """Raise when one side's timestamps carry a timezone and the other side's carry none.
+
+    Converting between the two would read the side with no zone, a date or a
+    naive timestamp, as UTC, which `reject_unzoned_timezone` refuses to assume
+    for a `timezone` rule. The same holds for the values of a list, an array,
+    or a struct.
+
+    Raises:
+        ConfigError: If exactly one of the two types is a timestamp with a zone,
+            and the other is a date or a timestamp, at any depth.
+    """
+    if not _guesses_zone(source, target):
+        return
+    # `cast_to` names no nested type, so it resolves only a column of plain timestamps.
+    cast = (
+        "or give the column a rule with cast_to, such as cast_to: Datetime, which reads a "
+        "zoned timestamp in UTC, "
+        if isinstance(source, (pl.Date, pl.Datetime))
+        else ""
+    )
+    raise ConfigError(
+        f"Column '{column}' holds {source} in the source and {target} in the target, and "
+        "only one of them carries a timezone. Veridelta assumes no zone for the other "
+        f"side, since a wrong guess shifts every value. Store both sides with a timezone, {cast}"
+        "or set strict_types: true to report the column as type drift."
+    )
+
+
 def quoted_list(names: Sequence[str]) -> str:
     """Join names as `'a'`, `'a' and 'b'`, or `'a', 'b', and 'c'`."""
     quoted = [repr(name) for name in names]
@@ -148,16 +226,132 @@ def _rule_spellings(pairs: Mapping[str, str], column: str) -> tuple[str, ...]:
     return (column, source)
 
 
+def named_rule(rules: Sequence[DiffRule], column: str) -> tuple[int, DiffRule] | None:
+    """Resolve the rule that governs a column by naming it, with its place in the list."""
+    for name in _rule_spellings(rename_pairs(rules), column):
+        for index, rule in enumerate(rules):
+            if name in rule.column_names:
+                return index, rule
+    return None
+
+
 def match_rule(rules: Sequence[DiffRule], column: str) -> DiffRule | None:
     """Resolve the single rule governing a column, exact names before patterns."""
-    for name in _rule_spellings(rename_pairs(rules), column):
-        for rule in rules:
-            if name in rule.column_names:
-                return rule
+    named = named_rule(rules, column)
+    if named is not None:
+        return named[1]
     for rule in rules:
         if rule.pattern and re.match(rule.pattern, column):
             return rule
     return None
+
+
+RuleNote = tuple[tuple[str | int, ...], str]
+"""Where a rule, or a setting of one, sits in the configuration, and why a run skips it."""
+
+_NAMING_FIELDS: Final = frozenset({"column_names", "pattern", "rename_to"})
+"""The fields that say which column a rule is for, and set nothing on it."""
+
+
+def shadowed_rules(rules: Sequence[DiffRule]) -> list[RuleNote]:
+    """Describe each rule that names a column another rule governs.
+
+    One rule governs each column, so the settings of the other are skipped. A
+    rule that only renames sets nothing, and a pattern behind a rule that names
+    the column is the documented order, so neither is described.
+    """
+    pairs = rename_pairs(rules)
+    notes: list[RuleNote] = []
+    for index, rule in enumerate(rules):
+        if not rule.model_fields_set - _NAMING_FIELDS:
+            continue
+        for name in rule.column_names:
+            governing = named_rule(rules, pairs.get(name, name))
+            if governing is not None and governing[0] != index:
+                notes.append(
+                    (
+                        ("rules", index),
+                        f"rules[{index}] names '{name}', which rules[{governing[0]}] governs, "
+                        "so its settings do nothing for that column. One rule governs each "
+                        "column: merge the two.",
+                    )
+                )
+    return notes
+
+
+_CHANGES_TEXT: Final = "It changes text alone."
+_LOOSENS_NUMBERS: Final = (
+    "It loosens only a column whose source holds numbers, or one that cast_to turns into numbers."
+)
+_SCORES_TEXT: Final = (
+    "It scores only a column whose source holds text, or one that cast_to turns into text."
+)
+
+
+def skipped_settings(
+    diff: DiffConfig, columns: Iterable[tuple[str, pl.DataType, pl.DataType]]
+) -> list[RuleNote]:
+    """Describe each setting that a rule writes for a column whose types skip it.
+
+    Each column comes under the name both sides share once renamed, with the
+    type the source stores and the type the target stores. Only a rule that
+    names the column is read: a pattern, like a global default, is written for
+    columns of several types.
+    """
+    notes: list[RuleNote] = []
+    for column, source, target in columns:
+        named = named_rule(diff.rules, column)
+        if named is None or named[1].ignore:
+            continue
+        index, rule = named
+        text = isinstance(source, pl.String) or isinstance(target, pl.String)
+        # As `_build_match_expr` does, a tolerance and a similarity limit read the
+        # type the source holds after normalization.
+        compared = normalized_dtype(fold_rule_defaults(rule, diff), source) or source
+        loosened = compared.is_numeric()
+        scored = isinstance(compared, pl.String)
+        skipped = {
+            "regex_replace": (bool(rule.regex_replace) and not text, _CHANGES_TEXT),
+            "whitespace_mode": (
+                rule.whitespace_mode not in (None, "none") and not text,
+                _CHANGES_TEXT,
+            ),
+            "case_insensitive": (bool(rule.case_insensitive) and not text, _CHANGES_TEXT),
+            "value_map": (
+                bool(rule.value_map) and not isinstance(source, pl.String),
+                "It translates text in the source alone.",
+            ),
+            "datetime_format": (
+                bool(rule.datetime_format) and not text and rule.pad_zeros is None,
+                "It parses text alone.",
+            ),
+            "absolute_tolerance": (
+                bool(rule.absolute_tolerance) and not loosened,
+                _LOOSENS_NUMBERS,
+            ),
+            "relative_tolerance": (
+                bool(rule.relative_tolerance) and not loosened,
+                _LOOSENS_NUMBERS,
+            ),
+            "max_levenshtein_distance": (
+                rule.max_levenshtein_distance is not None and not scored,
+                _SCORES_TEXT,
+            ),
+            "min_jaro_winkler_similarity": (
+                rule.min_jaro_winkler_similarity is not None and not scored,
+                _SCORES_TEXT,
+            ),
+        }
+        notes.extend(
+            (
+                ("rules", index, setting),
+                f"rules[{index}] sets {setting} on '{column}', which holds {source} in the "
+                f"source and {target} in the target, so the setting does nothing there. {reason}",
+            )
+            for setting, (is_skipped, reason) in skipped.items()
+            if is_skipped
+        )
+    return notes
 
 
 def alignment_maps(
@@ -385,7 +579,7 @@ every Polars: before 2.0 the cast returned the dictionary codes, not the values.
 
 
 def cast_expr(
-    expr: pl.Expr, dtype: pl.DataType | None, target: pl.DataType, *, strict: bool = True
+    expr: pl.Expr, dtype: pl.DataType, target: pl.DataType, *, strict: bool = True
 ) -> pl.Expr:
     """Cast `expr`, a column holding `dtype`, to `target`.
 
@@ -394,9 +588,13 @@ def cast_expr(
     `str.to_datetime`, with the formats the cast took before 2.0: `2026-01-01`
     for a date, and `2026-01-01T10:30:00` with optional fractional seconds for
     a timestamp. A fixed format keeps a value such as `01/02/2026` from being
-    read as a date, which inferring the format would do. Every other pair goes
-    through `cast`. With `strict` off, a value that does not convert becomes
-    null instead of failing the run.
+    read as a date, which inferring the format would do.
+
+    A decimal reaches an integer toward zero, as a float does. Polars rounded
+    a decimal half to even before 2.0 and truncates it since, so the fraction
+    is dropped here first, and one configuration gives one verdict on every
+    release. Every other pair goes through `cast`. With `strict` off, a value
+    that does not convert becomes null instead of failing the run.
     """
     if isinstance(dtype, pl.String):
         if isinstance(target, pl.Date):
@@ -408,6 +606,8 @@ def cast_expr(
                 time_zone=target.time_zone,
                 strict=strict,
             )
+    if dtype.is_decimal() and target.is_integer():
+        expr = pl.when(expr < 0).then(expr.ceil()).otherwise(expr.floor())
     return expr.cast(target, strict=strict)
 
 
@@ -419,6 +619,11 @@ def normalized_dtype(effective: EffectiveRule, dtype: pl.DataType | None) -> pl.
     """Predict a column's dtype after stages 1 through 7, from its stored dtype."""
     if effective["cast_to"] is not None:
         return CAST_TARGETS[effective["cast_to"]]
+    return cast_source_dtype(effective, dtype)
+
+
+def cast_source_dtype(effective: EffectiveRule, dtype: pl.DataType | None) -> pl.DataType | None:
+    """Predict the dtype `cast_to` reads: a column's dtype after stages 1 through 6."""
     dtype = parsed_dtype(effective, dtype)
     if effective["timezone"] and isinstance(dtype, pl.Datetime):
         dtype = pl.Datetime(dtype.time_unit, effective["timezone"])

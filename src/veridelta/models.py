@@ -427,11 +427,14 @@ class DiffRule(BaseModel):
             `['N/A', -999, false]`. Each applies only to columns whose type can hold
             it: text reaches string, categorical, and enum columns, numbers reach
             numeric columns, decimals included, and booleans reach boolean columns.
-            An explicit rule whose sentinels fit no column type raises `ConfigError`.
+            An explicit rule whose sentinels fit the column's type on neither side
+            raises `ConfigError`.
         treat_null_as_equal (bool | None): Whether two NULLs match.
         datetime_format (str | None): Format for `strptime`, such as
-            `%Y-%m-%d %H:%M:%S`, that parses text columns into datetimes. A value that does not match
-            becomes NULL. Pushdown translates the directives from a fixed table and
+            `%Y-%m-%d %H:%M:%S`, that parses text columns into datetimes. A value the format
+            does not fit stops the run with a `DataIntegrityError`, since read as NULL it
+            would match every other such value; `null_values` maps a placeholder to null
+            first. Pushdown translates the directives from a fixed table and
             raises `ConfigError` for any directive outside it.
         timezone (str | None): Timezone to convert timestamps to, such as `UTC`. The
             column must be timezone-aware once parsed: a naive timestamp raises
@@ -625,9 +628,11 @@ class DiffConfig(BaseModel):
             unless a rule ignores it.
         strict_types (bool): Whether a column stored as different types on the two
             sides fails every row. Defaults to False, which compares such a column
-            anyway: two numeric types compare by value, so an integer `10` and a
-            float `10.7` differ, and any other pair casts the target to the source
-            type, with values that do not convert becoming NULL.
+            anyway: two numeric types compare by exact value, so an integer `10` and
+            a float `10.7` differ, and any other pair converts the target to the
+            source type, where a value matches only when it converts back to
+            itself. A timestamp with a timezone against one without raises
+            `ConfigError`, since no zone is assumed for the other side.
         normalize_column_names (bool): Whether to strip whitespace from column
             names and lowercase them before alignment. Defaults to False.
         default_absolute_tolerance (float): Absolute tolerance for numeric columns
@@ -680,7 +685,8 @@ class DiffConfig(BaseModel):
         default=False,
         description=(
             "Whether differing column types fail every row. If False, numeric types compare "
-            "by value and other types cast the target to the source type."
+            "by exact value, and other types convert the target to the source type, where a "
+            "value matches only when it converts back to itself."
         ),
     )
 

@@ -8,6 +8,7 @@ Polars. Its helpers live in private modules beside it, and `__all__` lists the
 public names, the file loaders from `_reading.py` among them.
 """
 
+import logging
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -25,17 +26,24 @@ from veridelta._checks import (
     pushdown_findings,
     pushdown_schema_findings,
     regex_findings,
+    shadowed_rule_findings,
     shown_message,
+    skipped_findings,
     unknown_column_findings,
     unset_variable_findings,
     warning_finding,
 )
 from veridelta._matching import (
+    bytes_match,
+    exact_match,
     null_equality,
     pairable,
+    same_value,
     similarity_expr,
     similarity_test,
+    soft_cast,
     tolerance_match,
+    written_match,
 )
 from veridelta._pushdown import (
     collect_pushdown_summary,
@@ -60,6 +68,7 @@ from veridelta._resolution import (
     UNCASTABLE,
     ColumnScope,
     EffectiveRule,
+    RuleNote,
     cast_expr,
     check_schema,
     column_scope,
@@ -74,9 +83,14 @@ from veridelta._resolution import (
     quoted_list,
     refuse_nothing_compared,
     reject_unzoned_timezone,
+    reject_zone_guess,
     rewrites_values,
     rules_applied,
+    shadowed_rules,
+    skipped_settings,
+    uncastable_error,
     unconverted_values_error,
+    unparsed_values_error,
     unusable_sentinel_error,
 )
 from veridelta._results import (
@@ -116,6 +130,7 @@ from veridelta.connectors.sql import (
 from veridelta.exceptions import (
     ConfigError,
     ConnectorError,
+    DataIntegrityError,
     VerideltaError,
 )
 from veridelta.models import (
@@ -131,6 +146,8 @@ from veridelta.models import (
     ValueMapProposal,
 )
 from veridelta.sentinels import usable_sentinels
+
+logger = logging.getLogger("veridelta.engine")
 
 __all__ = [
     "DEFAULT_MAX_SHARE",
@@ -229,7 +246,7 @@ class DiffEngine:
             is violated, or a rule cannot apply to the column it names.
         DataIntegrityError: From `run()` when primary keys are not unique on
             either side after normalization, or a `cast_to` meets a value it
-            cannot convert.
+            cannot convert, or a `datetime_format` a value it does not fit.
     """
 
     def __init__(
@@ -255,11 +272,13 @@ class DiffEngine:
         # How each side was read, set by the entry points that load a `SourceRef`,
         # so an error can name the file and its format rather than only a column.
         self._sides: dict[str, str] | None = None
-        # For each side with a `cast_to`, a query that counts the values each cast
-        # cannot convert. It runs only once a collect fails.
+        # For each side with a `datetime_format` or a `cast_to`, a query that counts
+        # the values each one cannot read. It runs only once a collect fails.
+        self._parse_checks: dict[str, pl.LazyFrame] = {}
         self._cast_checks: dict[str, pl.LazyFrame] = {}
         # The columns alignment leaves out, which the summary names.
         self._scope = ColumnScope([], [], [])
+        self._skipped_settings: list[RuleNote] = []
 
     @classmethod
     def _on_sources(cls, diff: DiffConfig, source: SourceRef, target: SourceRef) -> "DiffEngine":
@@ -300,7 +319,8 @@ class DiffEngine:
             ConfigError: If primary keys are missing, `schema_mode` is violated, or a
                 baseline lists rows by other primary keys than the run compares on.
             DataIntegrityError: If either dataset repeats a normalized primary key,
-                or holds a value its `cast_to` cannot convert.
+                or holds a value its `cast_to` cannot convert or its
+                `datetime_format` does not fit.
             ConnectorError: If warehouse backends are mixed or connections differ.
 
         Examples:
@@ -396,6 +416,8 @@ class DiffEngine:
           installed;
         - a database `table` uses a URI scheme Veridelta can quote for;
         - each `regex_replace` pattern compiles in Polars;
+        - a rule that names a column another rule governs, reported as a
+          warning, since its settings do nothing for that column;
         - on a warehouse pair, settings the warehouse refuses for some stored
           names or types, reported as warnings.
 
@@ -406,7 +428,8 @@ class DiffEngine:
         then compiles every comparison statement without executing it, which
         settles the warnings above one way or the other. Either way, a name in a
         rule's `column_names` that neither side has is a warning, since that rule
-        does nothing.
+        does nothing, and so is a setting the column's types skip, such as a
+        tolerance on dates, where the rule names the column.
 
         Args:
             diff (DiffConfig): Comparison settings and rules.
@@ -433,6 +456,7 @@ class DiffEngine:
         findings += missing_extra_findings(source, target)
         findings += database_findings(source, target)
         findings += regex_findings(diff, pushdown=pair is not None)
+        findings += shadowed_rule_findings(diff)
         if pair is None:
             findings += fuzzy_extra_findings(diff)
         if not schemas:
@@ -549,9 +573,12 @@ class DiffEngine:
             engine._plan()
         except ConfigError as exc:
             return [error_from_exception(exc)]
-        return unknown_column_findings(
-            diff, source_frame.collect_schema().names(), target_frame.collect_schema().names()
-        )
+        return [
+            *skipped_findings(engine._skipped_settings),
+            *unknown_column_findings(
+                diff, source_frame.collect_schema().names(), target_frame.collect_schema().names()
+            ),
+        ]
 
     @classmethod
     def propose_value_maps_from_configs(
@@ -590,7 +617,8 @@ class DiffEngine:
             ConfigError: If a threshold is out of range, or the configuration
                 fails as it would in a run.
             DataIntegrityError: If either dataset repeats a normalized primary key,
-                or holds a value its `cast_to` cannot convert.
+                or holds a value its `cast_to` cannot convert or its
+                `datetime_format` does not fit.
         """
         # Bad thresholds fail before a session opens or a file is read.
         check_value_map_thresholds(min_confidence, min_support, sample_fraction)
@@ -647,7 +675,8 @@ class DiffEngine:
             ConfigError: If a threshold is out of range, or the configuration fails as
                 it would in a run.
             DataIntegrityError: If either dataset repeats a normalized primary key,
-                or holds a value its `cast_to` cannot convert.
+                or holds a value its `cast_to` cannot convert or its
+                `datetime_format` does not fit.
 
         Examples:
             >>> import polars as pl
@@ -716,7 +745,8 @@ class DiffEngine:
             ConfigError: If `max_share` is out of range, the pair is compared where
                 it is stored, or the configuration fails as it would in a run.
             DataIntegrityError: If either dataset repeats a normalized primary key,
-                or holds a value its `cast_to` cannot convert.
+                or holds a value its `cast_to` cannot convert or its
+                `datetime_format` does not fit.
         """
         check_max_share(max_share)
         if check_backend_pairing(source, target) is not None:
@@ -751,7 +781,8 @@ class DiffEngine:
             ConfigError: If `max_share` is out of range, or the configuration fails
                 as it would in a run.
             DataIntegrityError: If either dataset repeats a normalized primary key,
-                or holds a value its `cast_to` cannot convert.
+                or holds a value its `cast_to` cannot convert or its
+                `datetime_format` does not fit.
 
         Examples:
             >>> import polars as pl
@@ -781,9 +812,10 @@ class DiffEngine:
                 tried = self._run_copy(
                     self.config.model_copy(update={"rules": [rule, *self.config.rules]})
                 )
-            except ConfigError:
-                # The configuration refuses the rule, such as a sentinel that one side's
-                # type cannot hold, so it explains nothing.
+            except (ConfigError, DataIntegrityError):
+                # The configuration refuses the rule, such as a sentinel that neither
+                # side's type can hold, or the rule stops the run, such as a date format
+                # that some value does not fit, so it explains nothing.
                 continue
             explained = differing_only_in(result.changed, tried.changed, keys, column)
             # A rule that makes a matching row differ, such as case folding ahead of a
@@ -857,9 +889,11 @@ class DiffEngine:
 
     def _normalize_sides(self) -> None:
         """Normalize both frames, then check that their primary keys can pair rows."""
+        self._parse_checks = {}
         self._cast_checks = {}
-        self.source = self._normalize_frame(self.source, is_source=True)
-        self.target = self._normalize_frame(self.target, is_source=False)
+        source, target = self.source.collect_schema(), self.target.collect_schema()
+        self.source = self._normalize_frame(self.source, target, is_source=True)
+        self.target = self._normalize_frame(self.target, source, is_source=False)
         self._check_key_types()
 
     def _check_key_types(self) -> None:
@@ -883,8 +917,14 @@ class DiffEngine:
         if mixed:
             raise mixed_key_types_error(mixed)
 
-    def _normalize_frame(self, frame: pl.LazyFrame, *, is_source: bool) -> pl.LazyFrame:
-        """Apply stages 1 through 7 of the canonical transform order to one dataset."""
+    def _normalize_frame(
+        self, frame: pl.LazyFrame, other: pl.Schema, *, is_source: bool
+    ) -> pl.LazyFrame:
+        """Apply stages 1 through 7 of the canonical transform order to one dataset.
+
+        `other` is the other side's schema before normalization, which decides
+        whether an explicit sentinel list fits the column on either side.
+        """
         schema = frame.collect_schema()
         rules = {
             column: rule
@@ -893,13 +933,25 @@ class DiffEngine:
             and not (rule := self._get_effective_rule(column))["ignore"]
         }
 
+        side = "source" if is_source else "target"
         value_exprs: list[pl.Expr] = []
+        unparsed: list[pl.Expr] = []
         for column, rule in rules.items():
-            value_expr = self._normalize_value_expr(
-                column, rule, schema[column], is_source=is_source
+            expr, applied, is_text = self._normalize_value_expr(
+                column, rule, schema[column], other.get(column, schema[column]), is_source=is_source
             )
-            if value_expr is not None:
-                value_exprs.append(value_expr)
+            if rule["datetime_format"] and is_text:
+                fmt = polars_datetime_format(rule["datetime_format"])
+                # A value the format does not fit stops the run, as one a `cast_to`
+                # cannot convert does. As a NULL, it would match every other such value.
+                lenient = expr.str.strptime(pl.Datetime, format=fmt, strict=False)
+                unparsed.append((expr.is_not_null() & lenient.is_null()).sum().alias(column))
+                expr = expr.str.strptime(pl.Datetime, format=fmt)
+                applied = True
+            if applied:
+                value_exprs.append(expr.alias(column))
+        if unparsed:
+            self._parse_checks[side] = frame.select(unparsed)
         if value_exprs:
             frame = frame.with_columns(value_exprs)
 
@@ -916,7 +968,7 @@ class DiffEngine:
         )
         cast = [column for column in temporal if rules[column]["cast_to"]]
         if cast:
-            self._cast_checks["source" if is_source else "target"] = frame.select(
+            self._cast_checks[side] = frame.select(
                 (
                     pl.col(column).is_not_null()
                     & self._normalize_temporal_expr(
@@ -929,18 +981,25 @@ class DiffEngine:
 
     @contextmanager
     def _unconverted_values(self) -> Generator[None]:
-        """Turn a `cast_to` that meets a value it cannot convert into a `DataIntegrityError`.
+        """Turn a value a `datetime_format` or a `cast_to` cannot read into a `DataIntegrityError`.
 
         Polars' error quotes the values, and an error reaches logs, CI output, and
-        an agent. The `DataIntegrityError` names the column, its target type, and
-        how many values fail. The counting query runs only once a collect has failed.
+        an agent. The `DataIntegrityError` names the column, its format or target
+        type, and how many values fail. The counting queries run only once a
+        collect has failed, the formats first, since a cast reads what they parsed.
 
         Raises:
-            DataIntegrityError: If a side holds a value its `cast_to` cannot convert.
+            DataIntegrityError: If a side holds a value its `datetime_format` does
+                not fit or its `cast_to` cannot convert.
         """
         try:
             yield
         except pl.exceptions.InvalidOperationError:
+            for side, check in self._parse_checks.items():
+                for column, count in check.collect().row(0, named=True).items():
+                    if count:
+                        fmt = self._get_effective_rule(column)["datetime_format"]
+                        raise unparsed_values_error(column, str(fmt), side, count) from None
             for side, check in self._cast_checks.items():
                 for column, count in check.collect().row(0, named=True).items():
                     if count:
@@ -949,9 +1008,24 @@ class DiffEngine:
             raise
 
     def _normalize_value_expr(
-        self, column: str, rule: EffectiveRule, dtype: pl.DataType, *, is_source: bool
-    ) -> pl.Expr | None:
-        """Build stages 1 through 6a for one column: sentinels through datetime parsing."""
+        self,
+        column: str,
+        rule: EffectiveRule,
+        dtype: pl.DataType,
+        other: pl.DataType,
+        *,
+        is_source: bool,
+    ) -> tuple[pl.Expr, bool, bool]:
+        """Build stages 1 through 5 for one column: sentinels through zero padding.
+
+        `other` is the type the other side stores the column as. An explicit
+        sentinel list that fits neither type raises, and one that fits the other
+        side alone is skipped here, as on a text column compared with dates.
+
+        Returns:
+            tuple[pl.Expr, bool, bool]: The expression, whether any stage applied,
+                and whether the column holds text for `datetime_format` to parse.
+        """
         expr = pl.col(column)
         applied = False
         # Deliberately narrower than `is_text_dtype`: `is_in` accepts Categorical
@@ -970,7 +1044,11 @@ class DiffEngine:
             expr = pl.when(found).then(None).otherwise(expr)
             applied = True
         # Only an explicit rule raises: a global default is expected to span a mixed schema.
-        elif rule["null_values"] and rule["null_values_explicit"]:
+        elif (
+            rule["null_values"]
+            and rule["null_values_explicit"]
+            and not usable_sentinels(rule["null_values"], other)
+        ):
             raise unusable_sentinel_error(column, dtype, rule["null_values"])
 
         if is_text:
@@ -983,15 +1061,7 @@ class DiffEngine:
             applied = True
             is_text = True
 
-        if rule["datetime_format"] and is_text:
-            expr = expr.str.strptime(
-                pl.Datetime,
-                format=polars_datetime_format(rule["datetime_format"]),
-                strict=False,
-            )
-            applied = True
-
-        return expr.alias(column) if applied else None
+        return expr, applied, is_text
 
     @staticmethod
     def _normalize_text_expr(
@@ -1038,11 +1108,7 @@ class DiffEngine:
         if rule["cast_to"]:
             target = rule["cast_to"]
             if target in UNCASTABLE.get(type(dtype), frozenset()):
-                raise ConfigError(
-                    f"Column '{column}' sets cast_to='{target}', but holds {dtype}, which "
-                    f"cannot be cast to {target}. Convert it where it is read, such as in "
-                    "a database query."
-                )
+                raise uncastable_error(column, target, dtype)
             expr = cast_expr(expr, dtype, CAST_TARGETS[target], strict=strict)
         return expr.alias(column)
 
@@ -1058,30 +1124,57 @@ class DiffEngine:
             raise ConfigError(f"Column '{column}' sets an unusable timezone. {exc}") from exc
 
     def _build_match_expr(self, col_name: str, rule: EffectiveRule, dtype: pl.DataType) -> pl.Expr:
-        """Build stages 8 and 9 of the transform order: comparison and null equality."""
+        """Build stages 8 and 9 of the transform order: comparison and null equality.
+
+        Two sides of different types match under `strict_types` only where both
+        are NULL. Otherwise two numeric types compare by value, exactly, and any
+        other pair through a soft cast: the target converts to the source's
+        type, and a value counts only when it converts back to itself, so no
+        conversion hides a difference. Text also matches a timestamp with no
+        zone as the text that writes it, which `written_match` defines, and
+        bytes as its own bytes.
+
+        Raises:
+            ConfigError: If one side's timestamps carry a timezone and the other
+                side's carry none, which a conversion would read as UTC.
+        """
         src = pl.col(f"{col_name}_source")
         tgt = pl.col(f"{col_name}_target")
+        tgt_dtype = self.target.collect_schema()[col_name]
+        # The target as it is compared, and its type, once any soft cast below applies.
+        compared = tgt
+        compared_dtype = tgt_dtype
+        lossless: pl.Expr | None = None
 
-        tgt_dtype = self.target.collect_schema().get(col_name)
-        # The type the target is compared as, once any soft cast below applies.
-        compared_tgt_dtype = tgt_dtype
-
+        numbers = dtype.is_numeric() and tgt_dtype.is_numeric()
+        similar = similarity_test(rule) if isinstance(dtype, pl.String) else None
         if dtype != tgt_dtype:
             if self.config.strict_types:
                 return null_equality(pl.lit(False), src, tgt, rule)
             # Numbers skip the cast, which would truncate a Float64 `10.7` to an Int64 `10`.
-            elif not (dtype.is_numeric() and tgt_dtype is not None and tgt_dtype.is_numeric()):
-                tgt = cast_expr(tgt, tgt_dtype, dtype, strict=False)
-                compared_tgt_dtype = dtype
+            if not numbers:
+                reject_zone_guess(col_name, dtype, tgt_dtype)
+                # Text compares with bytes as bytes, unless a similarity limit scores it as text.
+                fixed = bytes_match(src, tgt, dtype, tgt_dtype) if similar is None else None
+                cast = soft_cast(tgt, tgt_dtype, dtype)
+                if fixed is not None or cast is None:
+                    return null_equality(pl.lit(False) if fixed is None else fixed, src, tgt, rule)
+                compared, lossless = cast
+                compared_dtype = dtype
 
-        similar = similarity_test(rule) if isinstance(dtype, pl.String) else None
         if dtype.is_numeric() and (rule["abs_tol"] != 0.0 or rule["rel_tol"] != 0.0):
-            val_match = tolerance_match(src, tgt, rule, dtype, compared_tgt_dtype)
+            val_match = tolerance_match(src, compared, rule, dtype, compared_dtype)
         elif similar is not None:
             # Equal text matches outright, so only a differing pair is scored.
-            val_match = (src == tgt) | similarity_expr(src, tgt, similar)
+            val_match = (src == compared) | similarity_expr(src, compared, similar)
+        elif numbers and dtype != tgt_dtype:
+            val_match = exact_match(src, tgt, dtype, tgt_dtype)
         else:
-            val_match = src == tgt
+            # Polars calls 0.0 and -0.0 equal, and a conversion tells the two apart.
+            val_match = src == compared if lossless is None else same_value(src, compared, dtype)
+        if lossless is not None:
+            val_match = (val_match & lossless) | written_match(src, tgt, dtype, tgt_dtype)
+        # The target as stored: a value the cast turned into null is not a NULL.
         return null_equality(val_match, src, tgt, rule)
 
     def _align_structure(self) -> None:
@@ -1117,6 +1210,11 @@ class DiffEngine:
            `baseline` accepts, and count the mismatches.
         6. Write the artifacts, when `output_path` is set.
 
+        A rule that names a column another rule governs, and a setting the
+        column's types skip, such as a tolerance on dates, do nothing. The run
+        says so in a warning on the `veridelta.engine` logger, which
+        `veridelta run` prints on stderr, as `check_configs` does in a finding.
+
         Args:
             baseline (Baseline | None): Drift to accept: rows by kind and key, and
                 changed columns by row. The counts, the verdict, the artifacts,
@@ -1130,7 +1228,8 @@ class DiffEngine:
                 cannot pair, `schema_mode` is violated, a similarity limit needs
                 the missing `fuzzy` extra, or the artifact format has no writer.
             DataIntegrityError: If either dataset repeats a normalized primary key,
-                or holds a value its `cast_to` cannot convert.
+                or holds a value its `cast_to` cannot convert or its
+                `datetime_format` does not fit.
 
         Examples:
             >>> import polars as pl
@@ -1144,6 +1243,9 @@ class DiffEngine:
             {'amount': 1}
         """
         compared_columns, match_expressions = self._plan()
+        # A run returns no findings, so a rule or a setting it skips goes to the log.
+        for _path, message in (*shadowed_rules(self.config.rules), *self._skipped_settings):
+            logger.warning("%s", message)
 
         with self._unconverted_values():
             # Runs after normalization: case folding or sentinel coercion on a key
@@ -1177,6 +1279,15 @@ class DiffEngine:
         self._align_structure()
         self._refuse_reserved_names()
         self._validate_schema()
+        source, target = self.source.collect_schema(), self.target.collect_schema()
+        self._skipped_settings = skipped_settings(
+            self.config,
+            (
+                (column, dtype, target[column])
+                for column, dtype in source.items()
+                if column in target
+            ),
+        )
         self._counted_columns = self._keep_original_values()
         self._normalize_sides()
         compared, expressions = self._match_expressions()

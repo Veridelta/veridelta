@@ -22,7 +22,7 @@ The stage column gives each field's place in the [transform order](#transform-or
 | `pattern` | | Regular expression matched against the start of each column name. |
 | `ignore` | | Whether to leave the governed columns out of the comparison. |
 | `rename_to` | | Target name for a single source column. |
-| `null_values` | 1 | Values to read as NULL. Overrides `default_null_values`, and must fit the column's type. |
+| `null_values` | 1 | Values to read as NULL. Overrides `default_null_values`, and must fit the column's type on one side at least. |
 | `regex_replace` | 2 | Map of regular expression to replacement, applied in order to text. |
 | `whitespace_mode` | 3 | Whitespace to strip from text: `none`, `left`, `right`, or `both`. Overrides `default_whitespace_mode`. |
 | `case_insensitive` | 3 | Whether to lowercase text before comparing. |
@@ -44,6 +44,8 @@ A rule selects columns with `column_names`, a list of exact source column names,
 One rule governs each column. When several rules could select it, the first rule that lists it by name wins, then the first rule whose `pattern` matches it. An `ignore` rule follows the same order: a rule that names a column keeps it even when a broader `ignore` pattern matches it.
 
 A renamed column answers to both of its names. A rule that lists its target name wins, then a rule that lists its source name. Local runs and pushdown resolve rules the same way.
+
+The settings of a rule that names a column another rule governs do nothing for that column. `veridelta validate` warns about such a rule, and a run writes the same warning to its log.
 
 ## Excluding columns
 
@@ -94,6 +96,8 @@ Stages 1 to 7 normalize each side on its own, before rows are paired. They apply
 
 Stages 2, 3, and 4 apply to text columns and skip every other type: a global `default_whitespace_mode` is safe on a mixed schema. Stage 1 checks each sentinel against each column's type; see [Null sentinels](#null-sentinels).
 
+A tolerance loosens only a column whose source holds numbers once stages 1 to 7 apply, and a similarity limit scores only one whose source holds text. A rule that names a column and sets something its types skip, such as a tolerance on dates, does nothing there. `veridelta validate --schemas` warns about it, and a run writes the same warning to its log.
+
 ## What rules cannot do
 
 A rule says how one column on each side becomes comparable. That leaves some checks outside the rules:
@@ -125,7 +129,7 @@ Each sentinel applies only to columns whose type can hold it:
 
 Quoting therefore decides the type. `-999` is a number: it nulls `-999` in an integer column and is skipped on a text column. `"-999"` is text and behaves the other way around. List both if a value appears in both forms.
 
-`default_null_values` spans a mixed schema, and it skips each sentinel that does not fit a column. An explicit `null_values` on a named column is a direct instruction: if none of its sentinels fits the column's type, Veridelta raises `ConfigError`. Pushdown applies the same check to the probed schema.
+`default_null_values` spans a mixed schema, and it skips each sentinel that does not fit a column. An explicit `null_values` on a named column is a direct instruction: if none of its sentinels fits the column's type on either side, Veridelta raises `ConfigError`. Where the two sides hold different types, such as text in the source and dates in the target, a sentinel that fits one side applies there and is skipped on the other. Pushdown applies the same check to the probed schema.
 
 `.nan` and `.inf` are rejected when the file loads. NaN never equals itself, and infinity has no portable SQL literal.
 
@@ -142,6 +146,10 @@ rules:
 ```
 
 Patterns use the regular expression syntax of Polars, which has no look-around and no backreferences, unlike Python's `re`.
+
+`\d`, `\w`, `\s`, and `\b` read every script in a local run: `ü` is a word character and a no-break space is a space. Pushdown refuses these four and their capital forms, since each database reads them over other characters. Write the characters out, as in `[0-9]` or `[A-Za-z0-9_]`, in a rule that both paths run; see [Text in SQL](pushdown.md#text-in-sql).
+
+A class named inside a bracket class, such as `[[:alpha:]]`, reads ASCII only: `ü` is no letter there. A class inside a class is a set of its own, and `&&`, `--`, and `~~` inside a class intersect and subtract two sets, as in `[a-z&&[^aeiou]]`. Pushdown refuses the sets everywhere and a named class outside DuckDB, since a database reads them another way. Where a pattern can match in more than one way at one place, the first alternative written wins, so `Inc|Inc\.` removes `Inc` and leaves the period. Postgres takes the longest match instead; see [Postgres](pushdown.md#postgres).
 
 A replacement refers to capture groups as Polars does: `$1` or `${1}`, with `$0` for the whole match and `$$` for a dollar sign. `$1a` refers to a group named `1a`; write `${1}a` for group 1 followed by `a`. A backslash in a replacement is plain text. Pushdown rewrites each reference for the warehouse's SQL; see [Rules in SQL](pushdown.md#rules-in-sql).
 
@@ -243,9 +251,18 @@ rules:
     timezone: "UTC"
 ```
 
-A value that does not fit the pattern becomes NULL. Two such values match only under `treat_null_as_equal`, and one against a parsed timestamp is a mismatch. Pushdown translates a fixed set of directives into each warehouse's format language; see [Rules in SQL](pushdown.md#rules-in-sql).
+A value that does not fit the pattern stops the run with a `DataIntegrityError` that names the column, the side, and how many values fail, but not the values. A format with a typo, or one that swaps the day and the month, then fails where it would otherwise read every value as NULL and pass the column. A NULL stays NULL. List a placeholder such as `N/A` in `null_values` to compare it as null:
 
-`%f` is a fraction of a second, as in Python: `.5` is half a second. A local run and a warehouse both read one to six digits. A local run also reads seven to nine digits, keeping microseconds, and parses a value with no fraction at all when the format writes `.%f`. A warehouse may read either as NULL.
+```yaml
+rules:
+  - column_names: ["created_at"]
+    datetime_format: "%d/%m/%Y"
+    null_values: ["N/A"]
+```
+
+Pushdown translates a fixed set of directives into each warehouse's format language, and counts the values that do not fit before it compares; see [Rules in SQL](pushdown.md#rules-in-sql).
+
+`%f` is a fraction of a second, as in Python: `.5` is half a second. A local run and a warehouse both read one to six digits. A local run also reads seven to nine digits, keeping microseconds, and parses a value with no fraction at all when the format writes `.%f`. A warehouse may not fit either, and the pushdown run then stops.
 
 `timezone` requires timezone-aware data. Naive timestamps raise `ConfigError`, because assuming a zone for them would shift every value by a real offset without a warning. To compare text timestamps that carry an offset, parse them with a format that contains `%z`.
 
@@ -253,9 +270,11 @@ The conversion changes only the timezone label. Comparisons and casts read the u
 
 ## Casts
 
-`cast_to` converts a column to `Int64`, `Float64`, `String`, `Boolean`, `Date`, or `Datetime`. Any other type name is rejected when the file loads. A cast the column's type cannot take, such as a date or text to `Boolean`, a categorical column to a number, or binary data to a number, stops the run before it reads a row, and `validate --schemas` reports it. A text column cast to `Date` must hold `2026-01-01`, and one cast to `Datetime` must hold `2026-01-01T10:30:00`, with optional fractional seconds. Text in any other form is parsed by `datetime_format` first. A value the cast cannot convert stops a local run with a `DataIntegrityError` that names the column, the side, and how many values fail, but not the values. List such a value in `null_values` to compare it as null.
+`cast_to` converts a column to `Int64`, `Float64`, `String`, `Boolean`, `Date`, or `Datetime`. Any other type name is rejected when the file loads. A cast the column's type cannot take, such as a date or text to `Boolean`, a categorical column to a number, or binary data to a number, stops the run before it reads a row, and `validate --schemas` reports it. A text column cast to `Date` must hold `2026-01-01`, and one cast to `Datetime` must hold `2026-01-01T10:30:00`, with optional fractional seconds. Text in any other form is parsed by `datetime_format` first. A value the cast cannot convert stops a run with a `DataIntegrityError` that names the column, the side, and how many values fail, but not the values. List such a value in `null_values` to compare it as null.
 
-Converting a float to `Int64` truncates toward zero, as Polars does, where SQL would round. Local runs and pushdown both truncate.
+Converting a float or a decimal to `Int64` truncates toward zero, where SQL would round: `10.7` and `10.5` become `10`, and `-10.7` becomes `-10`. A local run truncates on every Polars release, and pushdown writes the truncation into its SQL.
+
+Pushdown runs the same checks in DuckDB and Postgres, and reads text as a number or a date in fewer forms than a local cast. The other backends refuse to cast text to a number or a date. Every backend refuses a cast that a database converts another way than Polars, such as a date to its day number. [Casts](pushdown.md#casts) lists each case.
 
 ## Numeric tolerances
 
@@ -310,4 +329,4 @@ Pushdown compiles `max_levenshtein_distance` for Snowflake, Databricks, and BigQ
 
 ## Null equality
 
-`treat_null_as_equal` decides whether two NULLs match. A rule without it uses `default_treat_null_as_equal`, which is `true`. A NULL never matches a value, whatever the setting. A value that an earlier stage turns into NULL, such as text that `datetime_format` cannot parse, follows the same rule.
+`treat_null_as_equal` decides whether two NULLs match. A rule without it uses `default_treat_null_as_equal`, which is `true`. A NULL never matches a value, whatever the setting. A value that an earlier stage turns into NULL, such as a sentinel listed in `null_values`, follows the same rule.

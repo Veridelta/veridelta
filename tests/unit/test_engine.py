@@ -1625,7 +1625,7 @@ def _normalized(config: DiffConfig, frame: pl.DataFrame) -> pl.DataFrame:
     """Run one frame through the source-side normalizer and materialize it."""
     engine = DiffEngine(config, frame.lazy(), frame.lazy())
     return engine._normalize_frame(  # pyright: ignore[reportPrivateUsage]
-        frame.lazy(), is_source=True
+        frame.lazy(), frame.schema, is_source=True
     ).collect()
 
 
@@ -1751,6 +1751,27 @@ class TestCanonicalTransformPipeline:
         with pytest.raises(ConfigError, match="cannot hold any of the null_values"):
             _normalized(config, frame)
 
+    @pytest.mark.parametrize("text_side", ["source", "target"])
+    def test_it_takes_an_explicit_sentinel_that_fits_one_side_of_the_column(
+        self, text_side: str
+    ) -> None:
+        """Ensure a text placeholder is declared null where the other side holds dates.
+
+        A `datetime_format` stops on a value it does not fit, and `null_values`
+        is the way past a placeholder, so the side of real dates must not refuse it.
+        """
+        text = pl.LazyFrame({"id": [1, 2], "day": ["05/01/2026", "N/A"]})
+        dates = pl.LazyFrame({"id": [1, 2], "day": [date(2026, 1, 5), None]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[DiffRule(column_names=["day"], datetime_format="%d/%m/%Y", null_values=["N/A"])],
+        )
+        source, target = (text, dates) if text_side == "source" else (dates, text)
+
+        summary = DiffEngine(config, source, target).run().summary
+
+        assert summary.is_perfect_match
+
     def test_it_pads_both_sides_so_numeric_and_text_codes_converge(self) -> None:
         """Ensure pad_zeros stringifies first, letting 123 match '00123'."""
         src = pl.DataFrame({"id": [1], "code": [123]})
@@ -1777,15 +1798,15 @@ class TestCanonicalTransformPipeline:
 
         assert summary.is_match is True
 
-    def test_it_nulls_values_that_do_not_match_the_datetime_format(self) -> None:
-        """Ensure unparseable timestamps become NULL rather than aborting the run."""
+    def test_it_keeps_a_null_through_the_datetime_format(self) -> None:
+        """Ensure a missing value stays NULL when the format parses the column."""
         config = DiffConfig(
             primary_keys=["id"],
             rules=[DiffRule(column_names=["ts"], datetime_format="%Y-%m-%d")],
         )
-        result = _normalized(config, pl.DataFrame({"id": [1], "ts": ["not-a-date"]}))
+        result = _normalized(config, pl.DataFrame({"id": [1, 2], "ts": ["2024-01-05", None]}))
 
-        assert result["ts"][0] is None
+        assert result["ts"].to_list() == [datetime(2024, 1, 5), None]
         assert result.schema["ts"] == pl.Datetime("us")
 
     def test_it_converts_timezone_aware_columns_to_the_requested_zone(self) -> None:
@@ -1865,7 +1886,7 @@ class TestCanonicalTransformPipeline:
         frame = pl.DataFrame({"id": [1], "tier": ["M"]})
         engine = DiffEngine(config, frame.lazy(), frame.lazy())
         target = engine._normalize_frame(  # pyright: ignore[reportPrivateUsage]
-            frame.lazy(), is_source=False
+            frame.lazy(), frame.schema, is_source=False
         ).collect()
 
         assert _normalized(config, frame)["tier"][0] == "Male"
@@ -2196,7 +2217,7 @@ _NORMALIZER_CASES = [
     ),
     pytest.param([7], pl.Int64, DiffRule(column_names=["val"], pad_zeros=3), id="padded"),
     pytest.param(
-        [7],
+        [20240102],
         pl.Int64,
         DiffRule(column_names=["val"], pad_zeros=8, datetime_format="%Y%m%d"),
         id="padded-then-parsed",
@@ -3567,8 +3588,8 @@ class TestMixedPushdownTypes:
     @pytest.mark.parametrize(
         ("source_type", "target_type"),
         [
-            pytest.param(pl.Int64(), pl.Float64(), id="two-numbers"),
-            pytest.param(pl.Decimal(10, 2), pl.Float32(), id="decimal-and-float"),
+            pytest.param(pl.Int32(), pl.Float64(), id="two-numbers"),
+            pytest.param(pl.Decimal(10, 2), pl.Int64(), id="decimal-and-integer"),
             pytest.param(pl.Datetime("us"), pl.Datetime("ns"), id="two-timestamp-units"),
             pytest.param(pl.String(), pl.String(), id="one-type"),
         ],
@@ -3754,6 +3775,55 @@ _REFUSED_AHEAD_OF_POLARS: Final = {(pl.Categorical, "Int64")}
 """One value of each column type a cast could start from."""
 
 
+class TestDecimalCasts:
+    """Validate that `cast_to: Int64` truncates a decimal on every Polars."""
+
+    @pytest.mark.parametrize(
+        ("value", "whole"),
+        [
+            pytest.param("10.70", 10, id="above-half"),
+            pytest.param("-10.70", -10, id="negative"),
+            pytest.param("10.20", 10, id="below-half"),
+            pytest.param("10.50", 10, id="half-below-even"),
+            pytest.param("11.50", 11, id="half-below-odd"),
+            pytest.param("-0.50", 0, id="half-below-zero"),
+            pytest.param("12.00", 12, id="whole"),
+        ],
+    )
+    @pytest.mark.parametrize("swapped", [False, True], ids=["decimal-source", "decimal-target"])
+    def test_a_decimal_cast_to_an_integer_drops_its_fraction(
+        self, value: str, whole: int, swapped: bool
+    ) -> None:
+        """Ensure a decimal reaches `Int64` toward zero, as a float does.
+
+        Polars rounded a decimal half to even before 2.0 and truncates it
+        since, so one configuration gave two verdicts on two installs.
+        """
+        decimals = pl.DataFrame(
+            {"id": [1, 2], "n": pl.Series([Decimal(value), None], dtype=pl.Decimal(10, 2))}
+        )
+        integers = pl.DataFrame({"id": [1, 2], "n": [whole, None]})
+        src, tgt = (integers, decimals) if swapped else (decimals, integers)
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["n"], cast_to="Int64")]
+        )
+
+        assert DiffEngine(config, src.lazy(), tgt.lazy()).run().summary.is_perfect_match
+
+    def test_a_decimal_past_the_integers_stops_the_run(self) -> None:
+        """Ensure a decimal no `Int64` holds is counted as a value that does not convert."""
+        src = pl.DataFrame(
+            {"id": [1], "n": pl.Series([Decimal(10) ** 20], dtype=pl.Decimal(38, 2))}
+        )
+        tgt = pl.DataFrame({"id": [1], "n": [1]})
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["n"], cast_to="Int64")]
+        )
+
+        with pytest.raises(DataIntegrityError, match="1 value does not convert"):
+            DiffEngine(config, src.lazy(), tgt.lazy()).run()
+
+
 class TestTextCasts:
     """Validate that `cast_to` parses text into a date or a timestamp on every Polars."""
 
@@ -3905,6 +3975,113 @@ class TestUnconvertedValues:
 
         with pytest.raises(pl.exceptions.InvalidOperationError, match="another failure"):
             _uncastable(["10", "20", "30"], ["10", "20", "30"]).run()
+
+
+def _unparsed(
+    source: list[str | None], target: list[str | None], fmt: str = "%d/%m/%Y", **rule: object
+) -> DiffEngine:
+    """Build an engine whose `seen` column is parsed with one format on both sides."""
+    config = DiffConfig.model_validate(
+        {
+            "primary_keys": ["id"],
+            "rules": [{"column_names": ["seen"], "datetime_format": fmt, **rule}],
+        }
+    )
+    ids = list(range(len(source)))
+    return DiffEngine(
+        config,
+        pl.LazyFrame({"id": ids, "seen": source}, schema={"id": pl.Int64, "seen": pl.String}),
+        pl.LazyFrame({"id": ids, "seen": target}, schema={"id": pl.Int64, "seen": pl.String}),
+    )
+
+
+class TestUnparsedValues:
+    """Validate that a value a `datetime_format` does not fit stops the run with a count.
+
+    Such a value used to become NULL, and two NULLs match, so a format with a
+    typo, or one that swaps the day and the month, passed the whole column.
+    """
+
+    def test_a_format_that_fits_no_value_does_not_pass_the_column(self) -> None:
+        """Ensure a day-first format on ISO dates fails where it once reported a perfect match."""
+        engine = _unparsed(["2026-01-05", "2026-03-01"], ["2026-02-07", "1999-12-31"])
+
+        with pytest.raises(DataIntegrityError) as caught:
+            engine.run()
+
+        assert str(caught.value) == (
+            "Column 'seen' sets datetime_format='%d/%m/%Y', but 2 values do not fit it in the "
+            "source dataset. Correct the format, or map such values to null with null_values."
+        )
+        assert caught.value.__cause__ is None
+        assert caught.value.__suppress_context__ is True
+
+    def test_it_finds_them_in_the_target_and_quotes_none(self) -> None:
+        """Ensure a target that fails is found after a source that parses, by count alone."""
+        engine = _unparsed(["05/01/2026", "01/03/2026", None], ["05/01/2026", _CANARY, None])
+
+        with pytest.raises(
+            DataIntegrityError, match="1 value does not fit it in the target dataset"
+        ) as caught:
+            engine.run()
+
+        assert _CANARY not in str(caught.value)
+
+    def test_a_date_the_calendar_lacks_does_not_fit(self) -> None:
+        """Ensure a day and a month swapped past the twelfth month is counted, not read."""
+        engine = _unparsed(["13/01/2026", "01/13/2026"], ["13/01/2026", "13/01/2026"])
+
+        with pytest.raises(DataIntegrityError, match="1 value does not fit it in the source"):
+            engine.run()
+
+    def test_null_values_is_the_declared_way_out(self) -> None:
+        """Ensure a sentinel mapped to NULL parses as a missing value, and matches one."""
+        engine = _unparsed(
+            ["05/01/2026", "N/A", None], ["05/01/2026", None, "N/A"], null_values=["N/A"]
+        )
+
+        assert engine.run().summary.is_perfect_match
+
+    def test_values_that_fit_compare_as_timestamps(self) -> None:
+        """Ensure a column the format fits is compared value by value."""
+        engine = _unparsed(["05/01/2026", "06/01/2026"], ["05/01/2026", "07/01/2026"])
+
+        assert engine.run().summary.column_mismatches == {"seen": 1}
+
+    def test_a_key_the_format_does_not_fit_stops_the_run(self) -> None:
+        """Ensure a parsed key fails the same way, before its rows are paired."""
+        config = DiffConfig(
+            primary_keys=["day"], rules=[DiffRule(column_names=["day"], datetime_format="%Y-%m-%d")]
+        )
+        frame = pl.LazyFrame({"day": ["2026-01-05", _CANARY], "n": [1, 2]})
+
+        with pytest.raises(DataIntegrityError, match="Column 'day' sets datetime_format") as caught:
+            DiffEngine(config, frame, frame).run()
+
+        assert _CANARY not in str(caught.value)
+
+    def test_it_is_found_before_a_cast_that_reads_the_parsed_value(self) -> None:
+        """Ensure the format is named, not the cast after it, when both are set."""
+        engine = _unparsed(["05/01/2026", "nope"], ["05/01/2026", "05/01/2026"], cast_to="Date")
+
+        with pytest.raises(DataIntegrityError, match="sets datetime_format='%d/%m/%Y'"):
+            engine.run()
+
+    def test_it_counts_them_when_suggesting_rules(self) -> None:
+        """Ensure `suggest_rules`, which runs the comparison, fails the same way."""
+        engine = _unparsed(["05/01/2026", "nope"], ["05/01/2026", "05/01/2026"])
+
+        with pytest.raises(DataIntegrityError, match="1 value does not fit"):
+            engine.suggest_rules()
+
+    def test_validate_reads_no_row_and_so_finds_none(self) -> None:
+        """Ensure a schema check, which holds no rows, still passes such a rule."""
+        columns = pl.LazyFrame(schema={"id": pl.Int64, "seen": pl.String})
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["seen"], datetime_format="%d/%m/%Y")]
+        )
+
+        DiffEngine.validate_rules(config, columns, columns)
 
 
 class TestCastRefusal:

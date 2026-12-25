@@ -374,15 +374,34 @@ class TestBigQueryConnector:
         with pytest.raises(ConnectorError, match="no Arrow batches"):
             connector.execute_pushdown("SELECT 1", query_type="schema")
 
-    def test_it_reports_a_failed_statement(self, mocker: MockerFixture) -> None:
-        """Ensure a query error is a connector error carrying BigQuery's message."""
+    def test_it_reports_a_failed_probe_with_what_bigquery_said(self, mocker: MockerFixture) -> None:
+        """Ensure a probe, which reads no row, carries BigQuery's message, such as a missing table."""
         driver = _driver(mocker)
         driver.Client.return_value.query.side_effect = RuntimeError("Not found: Table orders")
         connector = BigQueryConnector(BigQueryConfig(**_BASE))
         connector.connect()
 
-        with pytest.raises(ConnectorError, match="Not found: Table orders"):
+        with pytest.raises(ConnectorError, match="Not found: Table orders") as info:
+            connector.execute_pushdown("SELECT 1", query_type="schema")
+
+        assert info.value.quotes_data is True
+
+    def test_it_reports_a_failed_statement_without_what_bigquery_said(
+        self, mocker: MockerFixture
+    ) -> None:
+        """Ensure a statement that reads rows leaves out a message that can quote a cell."""
+        driver = _driver(mocker)
+        failure = RuntimeError("Bad int64 value: cell-1.5")
+        driver.Client.return_value.query.side_effect = failure
+        connector = BigQueryConnector(BigQueryConfig(**_BASE))
+        connector.connect()
+
+        with pytest.raises(ConnectorError, match=r"^BigQuery mismatch statement failed") as info:
             connector.execute_pushdown("SELECT 1")
+
+        assert "cell-1.5" not in str(info.value)
+        assert info.value.quotes_data is False
+        assert info.value.__cause__ is failure
 
     def test_it_closes_once_and_then_refuses_work(self, mocker: MockerFixture) -> None:
         """Ensure close is idempotent and a closed connector says so."""

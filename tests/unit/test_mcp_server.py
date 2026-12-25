@@ -11299,23 +11299,30 @@ class TestServer:
         assert "first 100 rows alone gave 'amount' a type" in _text(allowed)
         assert _CANARY not in _text(allowed)
 
-    def test_it_leaves_out_a_cell_a_pushdown_cast_cannot_convert_unless_rows_are_allowed(
+    def test_it_leaves_out_a_cell_a_pushdown_cast_cannot_convert(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Ensure DuckDB's error for a failed `CAST`, which quotes the value, stays out by default."""
+        """Ensure DuckDB's error for a failed `CAST`, which quotes the value, reaches no answer.
+
+        The cast sits in a view, where no rule can count its values first. The
+        session leaves the database's message out of its error on any server,
+        as it does for `veridelta run`.
+        """
         monkeypatch.chdir(tmp_path)
         with duckdb.connect(str(tmp_path / "warehouse.duckdb")) as connection:
             connection.execute(
-                f"CREATE TABLE src AS SELECT * FROM (VALUES (1, '10'), (2, '{_CANARY}')) t(id, amount)"
+                f"CREATE TABLE raw AS SELECT * FROM (VALUES (1, '10'), (2, '{_CANARY}')) t(id, amount)"
             )
             connection.execute(
-                "CREATE TABLE tgt AS SELECT * FROM (VALUES (1, '10'), (2, '11')) t(id, amount)"
+                "CREATE VIEW src AS SELECT id, CAST(amount AS INTEGER) AS amount FROM raw"
+            )
+            connection.execute(
+                "CREATE TABLE tgt AS SELECT * FROM (VALUES (1, 10), (2, 11)) t(id, amount)"
             )
         side = "  type: duckdb\n  database: warehouse.duckdb\n  pushdown: true\n"
         _write(
             tmp_path,
-            f"source:\n{side}  table: src\ntarget:\n{side}  table: tgt\nprimary_keys: [id]\n"
-            "rules: [{column_names: [amount], cast_to: Int64}]\n",
+            f"source:\n{side}  table: src\ntarget:\n{side}  table: tgt\nprimary_keys: [id]\n",
         )
 
         default = _call(Settings((tmp_path,)), {"path": "veridelta.yaml"}, tool="run_comparison")
@@ -11325,9 +11332,10 @@ class TestServer:
             tool="run_comparison",
         )
 
-        assert "ConnectorError: its message is left out" in _text(default)
-        assert _CANARY not in _text(default)
-        assert _CANARY in _text(allowed)
+        for answer in (default, allowed):
+            assert "ConnectorError: DuckDB mismatch statement on" in _text(answer)
+            assert "so this error leaves it out" in _text(answer)
+            assert _CANARY not in _text(answer)
 
     def test_it_leaves_out_a_driver_message_unless_rows_are_allowed(
         self, tmp_path: Path, mocker: MockerFixture
