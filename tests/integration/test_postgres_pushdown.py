@@ -479,6 +479,72 @@ class TestPostgresSessionSettings:
             )
 
 
+class TestPostgresErrors:
+    """Validate what a run reports when Postgres or ConnectorX stops it."""
+
+    def test_a_failed_statement_quotes_no_cell(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Ensure a cell Postgres quotes in its own error reaches no error and no shared log.
+
+        The cast sits in a view, where no rule can count its values first.
+        Postgres names the value, as in `invalid input syntax for type bigint`,
+        and the error passed it on to stderr and to the `--json` error.
+        """
+        raw = ("id int, ssn text", "(1, 'cell-078-05-1120')")
+        with _typed_tables(raw, ("id int, ssn bigint", "(1, 78051120)")) as (source, target):
+            view = f"{source}_view"
+            uri = database_source(source).uri
+            with psycopg.connect(uri, autocommit=True) as connection:
+                connection.execute(
+                    sql.SQL("CREATE VIEW {} AS SELECT id, ssn::bigint AS ssn FROM {}").format(
+                        sql.Identifier(view), sql.Identifier(source)
+                    )
+                )
+                try:
+                    with (
+                        caplog.at_level(logging.DEBUG, logger="veridelta"),
+                        pytest.raises(ConnectorError) as stopped,
+                    ):
+                        DiffEngine.run_from_configs(
+                            DiffConfig(primary_keys=["id"]),
+                            database_source(view, pushdown=True),
+                            database_source(target, pushdown=True),
+                        )
+                finally:
+                    connection.execute(
+                        sql.SQL("DROP VIEW IF EXISTS {}").format(sql.Identifier(view))
+                    )
+
+        message = str(stopped.value)
+        assert message.startswith("Postgres ")
+        assert "so this error leaves it out" in message
+        assert "cell-078-05-1120" not in message
+        shared = [r.getMessage() for r in caplog.records if r.levelno > logging.DEBUG]
+        assert not any("cell-078-05-1120" in line for line in shared)
+        debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+        assert any("cell-078-05-1120" in line for line in debug)
+
+    @pytest.mark.parametrize("pushdown", [True, False], ids=["pushdown", "local"])
+    @pytest.mark.parametrize("column", ["span interval", "price money"], ids=["interval", "money"])
+    def test_a_column_type_connectorx_stops_on_is_a_connector_error(
+        self, column: str, pushdown: bool
+    ) -> None:
+        """Ensure a panic in ConnectorX ends as a connector error on either path.
+
+        A panic is no `Exception`, so `veridelta run` ended with a traceback
+        and exit code 1, the code for drift.
+        """
+        table = (f"id int, {column}", "(1, NULL)")
+
+        with (
+            _typed_tables(table, table) as names,
+            pytest.raises(ConnectorError, match="ConnectorX stops this way on a column type"),
+        ):
+            DiffEngine.run_from_configs(
+                DiffConfig(primary_keys=["id"]),
+                *(database_source(name, pushdown=pushdown) for name in names),
+            )
+
+
 class TestPostgresPushdownRouting:
     """Validate that two opted-in Postgres tables are compared inside Postgres."""
 

@@ -11211,12 +11211,14 @@ class TestServer:
         assert allowed.is_error is True
         assert _CANARY in _text(allowed)
 
-    def test_it_leaves_out_a_cell_a_pushdown_cast_cannot_convert_unless_rows_are_allowed(
+    def test_it_leaves_out_a_cell_a_pushdown_cast_cannot_convert(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Ensure DuckDB's error for a failed `CAST`, which quotes the value, stays out by default.
+        """Ensure DuckDB's error for a failed `CAST`, which quotes the value, reaches no answer.
 
-        The cast sits in a view, where no rule can count its values first.
+        The cast sits in a view, where no rule can count its values first. The
+        session leaves the database's message out of its error on any server,
+        as it does for `veridelta run`.
         """
         monkeypatch.chdir(tmp_path)
         with duckdb.connect(str(tmp_path / "warehouse.duckdb")) as connection:
@@ -11242,9 +11244,10 @@ class TestServer:
             tool="run_comparison",
         )
 
-        assert "ConnectorError: its message is left out" in _text(default)
-        assert _CANARY not in _text(default)
-        assert _CANARY in _text(allowed)
+        for answer in (default, allowed):
+            assert "ConnectorError: DuckDB mismatch statement on" in _text(answer)
+            assert "so this error leaves it out" in _text(answer)
+            assert _CANARY not in _text(answer)
 
     def test_it_leaves_out_a_driver_message_unless_rows_are_allowed(
         self, tmp_path: Path, mocker: MockerFixture

@@ -701,8 +701,48 @@ def _read_database(
     return read
 
 
+class PanicException(BaseException):
+    """Stand in for the panic ConnectorX raises, which is no `Exception`.
+
+    Each extension built on PyO3 raises its own class of this name, apart from
+    Polars' own, when its Rust code panics.
+    """
+
+
 class TestDatabaseConnector:
     """Validate the connector that reads a database table or query into Polars."""
+
+    def test_it_reports_a_column_type_connectorx_stops_on(self, mocker: MockerFixture) -> None:
+        """Ensure a panic in ConnectorX is a connector error, not a traceback and exit code 1.
+
+        ConnectorX panics on a Postgres `interval` or `money` column. A panic
+        is no `Exception`, so the read let it through, and `veridelta run`
+        ended with a traceback and the exit code that means drift.
+        """
+        _read_database(mocker, side_effect=PanicException("not implemented: interval"))
+        uri = "postgresql://analyst@db.internal:5432/sales"
+        connector = DatabaseConnector(DatabaseConfig(uri=uri, query="SELECT * FROM spans"))
+
+        with pytest.raises(ConnectorError) as info:
+            connector.connect()
+
+        assert str(info.value) == (
+            f"Database read of the configured query from '{uri}' failed: not implemented: "
+            "interval. "
+            "ConnectorX stops this way on a column type it cannot read, such as a Postgres "
+            "interval or money column. Read the table through a query or a view that leaves "
+            "the column out or casts it to text."
+        )
+        assert info.value.__cause__ is None
+
+    def test_it_lets_an_interrupt_through(self, mocker: MockerFixture) -> None:
+        """Ensure Ctrl+C during a read stops the run, and is not reported as a failed read."""
+        _read_database(mocker, side_effect=KeyboardInterrupt())
+        uri = "postgresql://analyst@db.internal:5432/sales"
+        connector = DatabaseConnector(DatabaseConfig(uri=uri, query="SELECT * FROM spans"))
+
+        with pytest.raises(KeyboardInterrupt):
+            connector.connect()
 
     def test_it_reads_a_table_with_its_name_quoted(self, mocker: MockerFixture) -> None:
         """Ensure a table is read with each segment of its name quoted for the database."""
@@ -1856,6 +1896,86 @@ class TestPostgresPushdownSession:
         assert info.value.__cause__ is None
         assert _DATABASE_SECRET not in "".join(traceback.format_exception(info.value))
         assert quote(_DATABASE_SECRET, safe="") not in str(info.value)
+
+    def test_a_failed_statement_that_reads_rows_leaves_out_what_postgres_said(
+        self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Ensure a cell Postgres quotes reaches no error and no shared log.
+
+        Postgres names the value a cast cannot read, as in `invalid input
+        syntax for type bigint: "1.5"`. The error printed it on stderr and in
+        the `--json` error, where a local run names a column and a count.
+        """
+        read = _read_database(mocker, return_value=_setting("on"))
+        session = _postgres_session(_DATABASE_SECRET)
+        session.connect()
+        encoded = quote(_DATABASE_SECRET, safe="")
+        read.side_effect = RuntimeError(
+            f'db error: ERROR: invalid input syntax for type bigint: "cell-1.5" {encoded}'
+        )
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="veridelta.connectors"),
+            pytest.raises(ConnectorError) as info,
+        ):
+            session.execute_pushdown("SELECT 1", query_type="added")
+
+        assert str(info.value) == (
+            "Postgres added statement on 'postgresql://analyst@db.internal:5432/sales' "
+            "failed. The database's own message can quote a value from the data or part of "
+            "the statement, so this error leaves it out. The 'veridelta.connectors' logger "
+            "records it at DEBUG."
+        )
+        assert info.value.quotes_data is False
+        shared = [r.getMessage() for r in caplog.records if r.levelno > logging.DEBUG]
+        assert not any("cell-1.5" in line for line in shared)
+        debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+        assert any('invalid input syntax for type bigint: "cell-1.5" ***' in m for m in debug)
+        assert _DATABASE_SECRET not in caplog.text
+        assert encoded not in caplog.text
+
+    def test_a_probe_connectorx_stops_on_is_a_connector_error(self, mocker: MockerFixture) -> None:
+        """Ensure a panic on a column type ConnectorX cannot read ends as a connector error."""
+        read = _read_database(mocker, return_value=_setting("on"))
+        session = _postgres_session()
+        session.connect()
+        read.side_effect = PanicException("not implemented: interval")
+
+        with pytest.raises(ConnectorError) as info:
+            session.execute_pushdown("SELECT * FROM spans WHERE 1 = 0", query_type="schema")
+
+        assert str(info.value) == (
+            f"Postgres schema statement on '{_POSTGRES_URI}' failed: not implemented: interval. "
+            "ConnectorX stops this way on a column type it cannot read, such as a Postgres "
+            "interval or money column. Read the table through a query or a view that leaves "
+            "the column out or casts it to text."
+        )
+        assert info.value.__cause__ is None
+
+    def test_an_interrupt_during_a_statement_goes_through(self, mocker: MockerFixture) -> None:
+        """Ensure Ctrl+C during a statement stops the run, and is not reported as a failure."""
+        read = _read_database(mocker, return_value=_setting("on"))
+        session = _postgres_session()
+        session.connect()
+        read.side_effect = KeyboardInterrupt()
+
+        with pytest.raises(KeyboardInterrupt):
+            session.execute_pushdown("SELECT 1")
+
+    def test_a_failed_check_of_the_server_says_what_postgres_said(
+        self, mocker: MockerFixture
+    ) -> None:
+        """Ensure a refused login or a missing database still reads as one."""
+        _read_database(mocker, side_effect=RuntimeError('database "sales" does not exist'))
+
+        with pytest.raises(ConnectorError) as info:
+            _postgres_session().connect()
+
+        assert str(info.value) == (
+            "Postgres settings statement on 'postgresql://analyst@db.internal:5432/sales' "
+            'failed: database "sales" does not exist'
+        )
+        assert info.value.quotes_data is True
 
     def test_it_explains_a_missing_extra_before_connecting(self, mocker: MockerFixture) -> None:
         """Ensure a missing ConnectorX names the extra and never reaches Polars."""

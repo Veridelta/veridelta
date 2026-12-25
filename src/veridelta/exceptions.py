@@ -110,6 +110,22 @@ class ConnectorError(VerideltaError):
         self.quotes_data = quotes_data
 
 
+def is_panic(exc: BaseException) -> bool:
+    """Return whether an error is a panic in the Rust code of a driver or of Polars.
+
+    Each extension built on PyO3 raises a `PanicException` class of its own,
+    which is a `BaseException` and no `Exception`. The class cannot be
+    imported, so its name tells it.
+
+    Args:
+        exc (BaseException): The error.
+
+    Returns:
+        bool: Whether a Rust panic raised it.
+    """
+    return type(exc).__name__ == "PanicException"
+
+
 def may_quote_data(exc: BaseException) -> bool:
     """Return whether an error's message can quote values from the data.
 

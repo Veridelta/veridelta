@@ -31,6 +31,8 @@ With `pushdown_sample_rows` set, one more statement fetches a sample of the chan
 
 These counts fill every `DiffSummary` field, `column_mismatches` included. `threshold`, `match_rate_percentage`, and the drift report mean what they mean in a local run.
 
+A statement the database refuses stops the run with a `ConnectorError`, exit code 3. The probe and the check of the server read no row, so their error carries what the database said, such as a missing table or a refused login. Every other statement reads rows, and a database can quote a value or part of the statement in its message: DuckDB names the text a cast cannot convert. That error names the statement and leaves the message out, as a local run names a column and a count and never a value. To read the message, set the `veridelta.connectors` logger to `DEBUG`; see [Logging](sources.md#logging).
+
 The duplicate key check costs one grouped scan of each table over its normalized keys. A key that repeats raises `DataIntegrityError` before any count or join runs, as a local run refuses repeated keys.
 
 The count of values a `datetime_format` does not fit costs one scan of the table. It runs first, and a count above zero raises `DataIntegrityError` with the column, the side, and the count, as a local run does. The warehouse parse reads such a value as NULL, and two NULLs match, so without the count a wrong format would pass the column.

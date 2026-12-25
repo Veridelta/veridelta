@@ -146,6 +146,8 @@ A SQLite column declared without a type cannot be typed when its first rows are 
 
 A Postgres `table` keeps the declared precision and scale of each `numeric` column, so `numeric(10, 2)` arrives as `Decimal(10, 2)` with every stored digit. Veridelta reads the declarations from the `pg_attribute` catalog before the rows, so a Postgres-compatible server without that catalog needs a `query`. A `NaN` has no decimal form and fails the read; leave it out with a `query`.
 
+ConnectorX has no type for a Postgres `interval` or `money` column, and stops on a table that holds one. The run ends with a `ConnectorError` and exit code 3, whether or not the column is ignored, since every column is read. Leave the column out or cast it to text in a `query`, or in a view when the source sets `pushdown`.
+
 Any other Postgres `numeric` arrives as `Decimal(38, 10)`. Its values are rounded to ten decimal places, and a value with more than 18 digits before the decimal point fails the read. That applies to every column of a `query`, to a `numeric` declared without a precision, and to one with a precision above 38 or a negative scale.
 
 A MySQL or SQL Server `DECIMAL` arrives as `Decimal(38, 10)` too, with the same limits, whether a `table` or a `query` reads it.
@@ -402,6 +404,6 @@ logging.getLogger("veridelta.connectors").setLevel(logging.INFO)
 - `INFO` records a session or scan opening and closing. It also records each database read, pushdown statements included, with its row count and the URI with its password masked. Each DuckDB read, pushdown statements included, is recorded with its row count and `database`.
 - `INFO` also records each warehouse pushdown statement by its kind, with its duration. The kinds are `schema`, `unparsed`, `duplicates`, `count`, `mismatch`, `added`, `missing`, `columns`, and `samples`.
 - `WARNING` records a connection, a read, or a statement that fails, before the error reports it. A warehouse session that does not close cleanly is recorded with the error's type only.
-- `DEBUG` adds the driver's traceback for a session that does not close cleanly.
+- `DEBUG` adds the driver's traceback for a session that does not close cleanly. It also adds the database's own message for a pushdown statement that fails, which the error leaves out; see [Statements](pushdown.md#statements).
 
-At `INFO` and `WARNING`, log lines never contain SQL text, row values, `storage_options`, passwords, or tokens. The `DEBUG` traceback holds the driver's own text, which can echo connection details. A warehouse session closes when the run finishes, whether the run succeeded or raised.
+At `INFO` and `WARNING`, log lines never contain SQL text, row values, `storage_options`, passwords, or tokens. The `DEBUG` traceback holds the driver's own text, which can echo connection details, and the database's message can quote a value from the data or part of the statement. A warehouse session closes when the run finishes, whether the run succeeded or raised.

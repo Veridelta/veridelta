@@ -38,10 +38,12 @@ from veridelta.connectors.base import (
     PushdownQueryType,
     PushdownSession,
     ReaderConnector,
+    driver_said,
     mask_secrets,
     names_another_machine,
     optional_module,
     read_subject,
+    statement_failure,
 )
 from veridelta.connectors.sql import (
     SERVER_CHECK_TEXT,
@@ -57,7 +59,7 @@ from veridelta.connectors.sql import (
     compile_redshift_server_check,
     compile_tsql_server_checks,
 )
-from veridelta.exceptions import ConfigError, ConnectorError, missing_extra
+from veridelta.exceptions import ConfigError, ConnectorError, is_panic, missing_extra
 from veridelta.models import POSTGRES_SCHEMES, DatabaseConfig
 
 logger = logging.getLogger(__name__)
@@ -154,7 +156,11 @@ class DatabaseConnector(ReaderConnector):
         except ImportError:
             # A missing pyarrow surfaces here, and it is the same missing extra.
             raise ConnectorError(_DATABASE_EXTRA) from None
-        except Exception as exc:
+        except BaseException as exc:
+            # A panic in ConnectorX is no `Exception`. Anything else that is none, such as
+            # an interrupt, is not a failed read.
+            if not (isinstance(exc, Exception) or is_panic(exc)):
+                raise
             logger.warning(
                 "Database read of %s from %s failed after %.3fs",
                 self._subject,
@@ -163,7 +169,7 @@ class DatabaseConnector(ReaderConnector):
             )
             raise ConnectorError(
                 f"Database read of {self._subject} from '{self._config.redacted_uri}' "
-                f"failed: {_scrub(self._config, str(exc))}",
+                f"failed: {_scrub(self._config, driver_said(exc))}",
                 quotes_data=True,
             ) from None
         logger.info(
@@ -374,7 +380,11 @@ class _ConnectorXPushdownSession(PushdownSession):
             frame = pl.read_database_uri(statement, uri)
         except ImportError:
             raise ConnectorError(_DATABASE_EXTRA) from None
-        except Exception as exc:
+        except BaseException as exc:
+            # A panic in ConnectorX is no `Exception`. Anything else that is none, such as
+            # an interrupt, is not a failed statement.
+            if not (isinstance(exc, Exception) or is_panic(exc)):
+                raise
             logger.warning(
                 "%s %s statement on %s failed after %.3fs",
                 self._backend,
@@ -382,10 +392,10 @@ class _ConnectorXPushdownSession(PushdownSession):
                 self._config.redacted_uri,
                 time.perf_counter() - started,
             )
-            raise ConnectorError(
-                f"{self._backend} {query_type} statement on '{self._config.redacted_uri}' "
-                f"failed: {_scrub(self._config, str(exc))}",
-                quotes_data=True,
+            raise statement_failure(
+                f"{self._backend} {query_type} statement on '{self._config.redacted_uri}'",
+                query_type,
+                _scrub(self._config, driver_said(exc)),
             ) from None
         logger.info(
             "Ran %s %s statement on %s in %.3fs, %d rows",

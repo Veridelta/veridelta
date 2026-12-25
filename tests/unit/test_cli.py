@@ -580,6 +580,39 @@ class TestCommandLineInterface:
         assert "Unexpected System Error\nPanicException: not yet implemented" in captured.err
         assert json.loads(captured.out)["error"]["type"] == "PanicException"
 
+    def test_main_exits_3_when_a_driver_panics(
+        self, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure a panic in any extension built on PyO3 is an error, as one in Polars is.
+
+        Each such extension raises its own `PanicException`, which Polars'
+        class does not cover: one from ConnectorX ended a run with a traceback
+        and exit code 1.
+        """
+        panic = type("PanicException", (BaseException,), {"__module__": "pyo3_runtime"})
+        mocker.patch("veridelta.cli.load_config", return_value=(MagicMock(), None, None))
+        mocker.patch(
+            "veridelta.cli.DiffEngine.run_from_configs",
+            side_effect=panic("not implemented: interval"),
+        )
+        mocker.patch("veridelta.cli.sys.argv", ["veridelta", "run", "-c", "a.yaml", "--json"])
+
+        with pytest.raises(SystemExit) as stopped:
+            main()
+
+        captured = capsys.readouterr()
+        assert stopped.value.code == 3
+        assert "Unexpected System Error\nPanicException: not implemented" in captured.err
+        assert json.loads(captured.out)["error"]["type"] == "PanicException"
+
+    def test_main_lets_an_interrupt_through(self, mocker: MockerFixture) -> None:
+        """Ensure Ctrl+C is not reported as a failed command."""
+        mocker.patch("veridelta.cli.run", side_effect=KeyboardInterrupt())
+        mocker.patch("veridelta.cli.sys.argv", ["veridelta", "run", "-c", "a.yaml"])
+
+        with pytest.raises(KeyboardInterrupt):
+            main()
+
     def test_main_parses_arguments_and_delegates_to_run(self, mocker: MockerFixture) -> None:
         """Ensure the main entrypoint correctly routes the run command and exits."""
         mock_run = mocker.patch("veridelta.cli.run", return_value=0)

@@ -23,8 +23,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from polars.exceptions import PanicException
-
 from veridelta import __version__
 from veridelta._provenance import collect_provenance
 from veridelta._terminal import printable, printable_text, printable_yaml
@@ -35,7 +33,7 @@ from veridelta.engine import (
     DEFAULT_MIN_SUPPORT,
     DiffEngine,
 )
-from veridelta.exceptions import ConfigError, VerideltaError
+from veridelta.exceptions import ConfigError, VerideltaError, is_panic
 from veridelta.mcp_server import DEFAULT_ROW_CAP, Settings, allowed_host, serve
 from veridelta.models import Baseline
 from veridelta.outputs import OUTPUTS, error_report, output_json_schema, validation_report
@@ -956,9 +954,11 @@ def main() -> None:
     with _verbose_logging(getattr(args, "verbose", False)):
         try:
             code = commands[args.command](args)
-        except PanicException as exc:
-            # A panic in Polars is no `Exception`, so no command catches it, and an
-            # uncaught one would exit 1, the code for drift.
+        except BaseException as exc:
+            # A panic in Polars or in a driver is no `Exception`, so no command catches
+            # it, and an uncaught one would exit 1, the code for drift.
+            if not is_panic(exc):
+                raise
             code = _report_failure(exc, as_json=bool(getattr(args, "json", False)))
     sys.exit(code)
 

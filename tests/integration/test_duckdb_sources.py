@@ -9,6 +9,7 @@ for a signed-in one where a test needs DuckDB's own answer, and
 `test_motherduck_hold.py` asks MotherDuck itself, with an account.
 """
 
+import logging
 import os
 import sqlite3
 import sys
@@ -638,6 +639,53 @@ class TestDuckDBPushdown:
 
         assert local.summary.is_match is True
 
+    def test_a_failed_statement_quotes_no_cell_and_no_sql(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Ensure a cell DuckDB quotes in its own error reaches neither the error nor a shared log.
+
+        The cast sits in a view, where no rule can count its values first.
+        DuckDB names the value and shows the line of the statement, and the
+        error passed both on to stderr and to the `--json` error.
+        """
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            "CREATE TABLE raw AS SELECT 1 AS id, 'cell-078-05-1120' AS ssn",
+            "CREATE VIEW legacy AS SELECT id, CAST(ssn AS BIGINT) AS ssn FROM raw",
+            "CREATE TABLE modern AS SELECT 1 AS id, 78051120 AS ssn",
+        )
+        config = DiffConfig(primary_keys=["id"])
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="veridelta"),
+            pytest.raises(ConnectorError) as stopped,
+        ):
+            DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+
+        message = str(stopped.value)
+        assert message.startswith("DuckDB ")
+        assert "so this error leaves it out" in message
+        assert "cell-078-05-1120" not in message
+        assert "SELECT" not in message
+        shared = [r.getMessage() for r in caplog.records if r.levelno > logging.DEBUG]
+        assert not any("cell-078-05-1120" in line or "SELECT" in line for line in shared)
+        debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+        assert any("Could not convert string 'cell-078-05-1120'" in line for line in debug)
+
+    def test_a_missing_table_still_reads_as_one(self, tmp_path: Path) -> None:
+        """Ensure the probe, which reads no row, says what DuckDB said without its SQL."""
+        database = _duckdb(tmp_path / "warehouse.duckdb", "CREATE TABLE modern AS SELECT 1 AS id")
+
+        with pytest.raises(ConnectorError) as stopped:
+            DiffEngine.run_from_configs(
+                DiffConfig(primary_keys=["id"]), *_sides(database, pushdown=True)
+            )
+
+        message = str(stopped.value)
+        assert "Table with name legacy does not exist" in message
+        assert "LINE 1" not in message
+        assert "SELECT" not in message
+
     def test_it_counts_repeated_keys_exactly_under_a_column_collation(self, tmp_path: Path) -> None:
         """Ensure the keys `A` and `a` in one `NOCASE` column are two keys, as locally."""
         database = _duckdb(
@@ -1125,7 +1173,7 @@ class TestDuckDBFilesBesideTheDatabase:
 
     @pytest.mark.usefixtures("_little_memory")
     def test_it_spills_nowhere_when_sandboxed_where_duckdbs_folders_do_not_hold(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         """Ensure a sandboxed query that would spill fails, and leaves no file in the roots.
 
@@ -1137,10 +1185,13 @@ class TestDuckDBFilesBesideTheDatabase:
 
         with (
             sandboxed([tmp_path]),
-            pytest.raises(ConnectorError, match="File system LocalFileSystem has been disabled"),
+            caplog.at_level(logging.DEBUG, logger="veridelta.connectors"),
+            pytest.raises(ConnectorError, match=r"DuckDB mismatch statement on .* failed"),
         ):
             _spilled(database)
 
+        # The error of a statement that reads rows leaves out what DuckDB said; the log has it.
+        assert "File system LocalFileSystem has been disabled" in caplog.text
         assert sorted(path.name for path in tmp_path.iterdir()) == ["w.duckdb"]
 
 

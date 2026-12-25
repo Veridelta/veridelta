@@ -64,6 +64,7 @@ from veridelta.connectors.base import (
     mask_secrets,
     optional_module,
     read_subject,
+    statement_failure,
 )
 from veridelta.connectors.sql import (
     SQLDialect,
@@ -506,10 +507,10 @@ class DuckDBPushdownSession(PushdownSession):
                 self._config.database,
                 time.perf_counter() - started,
             )
-            raise ConnectorError(
-                f"DuckDB {query_type} statement on '{self._config.database}' failed: "
-                f"{mask_secrets(str(exc), self._token)}",
-                quotes_data=True,
+            raise statement_failure(
+                f"DuckDB {query_type} statement on '{self._config.database}'",
+                query_type,
+                mask_secrets(str(exc), self._token),
             ) from None
         logger.info(
             "Ran DuckDB %s statement on %s in %.3fs, %d rows",
