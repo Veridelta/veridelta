@@ -805,6 +805,13 @@ class TestDatetimeFormatParity:
                 "1 value does",
                 id="one-value-in-the-target",
             ),
+            pytest.param(
+                ["05/01/2026 ", "01/03/2026\t", "02/03/2026\n"],
+                ["05/01/2026", "01/03/2026", "02/03/2026"],
+                "source",
+                "3 values do",
+                id="whitespace-after-a-date",
+            ),
         ],
     )
     def test_a_value_the_format_does_not_fit_stops_both_paths(
@@ -832,6 +839,34 @@ class TestDatetimeFormatParity:
 
         assert str(local.value) == expected
         assert str(pushdown.value) == expected
+
+    @pytest.mark.only_on("duckdb", "motherduck", reason="It pins what DuckDB's own parser reads.")
+    @pytest.mark.parametrize(
+        ("value", "datetime_format"),
+        [
+            pytest.param("+2026-01-05", "%Y-%m-%d", id="a-sign-before-the-year"),
+            pytest.param("2026- 01-05", "%Y-%m-%d", id="a-space-before-a-month"),
+            pytest.param("2026-01-05 10:00:60", "%Y-%m-%d %H:%M:%S", id="the-second-60"),
+        ],
+    )
+    def test_duckdb_reads_less_text_than_a_local_parse(
+        self, value: str, datetime_format: str
+    ) -> None:
+        """Pin the documented difference: text only Polars' parser reads stops a pushdown run.
+
+        Stopping hides nothing, where reading the value another way could.
+        """
+        frame = pl.DataFrame({"id": [1], "ts": [value]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[DiffRule(column_names=["ts"], datetime_format=datetime_format)],
+        )
+
+        local = run_local(config, frame, frame)
+        with pytest.raises(DataIntegrityError, match="1 value does not fit it in the source"):
+            run_pushdown(config, frame, frame)
+
+        assert local.summary.is_match is True
 
     def test_a_key_the_format_does_not_fit_stops_both_paths(self) -> None:
         """Ensure a parsed key fails as a value the format does not fit, not as a repeated key."""
@@ -1985,6 +2020,92 @@ class TestToleranceScopeParity:
 
 class TestNumericComparisonParity:
     """Validate that both paths compare numbers by value, whatever their storage."""
+
+    @pytest.mark.only_on(
+        "duckdb", "postgres", "motherduck", reason="No run has shown the others' result."
+    )
+    @pytest.mark.parametrize(
+        ("sentinel", "expected_changed"),
+        [
+            pytest.param(0.1, 1, id="a-number-32-bits-round"),
+            pytest.param(0.5, 0, id="a-number-32-bits-hold"),
+        ],
+    )
+    def test_a_sentinel_on_a_32_bit_float_compares_as_64_bits(
+        self, sentinel: float, expected_changed: int
+    ) -> None:
+        """Ensure a numeric sentinel meets a 32-bit float as a local run compares them.
+
+        Polars widens the column to 64 bits, where the stored `0.1` is
+        `0.10000000149`, so the sentinel `0.1` never meets it. DuckDB narrowed
+        the sentinel instead, read the value as null, and matched a null target.
+        """
+        schema = {"id": pl.Int64, "val": pl.Float32}
+        src = pl.DataFrame({"id": [1], "val": [sentinel]}, schema=schema)
+        tgt = pl.DataFrame({"id": [1], "val": [None]}, schema=schema)
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["val"], null_values=[sentinel])]
+        )
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.changed_count == expected_changed
+
+    @pytest.mark.only_on(
+        "duckdb", "postgres", "motherduck", reason="It pins what these two engines compute."
+    )
+    def test_a_decimal_at_the_edge_of_a_relative_tolerance_differs(self) -> None:
+        """Pin the documented difference: a database computes a decimal's limit exactly.
+
+        A local run computes the limit in floating point, where a tenth of
+        `0.70` is `0.06999999999999999`, so `0.77` falls outside it. One cent
+        further, both paths report the row.
+        """
+        cents = {"val": pl.Decimal(10, 2)}
+        src = pl.DataFrame({"id": [1, 2], "val": [Decimal("0.70")] * 2}, schema_overrides=cents)
+        tgt = pl.DataFrame(
+            {"id": [1, 2], "val": [Decimal("0.77"), Decimal("0.78")]}, schema_overrides=cents
+        )
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["val"], relative_tolerance=0.1)]
+        )
+
+        local = run_local(config, src, tgt)
+        pushdown, _ = run_pushdown(config, src, tgt)
+
+        assert local.summary.changed_count == 2
+        assert pushdown.summary.changed_count == 1
+
+    @pytest.mark.only_on(
+        "duckdb", "postgres", "motherduck", reason="It pins how these two engines lowercase."
+    )
+    @pytest.mark.parametrize(
+        ("source", "target", "local_changed", "pushdown_changed"),
+        [
+            pytest.param("\u0130", "i\u0307", 0, 1, id="a-dotted-capital-i-against-its-two-marks"),
+            pytest.param("\u0130", "i", 1, 0, id="a-dotted-capital-i-against-a-plain-one"),
+            pytest.param("ΟΔΟΣ", "οδος", 0, 1, id="a-final-sigma"),
+        ],
+    )
+    def test_case_insensitive_differs_on_letters_a_database_lowercases_another_way(
+        self, source: str, target: str, local_changed: int, pushdown_changed: int
+    ) -> None:
+        """Pin the documented difference: `lower` in DuckDB and Postgres is not Polars' lowercase.
+
+        Polars writes `İ` as `i` and a combining dot, and a final `Σ` as `ς`.
+        Both databases write a plain `i`, and the sigma that is not final.
+        """
+        src = pl.DataFrame({"id": [1], "val": [source]})
+        tgt = pl.DataFrame({"id": [1], "val": [target]})
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["val"], case_insensitive=True)]
+        )
+
+        local = run_local(config, src, tgt)
+        pushdown, _ = run_pushdown(config, src, tgt)
+
+        assert local.summary.changed_count == local_changed
+        assert pushdown.summary.changed_count == pushdown_changed
 
     @pytest.mark.parametrize(
         ("source", "target", "tolerance", "expected_changed"),

@@ -733,6 +733,27 @@ class TestDuckDBPushdown:
 
         assert pushdown.summary.is_match is True
 
+    def test_pushdown_compares_a_hugeint_of_39_digits(self, tmp_path: Path) -> None:
+        """Pin the documented difference: only pushdown reads a `HUGEINT` past 38 digits.
+
+        DuckDB hands the column to Polars as a decimal of 38 digits, which
+        cannot hold the value, so a local read stops inside Polars.
+        """
+        largest = 2**127 - 1
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            f"CREATE TABLE legacy AS SELECT 1 AS id, {largest}::HUGEINT AS total "
+            f"UNION ALL SELECT 2, {largest}::HUGEINT",
+            f"CREATE TABLE modern AS SELECT 1 AS id, {largest}::HUGEINT AS total "
+            f"UNION ALL SELECT 2, {largest - 1}::HUGEINT",
+        )
+        config = DiffConfig(primary_keys=["id"])
+
+        pushdown = DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+
+        assert pushdown.summary.changed_count == 1
+        assert pushdown.summary.column_mismatches == {"total": 1}
+
     def test_a_failed_statement_quotes_no_cell_and_no_sql(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:

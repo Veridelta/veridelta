@@ -630,6 +630,32 @@ class TestPostgresPushdownRouting:
                     DiffConfig(primary_keys=["id"]), source, database_source(target_table)
                 )
 
+    def test_pushdown_compares_a_nan_a_local_read_cannot_hold(self) -> None:
+        """Pin the documented difference: only pushdown reads a `numeric` NaN.
+
+        Postgres counts one NaN as equal to another and as different from
+        every number, where a local read stops on the first one.
+        """
+        frame = pl.DataFrame(
+            {"id": [1, 2], "val": [Decimal("1.50"), Decimal("2.50")]},
+            schema={"id": pl.Int64(), "val": pl.Decimal(10, 2)},
+        )
+
+        with loaded_tables(frame, frame) as (source_table, target_table):
+            source = database_source(source_table, pushdown=True)
+            with psycopg.connect(source.uri, autocommit=True) as connection:
+                for table, keys in ((source_table, "(1, 2)"), (target_table, "(1)")):
+                    update = sql.SQL("UPDATE {} SET val = 'NaN' WHERE id IN " + keys)
+                    connection.execute(update.format(sql.Identifier(table)))
+            result = DiffEngine.run_from_configs(
+                DiffConfig(primary_keys=["id"]),
+                source,
+                database_source(target_table, pushdown=True),
+            )
+
+        assert result.summary.changed_count == 1
+        assert result.summary.column_mismatches == {"val": 1}
+
 
 class TestPostgresPartitionedReads:
     """Validate a partitioned `table` read against a live Postgres."""

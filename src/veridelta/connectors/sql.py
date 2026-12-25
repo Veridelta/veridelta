@@ -362,6 +362,27 @@ _PARSE_FUNCTIONS: Final[dict[SQLDialect, str]] = {
 """Each dialect's non-throwing parse. It reads a value the format does not fit as NULL,
 which `compile_unparsed_query` counts before any comparison runs."""
 
+_WIDENED_FLOAT_SENTINELS: Final[dict[SQLDialect, str]] = {
+    SQLDialect.DUCKDB: "CAST({} AS DOUBLE)",
+}
+"""How a dialect reads a 32-bit float before it meets a numeric sentinel.
+
+Polars compares the column with the sentinel as two 64-bit floats, where the
+stored `0.1` is `0.10000000149`, so the sentinel `0.1` never meets it. DuckDB
+narrows the sentinel to 32 bits instead, unless the column is widened first.
+Postgres widens the column by itself, and no run has shown what the others do.
+"""
+
+_PARSED_PAST_THE_FORMAT: Final[dict[SQLDialect, str]] = {
+    SQLDialect.DUCKDB: r"regexp_matches({}, '[ \t\n\r\f\v]$')",
+}
+"""How a dialect tests for text its parse reads although the format does not fit it.
+
+DuckDB's `try_strptime` reads a value with whitespace after the date, where
+Polars stops on it, so `compile_unparsed_query` counts such a value too. No
+run has shown what the other dialects' parsers read past a format.
+"""
+
 _DATETIME_FORMAT_REFUSALS: Final[dict[SQLDialect, str]] = {
     SQLDialect.POSTGRES: (
         "it has no parse that returns NULL for a value it cannot read, so one bad row would "
@@ -2355,7 +2376,11 @@ class SQLPushdownCompiler:
             )
             if converts is None:
                 parsed = self._apply_datetime_format(text, rule, dtype)
-                unparsed.append(f"{text} IS NOT NULL AND {parsed} IS NULL")
+                misfit = f"{parsed} IS NULL"
+                past = _PARSED_PAST_THE_FORMAT.get(self.dialect)
+                if past is not None:
+                    misfit = f"({misfit} OR {past.format(text)})"
+                unparsed.append(f"{text} IS NOT NULL AND {misfit}")
                 columns.append((target_column, str(rule.datetime_format)))
             else:
                 unconverted.append(f"{text} IS NOT NULL AND NOT {converts(text)}")
@@ -2510,7 +2535,7 @@ class SQLPushdownCompiler:
             if dtype is None
             else usable_sentinels(rule.null_values, dtype)
         )
-        expr = self._apply_null_values(expr, sentinels)
+        expr = self._apply_null_values(expr, sentinels, dtype)
         if self._is_text_side(dtype):
             expr = self._apply_regex_replace(expr, rule)
             expr = self._apply_whitespace(expr, rule)
@@ -2807,7 +2832,9 @@ class SQLPushdownCompiler:
             raise ConnectorError(f"SQL integer operands must be int, got {value!r}.")
         return str(value)
 
-    def _apply_null_values(self, expr: str, sentinels: Sequence[SentinelValue]) -> str:
+    def _apply_null_values(
+        self, expr: str, sentinels: Sequence[SentinelValue], dtype: pl.DataType | None
+    ) -> str:
         """Coerce sentinel values to NULL with a single `CASE` expression."""
         if not sentinels:
             return expr
@@ -2815,6 +2842,9 @@ class SQLPushdownCompiler:
         # Sentinels are stage 1, so `expr` is a bare column and repeating it costs nothing.
         # Text sentinels survive type filtering only on a text column, so they compare exactly.
         test = self._exact(expr) if any(isinstance(value, str) for value in sentinels) else expr
+        widened = _WIDENED_FLOAT_SENTINELS.get(self.dialect)
+        if widened is not None and isinstance(dtype, pl.Float32):
+            test = widened.format(expr)
         return f"CASE WHEN {test} IN ({rendered}) THEN NULL ELSE {expr} END"
 
     def _sentinel_literal(self, value: SentinelValue) -> str:

@@ -406,6 +406,28 @@ class TestPredicateCompilation:
         assert 'CASE WHEN "tgt"."amount" IN (\'N/A\') THEN NULL' in sql
         assert "FALSE)" not in sql
 
+    def test_duckdb_widens_a_32_bit_float_before_a_sentinel(self) -> None:
+        """Ensure DuckDB compares a 32-bit float with a sentinel as two 64-bit floats, as Polars does.
+
+        DuckDB narrows the sentinel `0.1` to 32 bits, so it met the stored
+        `0.1` that a local run reads as `0.10000000149`. Only the test widens:
+        the value the comparison reads stays the column.
+        """
+        rule = DiffRule(column_names=["amount"], null_values=[0.1])
+
+        narrow = _duckdb().compile_column_predicate(
+            rule, "amount", source_dtype=pl.Float32(), target_dtype=pl.Float64()
+        )
+        elsewhere = _snowflake().compile_column_predicate(
+            rule, "amount", source_dtype=pl.Float32(), target_dtype=pl.Float32()
+        )
+
+        assert (
+            'CASE WHEN CAST("src"."amount" AS DOUBLE) IN (0.1) THEN NULL ELSE "src"."amount" END'
+        ) in narrow
+        assert 'CASE WHEN "tgt"."amount" IN (0.1) THEN NULL ELSE "tgt"."amount" END' in narrow
+        assert "CAST(" not in elsewhere
+
     def test_it_skips_the_case_wrapper_when_no_sentinel_applies(self) -> None:
         """Ensure a column no sentinel fits compares as a bare identifier."""
         rule = DiffRule(column_names=["amount"], null_values=["N/A"])
@@ -1692,10 +1714,26 @@ class TestUnparsedQuery:
         )
         assert query.statement == (
             f"SELECT COALESCE(SUM(CASE WHEN {text} IS NOT NULL AND "
-            f"try_strptime({text}, '%Y-%m-%d') IS NULL THEN 1 ELSE 0 END), 0) "
+            f"(try_strptime({text}, '%Y-%m-%d') IS NULL OR "
+            rf"regexp_matches({text}, '[ \t\n\r\f\v]$')) THEN 1 ELSE 0 END), 0) "
             'AS "_veridelta_unparsed_0" FROM "s" AS "src"'
         )
         assert query.columns == (("seen", "%Y-%m-%d"),)
+
+    def test_only_duckdb_counts_text_its_parse_reads_past_the_format(self) -> None:
+        """Ensure whitespace after a date, which only DuckDB's parse is known to read, is counted there.
+
+        `try_strptime` reads `2026-01-05` with a space after it, and Polars
+        stops on it, so the pair passed in place where a local run stops.
+        """
+        rules = [DiffRule(column_names=["seen"], datetime_format="%Y-%m-%d")]
+        types = {"id": pl.Int64(), "seen": pl.String()}
+
+        for compiler in (_snowflake(), _databricks()):
+            query = compiler.compile_unparsed_query("s", ["id"], rules, is_source=True, types=types)
+
+            assert query is not None
+            assert "regexp" not in query.statement.lower()
 
     def test_a_side_that_holds_timestamps_has_nothing_to_count(self) -> None:
         """Ensure a side the format does not parse gets no statement."""
