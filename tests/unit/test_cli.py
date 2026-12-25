@@ -23,7 +23,7 @@ from pytest_mock import MockerFixture
 from tests.otlp_collector import running_collector
 from veridelta import __version__
 from veridelta.cli import (  # pyright: ignore[reportPrivateUsage]
-    _verbose_logging,
+    _logging,
     build_parser,
     crosswalk,
     main,
@@ -2011,7 +2011,7 @@ class TestVerboseLogging:
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """Ensure a log line naming something from a source prints nothing a runner acts on."""
-        with _verbose_logging(True):
+        with _logging(verbose=True, warnings=False):
             logging.getLogger("veridelta.test").info("Read %s", "t ##[error]x\n::warning::y")
 
         err = capsys.readouterr().err
@@ -2044,6 +2044,109 @@ class TestVerboseLogging:
         printed = captured.out + captured.err
         assert _DATABASE_PASSWORD not in printed
         assert encoded not in printed
+
+
+_SKIPPED_CONFIG = """\
+source:
+  path: source.csv
+target:
+  path: target.csv
+primary_keys: [id]
+rules:
+  - column_names: [status]
+    absolute_tolerance: 0.1
+  - column_names: [status]
+    case_insensitive: true
+"""
+"""Two rules for one column of text, the first with a tolerance, which text skips."""
+
+_SHADOWED_WARNING = (
+    "WARNING veridelta.engine: rules[1] names 'status', which rules[0] governs, so its "
+    "settings do nothing for that column."
+)
+_SKIPPED_WARNING = (
+    "WARNING veridelta.engine: rules[0] sets absolute_tolerance on 'status', which holds "
+    "String in the source and String in the target, so the setting does nothing there."
+)
+
+
+class TestSkippedRuleWarnings:
+    """Validate that a run prints a rule or a setting it skips, with no flag to ask for it.
+
+    A rule that does nothing leaves the drift it was written for in the
+    report, and a user who is told nothing reads that as a wrong rule.
+    """
+
+    @pytest.fixture(autouse=True)
+    def files(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Write the configuration and two files that differ only in case."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "veridelta.yaml").write_text(_SKIPPED_CONFIG)
+        pl.DataFrame({"id": [1, 2, 3], "status": ["open", "shut", "held"]}).write_csv(
+            tmp_path / "source.csv"
+        )
+        pl.DataFrame({"id": [1, 2, 3], "status": ["OPEN", "SHUT", "HELD"]}).write_csv(
+            tmp_path / "target.csv"
+        )
+
+    @staticmethod
+    def _main(mocker: MockerFixture, *arguments: str) -> object:
+        """Run `veridelta` with the arguments given, and return its exit code."""
+        mocker.patch("veridelta.cli.sys.argv", ["veridelta", *arguments])
+        with pytest.raises(SystemExit) as stopped:
+            main()
+        return stopped.value.code
+
+    @pytest.mark.parametrize(
+        "flags", [(), ("--quiet",), ("--json",)], ids=["plain", "quiet", "json"]
+    )
+    def test_a_run_prints_both_warnings_on_stderr(
+        self, mocker: MockerFixture, capsys: pytest.CaptureFixture[str], flags: tuple[str, ...]
+    ) -> None:
+        """Ensure a plain run names the rule and the setting it skips, and stdout stays the result."""
+        logger = logging.getLogger("veridelta.engine")
+        before = (list(logger.handlers), logger.level)
+
+        code = self._main(mocker, "run", *flags)
+        captured = capsys.readouterr()
+
+        assert code == 1
+        assert _SHADOWED_WARNING in captured.err
+        assert _SKIPPED_WARNING in captured.err
+        assert "veridelta.engine" not in captured.out
+        assert (list(logger.handlers), logger.level) == before
+
+    def test_a_run_prints_no_other_record(
+        self, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure the records of a read stay behind `--verbose`."""
+        self._main(mocker, "run")
+
+        err = capsys.readouterr().err
+        assert "INFO" not in err
+        assert err.count("WARNING") == 2
+
+    def test_verbose_prints_each_warning_once_too(
+        self, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure `--verbose` adds the other records and no second copy of a warning."""
+        self._main(mocker, "run", "--verbose")
+
+        err = capsys.readouterr().err
+        assert "INFO veridelta." in err
+        assert err.count(_SHADOWED_WARNING) == 1
+        assert err.count(_SKIPPED_WARNING) == 1
+
+    def test_suggest_prints_none_unasked(
+        self, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure `suggest` stays quiet: each rule it tries draws a warning the file never earned."""
+        code = self._main(mocker, "suggest")
+        err = capsys.readouterr().err
+
+        assert code == 0
+        assert "status: case_insensitive true explains 3 of 3 differing rows" in err
+        assert "WARNING" not in err
 
 
 _DRIFT_CONFIG = """\

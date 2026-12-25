@@ -120,7 +120,7 @@ warning: rules[2] names 'amount', which rules[0] governs, so its settings do not
 
 `validate` warns about a second rule for one column, with or without `--schemas`. The first rule that names the column governs it, so move the settings of the other into it.
 
-A run writes both warnings to its log, which `veridelta run --verbose` prints.
+`veridelta run` prints both warnings on stderr, as lines that start with `WARNING veridelta.engine:`.
 
 ## Pushdown refuses a column of two types
 

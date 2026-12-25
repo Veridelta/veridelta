@@ -8,7 +8,8 @@ stdout. So `veridelta run --json | jq` needs no filtering, and the rules that
 `veridelta crosswalk` and `veridelta suggest` print can be redirected straight into a file. Under
 `--json`, a command that cannot finish prints its error there as one JSON
 object, and exits with `EXIT_ERROR` rather than the code for drift. With
-`--verbose`, Veridelta's own log records join the progress on stderr.
+`--verbose`, Veridelta's own log records join the progress on stderr. A run
+prints its warnings about a rule or a setting it skips there without the flag.
 """
 
 import argparse
@@ -59,7 +60,7 @@ DEFAULT_CONFIG = "veridelta.yaml"
 """The configuration file a command reads when `-c` names none."""
 
 _LOG_FORMAT = "%(levelname)s %(name)s: %(message)s"
-"""How `--verbose` prints a record: its level, the logger that wrote it, and the message."""
+"""How a log record prints: its level, the logger that wrote it, and the message."""
 
 
 def _progress(message: str, *, quiet: bool) -> None:
@@ -77,23 +78,26 @@ class _PrintableFormatter(logging.Formatter):
 
 
 @contextmanager
-def _verbose_logging(enabled: bool) -> Generator[None, None, None]:
-    """Print Veridelta's own log records to stderr at INFO while a command runs.
+def _logging(*, verbose: bool, warnings: bool) -> Generator[None, None, None]:
+    """Print Veridelta's own log records to stderr while a command runs.
 
-    Only the `veridelta` logger gets the handler, so the drivers' loggers stay
-    quiet. The handler is built here, so it writes to the `sys.stderr` of the
-    moment. Removing it afterwards means a second command in the same process
-    prints each record once.
+    With `verbose`, the `veridelta` logger prints at INFO. Otherwise, with
+    `warnings`, the `veridelta.engine` logger prints its warnings: a rule or a
+    setting the comparison skips, which names columns and settings and no
+    value. Only Veridelta's loggers get the handler, so the drivers' loggers
+    stay quiet. The handler is built here, so it writes to the `sys.stderr` of
+    the moment. Removing it afterwards means a second command in the same
+    process prints each record once.
     """
-    if not enabled:
+    if not (verbose or warnings):
         yield
         return
-    logger = logging.getLogger("veridelta")
+    logger = logging.getLogger("veridelta" if verbose else "veridelta.engine")
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(_PrintableFormatter(_LOG_FORMAT))
     level = logger.level
     logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
+    logger.setLevel(logging.INFO if verbose else logging.WARNING)
     try:
         yield
     finally:
@@ -950,8 +954,10 @@ def main() -> None:
         "schema": schema,
         "mcp": mcp,
     }
-    # `schema` reads no configuration and logs nothing, so it has no `--verbose`.
-    with _verbose_logging(getattr(args, "verbose", False)):
+    # `schema` reads no configuration and logs nothing, so it has no `--verbose`. Only a
+    # run warns unasked: `suggest` tries rules of its own, each of which draws a warning,
+    # and the server's stderr belongs to the program that started it.
+    with _logging(verbose=getattr(args, "verbose", False), warnings=args.command == "run"):
         try:
             code = commands[args.command](args)
         except BaseException as exc:

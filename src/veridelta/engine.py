@@ -1197,8 +1197,8 @@ class DiffEngine:
 
         A rule that names a column another rule governs, and a setting the
         column's types skip, such as a tolerance on dates, do nothing. The run
-        says so in a warning on the `veridelta.engine` logger, as
-        `check_configs` does in a finding.
+        says so in a warning on the `veridelta.engine` logger, which
+        `veridelta run` prints on stderr, as `check_configs` does in a finding.
 
         Args:
             baseline (Baseline | None): Drift to accept: rows by kind and key, and

@@ -88,6 +88,14 @@ A line names its source by host, account, project, database, or table, and masks
 
 When a read or a statement fails, a warning names it and how long it ran, and the error follows. `--verbose` changes nothing else: stdout keeps the report or the JSON, and `--quiet` still drops the progress messages.
 
+`veridelta run` prints two warnings without the flag: a rule that names a column another rule governs, and a setting the column's types skip. Each names rules, columns, and types, and no value:
+
+```text
+WARNING veridelta.engine: rules[1] names 'status', which rules[0] governs, so its settings do nothing for that column. One rule governs each column: merge the two.
+```
+
+`--quiet` and `--json` keep them, on stderr. `veridelta validate` reports the same two as findings. `suggest`, `crosswalk`, and `mcp` print them only with `--verbose`.
+
 ## Text from the data
 
 A column name, a key value, or an error can carry text from the data, and a terminal or a CI runner acts on some of it. A line break can start a line of its own, and an escape sequence can recolor or hide the output. GitHub Actions runs a line that opens with `::` as a command, and reads `##[` as one anywhere in a line.
@@ -147,7 +155,7 @@ With `--schemas`, `validate` also connects and checks the rules against each sid
 - A name in a rule's `column_names` that neither side has, after `normalize_column_names` when it is on, is a warning. Such a rule does nothing. That is safe, since it only fails to forgive, but a misspelled name would otherwise go unnoticed.
 - A setting that the column's types skip is a warning, where the rule names the column. A tolerance on a column of dates or of text, `case_insensitive` on a column of numbers, and a `datetime_format` on a column both sides store as dates are such settings. A rule with a `pattern` draws none, since it is written for columns of several types, as a global default is.
 
-A run returns no findings, so it writes these two warnings, about a rule and about a setting it skips, to its log, which `--verbose` prints.
+A run returns no findings, so `veridelta run` prints these two warnings, about a rule and about a setting it skips, on stderr as log lines, with no flag; see [Logging](#logging).
 
 Errors print to stdout as `error:` lines and warnings as `warning:` lines. With `--json`, they print as one object with `config`, `valid`, `errors`, `warnings`, and `findings`. Each finding carries its `severity`, its `message`, and its `locations` in the file. A location is a `path` of keys and indexes from the root, such as `["rules", 0, "regex_replace"]`, or the `line` and `column` of a parse error, both counted from 1. Each location has the message for that place. A problem the text does not place, such as a missing block, has no location. The verdict goes to stderr.
 
