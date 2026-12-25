@@ -208,7 +208,7 @@ The attacker is an agent steered by text it read, such as a file, a web page, or
 
 A server started without `--allow-row-values` protects three things:
 
-- Row values stay out of what a tool returns. An answer holds counts, column names, and types, and the tools that return rows refuse.
+- Row values stay out of what a tool returns. An answer holds counts, column names, and types, and the tools that return rows refuse. One case passes: a first row of plain words, in a file with no header row, reads as column names. The bullets on a file's column names under [Controls](#controls) say which rows pass. Keep such a file out of the roots, since an agent that writes the configuration can leave out `has_header: false`.
 - Files outside the roots are not read, and neither is a host the server was not started with.
 - Credentials in the server's environment are not echoed. An answer masks each one.
 

@@ -61,7 +61,7 @@ A different hash means the run read a file the commit does not hold, such as one
 
 ## Checking what a report compared
 
-A configuration can name its sides through `${NAME}`, so one file, with one hash, runs on staging and on production. The record's `source` and `target` hold each side as the run read it, with the reference expanded, and without a URL's query or login. Check them against the data the approval covers. The record holds no hash of the data: a file or a table that changes under the same name leaves the same record. `engine`, `dialect`, `python_version`, `polars_version`, and `platform` say what computed the verdict, so a later run that disagrees can be told apart by its environment.
+A configuration can name its sides through `${NAME}`, so one file, with one hash, runs on staging and on production. The record's `source` and `target` hold each side as the run read it, with the reference expanded, and without a URL's query or login. Check them against the data the approval covers. A database, DuckDB, or warehouse side is recorded by its table alone, without its server, file, or account. So a `${NAME}` in a `uri`, a `database`, or a connection field leaves the same record on staging and on production. Put the reference in `table`, or keep one configuration file for each environment, to tell those runs apart. The record holds no hash of the data: a file or a table that changes under the same name leaves the same record. `engine`, `dialect`, `python_version`, `polars_version`, and `platform` say what computed the verdict, so a later run that disagrees can be told apart by its environment.
 
 ## Attesting the reports
 

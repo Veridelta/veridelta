@@ -409,6 +409,46 @@ class TestWhatWasCompared:
         assert record.source.name == source.table
         assert "s3cr3t-pw" not in record.model_dump_json()
 
+    @pytest.mark.parametrize(
+        ("staging", "production"),
+        [
+            pytest.param(
+                DatabaseConfig(uri="postgresql://db.staging.test/sales", table="public.orders"),
+                DatabaseConfig(uri="postgresql://db.production.test/sales", table="public.orders"),
+                id="database",
+            ),
+            pytest.param(
+                DuckDBConfig(database="staging.duckdb", table="main.orders"),
+                DuckDBConfig(database="production.duckdb", table="main.orders"),
+                id="duckdb",
+            ),
+        ],
+    )
+    def test_it_names_one_table_on_two_servers_the_same(
+        self, staging: DatabaseConfig | DuckDBConfig, production: DatabaseConfig | DuckDBConfig
+    ) -> None:
+        """Pin the limit `docs/results.md` states: a table is named without where it lives.
+
+        A change that records the server, the file, or the account must change
+        that page and `docs/traceability.md` with it.
+        """
+        records = [
+            collect_provenance(
+                None, None, started_at=_STARTED_AT, environ={}, source=side, target=side
+            )
+            for side in (staging, production)
+        ]
+
+        assert records[0].source == records[1].source
+        assert records[0].source == ComparedSide(type=staging.type, name=staging.table)
+
+    @pytest.mark.parametrize("page", ["docs/results.md", "docs/traceability.md"])
+    def test_the_docs_state_what_a_table_name_leaves_out(self, page: str) -> None:
+        """Ensure each page that describes the sides says a connection is not recorded."""
+        text = (Path(__file__).resolve().parents[2] / page).read_text(encoding="utf-8")
+
+        assert "leaves the same record on staging and on production" in text
+
     def test_it_names_no_engine_for_a_pair_no_engine_compares(self) -> None:
         """Ensure a pair the run refuses next leaves the engine empty, and does not fail here."""
         record = collect_provenance(
