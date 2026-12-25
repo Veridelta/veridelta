@@ -937,9 +937,11 @@ class TestReaderOptions:
         with pytest.raises(ConfigError) as caught:
             LoaderFactory.load(side)
 
+        first = min(inspect.signature(pl.scan_csv).parameters)
         assert str(caught.value).startswith(
             f"The csv reader takes no option '{option}'.{hint} Its options are '{first}', "
         )
+        assert "'separator'" in str(caught.value)
         assert "'ignore_errors'" not in str(caught.value)
         assert caught.value.locations == ()
 
@@ -1011,11 +1013,9 @@ class TestReaderOptions:
             "target: {path: b.csv}\n"
         )
 
-        first = min(inspect.signature(pl.scan_csv).parameters)
         with pytest.raises(ConfigError) as caught:
             load_config(path)
 
-        assert "'separator'" in str(caught.value)
         assert (
             "[source]: Value error, The reader option ignore_errors is refused. It reads "
             in str(caught.value)
