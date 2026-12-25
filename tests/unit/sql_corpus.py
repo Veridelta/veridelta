@@ -270,6 +270,39 @@ def _type_drift() -> Case:
     return Case("type_drift", diff, source, target)
 
 
+def _mixed_numbers() -> Case:
+    """An integer against a float: compared as integers, as stored, and under a tolerance."""
+    source = pl.Schema(
+        {
+            "id": pl.Int64(),
+            "units": pl.Int64(),
+            "seen": pl.Float32(),
+            "small": pl.Int32(),
+            "paid": pl.Int64(),
+            "kept": pl.Int64(),
+        }
+    )
+    target = pl.Schema(
+        {
+            "id": pl.Int64(),
+            "units": pl.Float64(),
+            "seen": pl.Int32(),
+            "small": pl.Float64(),
+            "paid": pl.Float64(),
+            "kept": pl.Float64(),
+        }
+    )
+    diff = DiffConfig(
+        primary_keys=["id"],
+        pushdown_sample_rows=3,
+        rules=[
+            DiffRule(column_names=["paid"], absolute_tolerance=0.5),
+            DiffRule(column_names=["kept"], treat_null_as_equal=False),
+        ],
+    )
+    return Case("mixed_numbers", diff, source, target, flags=({"id": 7},))
+
+
 def _edit_distance() -> Case:
     """A Levenshtein limit on text."""
     source, target = _same({"id": pl.Int64(), "name": pl.String()})
@@ -344,6 +377,7 @@ CASES: Final[tuple[Case, ...]] = (
     _casts(),
     _datetime_formats(),
     _type_drift(),
+    _mixed_numbers(),
     _edit_distance(),
     _renamed(),
     _baseline_keys(),

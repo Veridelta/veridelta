@@ -2,6 +2,10 @@
 
 What changed in the product bundle and why, newest first. A commit's diff shows the change; this file keeps the reason.
 
+## 2026-12-25
+
+- **Update**: [the feature map](FEATURES.md) says how a column of two types is compared, and [a decision record](../decisions/a-soft-cast-counts-only-when-it-loses-nothing.md) holds the rule. An audit found that a run with no rule passed the text `"n/a"` against a missing number, a timestamp against its date, and an integer against the float it rounds to, so a first verdict on two files could be a false pass. A target value now matches only when it converts to the source type and back to itself, a timestamp without a zone is refused against one with a zone, and pushdown reaches the same verdict or refuses the column. Serves [UC-01](USERS.md#uc-01-a-first-verdict-on-two-files) and [UC-05](USERS.md#uc-05-compare-two-tables-where-they-are-stored).
+
 ## 2026-10-29
 
 - **Update**: [the roadmap](../docs/roadmap.md) and [the feature map](FEATURES.md) drop the faster `count_forgiven_values` for text rules, at the maintainer's decision. Paired runs on 3 million rows put case-insensitive rules at about 13% of a run on three text columns and 19% on ten, against the 6% and 25% the guide stated, so the configuration guide now says 13% and 19%. About 8 points come from the count query, which makes Polars cache the shared join; the rest is hashing. A separate narrow join for the count measured 38 to 60%, a 32-bit hash and Polars' streaming engine no better, and a one-pass filter no better earlier. Normalizing text at compare time instead of rewriting it could save only the hashing share, at the cost of a large change to the engine, so it is not on the roadmap. Serves [UC-03](USERS.md#uc-03-sign-off-from-the-report-alone).

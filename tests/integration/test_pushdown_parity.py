@@ -1475,12 +1475,6 @@ class TestNumericComparisonParity:
                 id="int-vs-decimal",
             ),
             pytest.param(
-                pl.Series("val", [Decimal("10.70"), Decimal("10.70")]),
-                pl.Series("val", [10.704, 10.7]),
-                1,
-                id="decimal-vs-float",
-            ),
-            pytest.param(
                 pl.Series("val", [Decimal("10.50"), Decimal("10.50")], dtype=pl.Decimal(10, 2)),
                 pl.Series("val", [Decimal("10.5049"), Decimal("10.5000")], dtype=pl.Decimal(12, 4)),
                 1,
@@ -1502,6 +1496,121 @@ class TestNumericComparisonParity:
         summary = assert_parity(DiffConfig(primary_keys=["id"]), src, tgt)
 
         assert summary.changed_count == expected_changed
+
+    @pytest.mark.parametrize("swapped", [False, True], ids=["integer-source", "float-source"])
+    @pytest.mark.parametrize(
+        ("integers", "floats", "expected_changed"),
+        [
+            pytest.param(
+                pl.Series("val", [2**53 + 1, 2**53, 10, 10, None, 5, 2**63 - 1, -(2**63)]),
+                pl.Series(
+                    "val",
+                    [
+                        float(2**53),
+                        float(2**53),
+                        10.0,
+                        10.7,
+                        None,
+                        None,
+                        float(2**63),
+                        -float(2**63),
+                    ],
+                ),
+                4,
+                id="past-the-floats",
+            ),
+            pytest.param(
+                pl.Series("val", [16777217, 5], dtype=pl.Int32),
+                pl.Series("val", [16777216.0, 5.0], dtype=pl.Float32),
+                1,
+                id="past-the-narrow-floats",
+            ),
+            pytest.param(
+                pl.Series("val", [7, 7, 7]),
+                pl.Series("val", [float("nan"), float("inf"), float("-inf")]),
+                3,
+                id="non-finite",
+                marks=_NON_FINITE,
+            ),
+        ],
+    )
+    def test_it_compares_an_integer_with_a_float_exactly(
+        self, integers: pl.Series, floats: pl.Series, expected_changed: int, swapped: bool
+    ) -> None:
+        """Ensure an integer no float holds differs from the float it rounds to, on both paths.
+
+        A database converts the integer to a float before `=`, so `2**53 + 1`
+        met `2**53` in pushdown, and in a local run too. Both now compare the
+        pair as integers, whichever side holds the float.
+        """
+        source, target = (floats, integers) if swapped else (integers, floats)
+        src = pl.DataFrame({"id": list(range(len(source)))}).with_columns(source)
+        tgt = pl.DataFrame({"id": list(range(len(target)))}).with_columns(target)
+
+        summary = assert_parity(DiffConfig(primary_keys=["id"]), src, tgt)
+
+        assert summary.changed_count == expected_changed
+
+    @pytest.mark.parametrize(
+        ("integers", "floats"),
+        [
+            pytest.param(
+                pl.Series("val", [-128, -127], dtype=pl.Int8),
+                pl.Series("val", [-120.0, -120.0]),
+                id="narrow",
+            ),
+            pytest.param(
+                pl.Series("val", [-(2**63), -(2**63) + 1]),
+                pl.Series("val", [-9.0e18, -9.0e18]),
+                id="wide",
+            ),
+        ],
+    )
+    def test_it_measures_the_least_integer_against_a_float(
+        self, integers: pl.Series, floats: pl.Series
+    ) -> None:
+        """Ensure a relative tolerance reads the least value of an integer type, on both paths.
+
+        The integer's own absolute value overflows there: a local run reported
+        a mismatch, and the database failed the statement.
+        """
+        src = pl.DataFrame({"id": [1, 2]}).with_columns(integers)
+        tgt = pl.DataFrame({"id": [1, 2]}).with_columns(floats)
+        config = DiffConfig(primary_keys=["id"], default_relative_tolerance=0.1)
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.changed_count == 0
+
+    def test_a_tolerance_governs_an_integer_against_a_float(self) -> None:
+        """Ensure a declared tolerance forgives the gap a float's rounding leaves, on both paths."""
+        src = pl.DataFrame({"id": [1, 2], "val": [2**53 + 1, 10]})
+        tgt = pl.DataFrame({"id": [1, 2], "val": [float(2**53), 12.0]})
+        config = DiffConfig(primary_keys=["id"], default_absolute_tolerance=1.0)
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.changed_count == 1
+
+    @pytest.mark.parametrize("swapped", [False, True], ids=["decimal-source", "float-source"])
+    def test_pushdown_refuses_a_decimal_against_a_float_without_a_tolerance(
+        self, swapped: bool
+    ) -> None:
+        """Ensure pushdown stops before a query where a local run compares the pair exactly.
+
+        A database rounds the decimal to a float by its own rules, so no
+        statement reaches the local verdict for every value.
+        """
+        decimals = pl.Series("val", [Decimal("10.70"), Decimal("10.70")])
+        floats = pl.Series("val", [10.704, 10.7])
+        source, target = (floats, decimals) if swapped else (decimals, floats)
+        src = pl.DataFrame({"id": [1, 2]}).with_columns(source)
+        tgt = pl.DataFrame({"id": [1, 2]}).with_columns(target)
+        config = DiffConfig(primary_keys=["id"])
+
+        assert run_local(config, src, tgt).summary.changed_count == 1
+        with pytest.raises(ConfigError, match=r"'val' \(.* in the source, .* in the target\)"):
+            run_pushdown(config, src, tgt)
 
     def test_it_agrees_on_a_decimal_source_under_a_tolerance(self) -> None:
         """Ensure the finiteness guard accepts a decimal source on both paths.

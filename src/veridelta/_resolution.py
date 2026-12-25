@@ -119,6 +119,36 @@ def reject_unzoned_timezone(column: str, dtype: pl.DataType, zone: str) -> None:
         )
 
 
+def _carries_zone(dtype: pl.DataType) -> bool:
+    """Whether a type is a timestamp that carries its timezone."""
+    return isinstance(dtype, pl.Datetime) and dtype.time_zone is not None
+
+
+def reject_zone_guess(column: str, source: pl.DataType, target: pl.DataType) -> None:
+    """Raise when one side's timestamps carry a timezone and the other side's carry none.
+
+    Converting between the two would read the side with no zone, a date or a
+    naive timestamp, as UTC, which `reject_unzoned_timezone` refuses to assume
+    for a `timezone` rule.
+
+    Raises:
+        ConfigError: If exactly one of the two types is a timestamp with a zone,
+            and the other is a date or a timestamp.
+    """
+    if _carries_zone(source) == _carries_zone(target):
+        return
+    if not all(isinstance(dtype, (pl.Date, pl.Datetime)) for dtype in (source, target)):
+        return
+    raise ConfigError(
+        f"Column '{column}' holds {source} in the source and {target} in the target, and "
+        "only one of them carries a timezone. Veridelta assumes no zone for the other "
+        "side, since a wrong guess shifts every value. Store both sides with a "
+        "timezone, or give the column a rule with cast_to, such as cast_to: Datetime, "
+        "which reads a zoned timestamp in UTC, or set strict_types: true to report the "
+        "column as type drift."
+    )
+
+
 def quoted_list(names: Sequence[str]) -> str:
     """Join names as `'a'`, `'a' and 'b'`, or `'a', 'b', and 'c'`."""
     quoted = [repr(name) for name in names]

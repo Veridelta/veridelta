@@ -2239,6 +2239,175 @@ class TestWideIntegerTolerances:
         assert "DECIMAL(38, 0)" not in sql
 
 
+class TestIntegerAgainstFloat:
+    """Validate that an integer meets a float as an integer, never as the float it rounds to."""
+
+    _TYPES = ({"id": pl.Int64(), "n": pl.Int64()}, {"id": pl.Int64(), "n": pl.Float64()})
+
+    @pytest.mark.parametrize(
+        ("dialect", "bigint", "double", "source", "target"),
+        [
+            pytest.param(
+                SQLDialect.SNOWFLAKE, "BIGINT", "FLOAT", '"src"."n"', '"tgt"."n"', id="snowflake"
+            ),
+            pytest.param(
+                SQLDialect.DATABRICKS, "BIGINT", "DOUBLE", "`src`.`n`", "`tgt`.`n`", id="databricks"
+            ),
+            pytest.param(
+                SQLDialect.BIGQUERY, "INT64", "FLOAT64", "`src`.`n`", "`tgt`.`n`", id="bigquery"
+            ),
+            pytest.param(
+                SQLDialect.POSTGRES,
+                "BIGINT",
+                "DOUBLE PRECISION",
+                '"src"."n"',
+                '"tgt"."n"',
+                id="postgres",
+            ),
+            pytest.param(
+                SQLDialect.DUCKDB, "BIGINT", "DOUBLE", '"src"."n"', '"tgt"."n"', id="duckdb"
+            ),
+            pytest.param(SQLDialect.TSQL, "BIGINT", "FLOAT", "[src].[n]", "[tgt].[n]", id="tsql"),
+            pytest.param(
+                SQLDialect.REDSHIFT,
+                "BIGINT",
+                "DOUBLE PRECISION",
+                '"src"."n"',
+                '"tgt"."n"',
+                id="redshift",
+            ),
+        ],
+    )
+    def test_the_float_is_compared_as_a_bigint_once_it_is_in_range(
+        self, dialect: SQLDialect, bigint: str, double: str, source: str, target: str
+    ) -> None:
+        """Ensure every dialect guards the cast by range, and holds the float to its round trip."""
+        source_types, target_types = self._TYPES
+        whole = (
+            f"CAST(CASE WHEN {target} >= -9.223372036854776e+18 AND "
+            f"{target} < 9.223372036854776e+18 THEN {target} END AS {bigint})"
+        )
+
+        sql = SQLPushdownCompiler(dialect).compile_query(
+            "s",
+            "t",
+            ["id"],
+            [DiffRule(column_names=["n"])],
+            source_types=source_types,
+            target_types=target_types,
+        )
+
+        assert f"(CAST({whole} AS {double}) = {target} AND {whole} = {source})" in sql
+        assert f"{source} = {target}" not in sql
+
+    def test_the_cast_keywords_cover_every_dialect(self) -> None:
+        """Ensure the dialects above are all of them, so a new one gets its line."""
+        assert {
+            SQLDialect.SNOWFLAKE,
+            SQLDialect.DATABRICKS,
+            SQLDialect.BIGQUERY,
+            SQLDialect.POSTGRES,
+            SQLDialect.DUCKDB,
+            SQLDialect.TSQL,
+            SQLDialect.REDSHIFT,
+        } == set(SQLDialect)
+
+    def test_a_float_source_is_the_side_that_is_cast(self) -> None:
+        """Ensure the float is found on whichever side holds it."""
+        target_types, source_types = self._TYPES
+
+        sql = _duckdb().compile_column_predicate(
+            DiffRule(column_names=["n"]),
+            "n",
+            source_dtype=source_types["n"],
+            target_dtype=target_types["n"],
+        )
+
+        assert sql.endswith('END AS BIGINT) = "tgt"."n")')
+        assert 'THEN "src"."n" END' in sql
+
+    def test_two_nulls_still_meet_under_null_equality(self) -> None:
+        """Ensure `treat_null_as_equal` keeps its own clause beside the exact comparison."""
+        source_types, target_types = self._TYPES
+
+        sql = _duckdb().compile_column_predicate(
+            DiffRule(column_names=["n"], treat_null_as_equal=True),
+            "n",
+            source_dtype=source_types["n"],
+            target_dtype=target_types["n"],
+        )
+
+        assert sql.startswith('("src"."n" IS NULL AND "tgt"."n" IS NULL) OR ((CAST(CAST(CASE')
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            pytest.param(pl.Float64(), id="against-a-float"),
+            pytest.param(pl.Decimal(10, 2), id="against-a-decimal"),
+            pytest.param(None, id="against-an-unprobed-type"),
+        ],
+    )
+    def test_an_integer_source_is_measured_as_a_float_under_a_tolerance(
+        self, target: pl.DataType | None
+    ) -> None:
+        """Ensure no `ABS` reads the integer itself, which overflows at the type's least value."""
+        sql = _duckdb().compile_column_predicate(
+            DiffRule(column_names=["n"], relative_tolerance=0.1),
+            "n",
+            source_dtype=pl.Int8(),
+            target_dtype=target,
+        )
+
+        assert '(0.1 * ABS(CAST("src"."n" AS DOUBLE)))' in sql
+        assert 'ABS("src"."n")' not in sql
+
+    def test_a_float_source_is_measured_as_it_is(self) -> None:
+        """Ensure only an integer source is cast, so a decimal still subtracts exactly."""
+        sql = _duckdb().compile_column_predicate(
+            DiffRule(column_names=["n"], relative_tolerance=0.1),
+            "n",
+            source_dtype=pl.Float64(),
+            target_dtype=pl.Int8(),
+        )
+
+        assert '(0.1 * ABS("src"."n"))' in sql
+
+    @pytest.mark.parametrize(
+        ("rule", "source", "target"),
+        [
+            pytest.param(
+                DiffRule(column_names=["n"], absolute_tolerance=0.5),
+                pl.Int64(),
+                pl.Float64(),
+                id="tolerance",
+            ),
+            pytest.param(
+                DiffRule(column_names=["n"], cast_to="Float64"),
+                pl.Int64(),
+                pl.Float64(),
+                id="cast",
+            ),
+            pytest.param(
+                DiffRule(column_names=["n"], pad_zeros=3), pl.Int64(), pl.Float64(), id="padded"
+            ),
+            pytest.param(DiffRule(column_names=["n"]), pl.Int32(), pl.Float64(), id="held"),
+            pytest.param(
+                DiffRule(column_names=["n"]), pl.Decimal(10, 2), pl.Float64(), id="decimal"
+            ),
+            pytest.param(DiffRule(column_names=["n"]), pl.Int64(), None, id="unprobed"),
+        ],
+    )
+    def test_any_other_pair_keeps_its_own_comparison(
+        self, rule: DiffRule, source: pl.DataType, target: pl.DataType | None
+    ) -> None:
+        """Ensure a tolerance, a rule that retypes both sides, and a pair `=` compares exactly stay as they were."""
+        sql = _duckdb().compile_column_predicate(
+            rule, "n", source_dtype=source, target_dtype=target
+        )
+
+        assert "CASE WHEN" not in sql.replace("CASE WHEN LENGTH", "")
+
+
 class TestStrictTypeDrift:
     """Validate that a column whose types differ under `strict_types` never matches."""
 

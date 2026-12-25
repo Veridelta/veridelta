@@ -949,7 +949,7 @@
     },
     "strict_types": {
       "default": false,
-      "description": "Whether differing column types fail every row. If False, numeric types compare by value and other types cast the target to the source type.",
+      "description": "Whether differing column types fail every row. If False, numeric types compare by exact value, and other types convert the target to the source type, where a value matches only when it converts back to itself.",
       "title": "Strict Types",
       "type": "boolean"
     },

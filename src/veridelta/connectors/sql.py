@@ -676,6 +676,77 @@ _FLOAT_TEXT_REFUSALS: Final[dict[SQLDialect, str]] = {
 """Why each dialect that writes floats as text another way than Polars refuses to."""
 
 
+_HELD_BY_FLOATS: Final[dict[type[pl.DataType], frozenset[type[pl.DataType]]]] = {
+    pl.Float32: frozenset({pl.Int8, pl.Int16, pl.UInt8, pl.UInt16}),
+    pl.Float64: frozenset({pl.Int8, pl.Int16, pl.Int32, pl.UInt8, pl.UInt16, pl.UInt32}),
+}
+"""The integer types whose every value a float type holds, so `=` compares the pair
+exactly whichever side a database converts."""
+
+_HELD_BY_BIGINT: Final[frozenset[type[pl.DataType]]] = frozenset(
+    {pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.UInt16, pl.UInt32}
+)
+"""The integer types whose every value a 64-bit signed integer holds. A float is
+compared with one of these as that integer, in `_integer_float_equality`."""
+
+_BIGINT_BOUND: Final = float(2**63)
+"""The first float past the 64-bit signed integers, and the negative of the least of them."""
+
+RoundedSide = Literal["source", "target"]
+"""The side of a numeric pair that a database rounds to compare it with the other side's float."""
+
+
+class _Integers(NamedTuple):
+    """Where a compared column holds integers a database would not read as a local run does.
+
+    Attributes:
+        rounded (RoundedSide | None): The side whose integer meets a float too
+            narrow for it, which `=` would round to that float.
+        source (bool): Whether the source holds integers as stored, whose `ABS`
+            overflows at the type's least value.
+    """
+
+    rounded: RoundedSide | None = None
+    source: bool = False
+
+
+_NO_INTEGERS: Final = _Integers()
+"""A compared column whose integers, if it holds any, need no care."""
+
+
+def rounded_side(source: pl.DataType, target: pl.DataType) -> RoundedSide | None:
+    """Name the side whose integer or decimal a database rounds to the other side's float.
+
+    Every database converts an integer or a decimal to a float before it
+    compares the two, and a float holds every integer only up to 2**53, so
+    `9007199254740993` would equal `9007199254740992.0`. A local run compares
+    the pair exactly.
+
+    Args:
+        source (pl.DataType): The source column's type after normalization.
+        target (pl.DataType): The target column's type after normalization.
+
+    Returns:
+        RoundedSide | None: The side that holds the integer or the decimal, or
+            None when neither side holds one against a float, or the float
+            holds every value of the integer type.
+    """
+    sides: tuple[tuple[RoundedSide, pl.DataType, pl.DataType], ...] = (
+        ("source", source, target),
+        ("target", target, source),
+    )
+    for side, exact, floats in sides:
+        if floats.is_float() and (exact.is_integer() or exact.is_decimal()):
+            held = _HELD_BY_FLOATS.get(floats.base_type(), frozenset())
+            return None if exact.base_type() in held else side
+    return None
+
+
+def compares_as_bigint(dtype: pl.DataType) -> bool:
+    """Whether pushdown can compare a float with this type exactly: an integer BIGINT holds."""
+    return dtype.base_type() in _HELD_BY_BIGINT
+
+
 def _reads_offset(fmt: str) -> bool:
     """Return whether a `strptime` format reads a UTC offset with `%z`."""
     return "%z" in re.findall(r"%.", fmt)
@@ -1250,7 +1321,13 @@ class SQLPushdownCompiler:
         floats = self._output_is_float(rule, source_dtype) or self._output_is_float(
             rule, target_dtype
         )
-        return self._compare(src_expr, tgt_expr, rule, floats=floats)
+        return self._compare(
+            src_expr,
+            tgt_expr,
+            rule,
+            floats=floats,
+            integers=self._integers(rule, source_dtype, target_dtype),
+        )
 
     def compile_query(
         self,
@@ -1328,6 +1405,7 @@ class SQLPushdownCompiler:
             type_drift=type_drift,
             text=text,
             floats=self._float_columns(compared, source_types, target_types),
+            integers=self._integer_columns(compared, source_types, target_types),
         )
         if not predicates:
             # Nothing to compare means nothing can have changed. Without this
@@ -1409,6 +1487,7 @@ class SQLPushdownCompiler:
             type_drift=type_drift,
             text=text,
             floats=self._float_columns(compared, source_types, target_types),
+            integers=self._integer_columns(compared, source_types, target_types),
         )
         renames: dict[str, str] = {}
         projections: list[str] = []
@@ -1518,6 +1597,7 @@ class SQLPushdownCompiler:
             type_drift=type_drift,
             text=text,
             floats=self._float_columns(compared, source_types, target_types),
+            integers=self._integer_columns(compared, source_types, target_types),
         )
         renames: dict[str, str] = {}
         projections: list[str] = []
@@ -1751,6 +1831,7 @@ class SQLPushdownCompiler:
             type_drift=type_drift,
             text=text,
             floats=self._float_columns(compared, source_types, target_types),
+            integers=self._integer_columns(compared, source_types, target_types),
         )
         terms = [
             f"{self._mismatch_sum(predicate)} AS {self._quote_ident(target_column)}"
@@ -2136,8 +2217,10 @@ class SQLPushdownCompiler:
         type_drift: frozenset[str],
         text: frozenset[str],
         floats: frozenset[str] = frozenset(),
+        integers: Mapping[str, _Integers] | None = None,
     ) -> list[str]:
         """Build each compared column's match predicate over the normalized CTEs."""
+        held = integers or {}
         return [
             self._compare(
                 self._qualify(_SOURCE_ALIAS, target_column),
@@ -2147,6 +2230,7 @@ class SQLPushdownCompiler:
                 drift=target_column in type_drift,
                 exact=target_column in text,
                 floats=target_column in floats,
+                integers=held.get(target_column, _NO_INTEGERS),
             )
             for _source_column, target_column, rule in compared
         ]
@@ -2222,6 +2306,43 @@ class SQLPushdownCompiler:
             if self._output_is_float(rule, self._stored_type(source_types, source, target, True))
             or self._output_is_float(rule, self._stored_type(target_types, source, target, False))
         )
+
+    def _integer_columns(
+        self,
+        compared: Sequence[tuple[str, str, DiffRule]],
+        source_types: ColumnTypes | None,
+        target_types: ColumnTypes | None,
+    ) -> dict[str, _Integers]:
+        """Say where each compared column holds integers, by target name."""
+        return {
+            target: self._integers(
+                rule,
+                self._stored_type(source_types, source, target, True),
+                self._stored_type(target_types, source, target, False),
+            )
+            for source, target, rule in compared
+        }
+
+    @staticmethod
+    def _integers(
+        rule: DiffRule, source: pl.DataType | None, target: pl.DataType | None
+    ) -> _Integers:
+        """Say where one compared column holds integers as stored.
+
+        A `cast_to` gives both sides one type and `pad_zeros` makes both text,
+        so only stored types make such a column. The planner refuses a decimal
+        or a wider integer against a float, which no `BIGINT` holds.
+        """
+        if rule.cast_to is not None or rule.pad_zeros is not None or source is None:
+            return _NO_INTEGERS
+        rounded = None
+        if target is not None:
+            rounded = rounded_side(source, target)
+            if rounded is not None and not compares_as_bigint(
+                source if rounded == "source" else target
+            ):
+                rounded = None
+        return _Integers(rounded=rounded, source=source.is_integer())
 
     @staticmethod
     def _output_is_float(rule: DiffRule, dtype: pl.DataType | None) -> bool:
@@ -2643,6 +2764,7 @@ class SQLPushdownCompiler:
         *,
         wide: bool = False,
         floats: bool = False,
+        integer_source: bool = False,
     ) -> str:
         """Build the engine-equivalent absolute/relative tolerance predicate."""
         abs_tol = repr(rule.absolute_tolerance or 0.0)
@@ -2655,9 +2777,16 @@ class SQLPushdownCompiler:
                 f"({self._value_equality(src, tgt)} OR "
                 f"ABS({tgt} - {src}) <= {abs_tol} + ({rel_tol} * ABS({src})))"
             )
-        limit = f"{abs_tol} + ({rel_tol} * ABS({src_expr}))"
+        # An integer's own `ABS` overflows at its least value, such as -128 in a TINYINT.
+        # The local engine measures such a source as a float too, in `tolerance_match`.
+        magnitude = (
+            f"ABS(CAST({src_expr} AS {self._cast_keyword('Float64')}))"
+            if integer_source
+            else f"ABS({src_expr})"
+        )
+        limit = f"{abs_tol} + ({rel_tol} * {magnitude})"
         if floats:
-            limit = f"{limit} + ({ROUNDING_SLACK!r} * ({limit} + ABS({src_expr})))"
+            limit = f"{limit} + ({ROUNDING_SLACK!r} * ({limit} + {magnitude}))"
         allowance = f"ABS({tgt_expr} - {src_expr}) <= {limit}"
         # The allowance needs a finite source, since `0 * ABS(inf)` is NaN. Every supported engine
         # sorts NaN above all numbers, so `ABS(diff) <= NaN` would accept any target.
@@ -2665,7 +2794,7 @@ class SQLPushdownCompiler:
         if infinity is None:
             return f"({self._value_equality(src_expr, tgt_expr)} OR {allowance})"
         return (
-            f"({self._value_equality(src_expr, tgt_expr)} OR (ABS({src_expr}) < {infinity} AND "
+            f"({self._value_equality(src_expr, tgt_expr)} OR ({magnitude} < {infinity} AND "
             f"{allowance}))"
         )
 
@@ -2688,6 +2817,7 @@ class SQLPushdownCompiler:
         *,
         wide: bool = False,
         floats: bool = False,
+        integer_source: bool = False,
     ) -> str | None:
         """Build the stage 8 predicate for a rule that loosens equality."""
         if rule.min_jaro_winkler_similarity is not None:
@@ -2698,7 +2828,9 @@ class SQLPushdownCompiler:
                 "max_levenshtein_distance, or compare the tables locally."
             )
         if rule.absolute_tolerance or rule.relative_tolerance:
-            return self._numeric_predicate(src_expr, tgt_expr, rule, wide=wide, floats=floats)
+            return self._numeric_predicate(
+                src_expr, tgt_expr, rule, wide=wide, floats=floats, integer_source=integer_source
+            )
         if rule.max_levenshtein_distance is not None:
             return self._edit_distance_predicate(src_expr, tgt_expr, rule.max_levenshtein_distance)
         return None
@@ -2713,13 +2845,23 @@ class SQLPushdownCompiler:
         drift: bool = False,
         exact: bool = False,
         floats: bool = False,
+        integers: _Integers = _NO_INTEGERS,
     ) -> str:
         """Build the final match predicate, including null-safe equality."""
         if drift:
             if rule.treat_null_as_equal:
                 return f"({src_expr} IS NULL AND {tgt_expr} IS NULL)"
             return self._never()
-        loosened = self._loosened_predicate(src_expr, tgt_expr, rule, wide=wide, floats=floats)
+        loosened = self._loosened_predicate(
+            src_expr, tgt_expr, rule, wide=wide, floats=floats, integer_source=integers.source
+        )
+        if loosened is None and integers.rounded is not None:
+            # A declared tolerance governs the pair instead, as in a local run.
+            loosened = (
+                self._integer_float_equality(src_expr, tgt_expr)
+                if integers.rounded == "source"
+                else self._integer_float_equality(tgt_expr, src_expr)
+            )
         if loosened is not None:
             if rule.treat_null_as_equal:
                 return f"({src_expr} IS NULL AND {tgt_expr} IS NULL) OR ({loosened})"
@@ -2729,6 +2871,22 @@ class SQLPushdownCompiler:
             return self._null_safe_equality(src_expr, tgt_expr, exact)
 
         return self._value_equality(src_expr, tgt_expr, exact)
+
+    def _integer_float_equality(self, integer: str, floats: str) -> str:
+        """Build equality between an integer and a float that holds for the same number only.
+
+        `=` converts the integer to a float, which rounds past 2**53. Here the
+        float becomes a `BIGINT` instead, once it is known to lie in that
+        type's range, so the cast cannot overflow, and it must come back from
+        the cast unchanged, so a fraction, a NaN, or an infinity matches no
+        integer. A local run reaches the same verdict in `_matching.exact_match`.
+        """
+        bigint = self._cast_keyword("Int64")
+        in_range = f"{floats} >= {-_BIGINT_BOUND!r} AND {floats} < {_BIGINT_BOUND!r}"
+        whole = f"CAST(CASE WHEN {in_range} THEN {floats} END AS {bigint})"
+        return (
+            f"(CAST({whole} AS {self._cast_keyword('Float64')}) = {floats} AND {whole} = {integer})"
+        )
 
     def _null_safe_equality(self, src_expr: str, tgt_expr: str, exact: bool) -> str:
         """Build equality that holds for two NULLs, in the dialect's form."""

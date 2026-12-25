@@ -3312,8 +3312,8 @@ class TestMixedPushdownTypes:
     @pytest.mark.parametrize(
         ("source_type", "target_type"),
         [
-            pytest.param(pl.Int64(), pl.Float64(), id="two-numbers"),
-            pytest.param(pl.Decimal(10, 2), pl.Float32(), id="decimal-and-float"),
+            pytest.param(pl.Int32(), pl.Float64(), id="two-numbers"),
+            pytest.param(pl.Decimal(10, 2), pl.Int64(), id="decimal-and-integer"),
             pytest.param(pl.Datetime("us"), pl.Datetime("ns"), id="two-timestamp-units"),
             pytest.param(pl.String(), pl.String(), id="one-type"),
         ],

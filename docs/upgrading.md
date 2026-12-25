@@ -21,6 +21,15 @@ veridelta validate -c veridelta.yaml
 
 Then run a comparison whose verdict you already know, and confirm the new release agrees. In CI, move the GitHub Action's `@v` ref, and the tag in the GitLab template's `remote` URL, to the new release, as [CI integrations](ci.md) shows.
 
+## 0.45.0
+
+<!-- merge: count sentence -->
+
+- A column stored as two types on the two sides matches a target value only when the value converts to the source type and back to itself. Before, a target value that did not convert became NULL, and matched a NULL in the source under `treat_null_as_equal`, so the text `"n/a"` matched a missing number. A value that converted with a loss matched too: the text `"007"` matched the integer `7`, a timestamp matched its date, and any number but zero matched the boolean `true`. Each of these is now a mismatch, whichever side holds which type. The text `"10"` still matches the integer `10`. Declare what you mean to forgive: `null_values` for a sentinel such as `"n/a"`, `pad_zeros` for leading zeros, or a `cast_to` that brings both sides to one type. See [Column types](configuration.md#column-types).
+- A timestamp with a timezone against one without, or against a date, raises `ConfigError` before any row is compared, in a local run and in pushdown. Before, the side without a zone was read as UTC. If that side holds UTC, give the column a `cast_to: Datetime`, which keeps the old verdict. Otherwise store both sides with a timezone, or set `strict_types: true` to fail the column.
+- An integer or a decimal matches a float only when the float holds that exact number, unless the column has a tolerance. Before, the integer was rounded to a float first, so `9007199254740993` matched `9007199254740992.0`, and two identifiers past 2**53 that differ by one could match. Two integer types now compare as integers on every Polars release, where Polars 1.x compared a signed with an unsigned 64-bit integer as floats. A column that should forgive the gap needs an `absolute_tolerance` or a `relative_tolerance`.
+- Pushdown refuses a decimal against a float, and an unsigned 64-bit integer against a float, unless the column has a tolerance. It raises `ConfigError` before reading a row and names each such column. A database rounds the decimal to a float by its own rules, where a local run compares the exact numbers. Give the column a tolerance or a `cast_to`, set `strict_types: true`, or compare locally. Any other integer against a float compiles to an exact comparison, so pushdown reports the same rows as a local run.
+
 ## 0.44.0
 
 Seven things change:

@@ -23,6 +23,7 @@ from veridelta._resolution import (
     normalized_dtype,
     parsed_dtype,
     reject_unzoned_timezone,
+    reject_zone_guess,
     rename_pairs,
     rules_applied,
     unusable_sentinel_error,
@@ -36,7 +37,12 @@ from veridelta._results import (
 )
 from veridelta.connectors import database as database_connectors
 from veridelta.connectors.base import PushdownQueryType, PushdownSession
-from veridelta.connectors.sql import SampleQuery, SQLPushdownCompiler
+from veridelta.connectors.sql import (
+    SampleQuery,
+    SQLPushdownCompiler,
+    compares_as_bigint,
+    rounded_side,
+)
 from veridelta.exceptions import ConfigError, ConnectorError
 from veridelta.models import (
     AcceptedChange,
@@ -246,36 +252,62 @@ def _comparable_in_sql(source: pl.DataType, target: pl.DataType) -> bool:
     return source.base_type() == target.base_type()
 
 
+def _rounds(source: pl.DataType, target: pl.DataType) -> bool:
+    """Whether a database rounds one side, a decimal or an integer no BIGINT holds, to a float."""
+    side = rounded_side(source, target)
+    return side is not None and not compares_as_bigint(source if side == "source" else target)
+
+
 def refuse_mixed_pushdown_types(
     diff: DiffConfig, rules: Sequence[DiffRule], source_schema: pl.Schema, target_schema: pl.Schema
 ) -> None:
     """Refuse a compared column whose two sides hold types a database would convert itself.
 
-    A local run casts the target to the source type, and a database converts
-    one side by its own rules, so text against a number, a date against a
-    timestamp, or text against a timestamp can reach different verdicts.
-    Two numeric types compare by value in both, and `strict_types` fails a
-    pair of types in both.
+    A local run converts the target to the source type and counts a value only
+    when it converts back to itself. A database converts one side by its own
+    rules, so text against a number, a date against a timestamp, or text
+    against a timestamp can reach different verdicts. Two numeric types
+    compare by value in both. A database rounds an integer or a decimal to
+    compare it with a float, where a local run compares the two exactly, so
+    the compiler writes that comparison for an integer `BIGINT` holds, and a
+    decimal or a wider integer needs a tolerance or a cast. `strict_types`
+    fails a pair of types in both.
 
     Raises:
-        ConfigError: If a compared column holds two such types.
+        ConfigError: If a compared column holds two such types, or holds a
+            timestamp with a timezone on one side only, as a local run refuses.
     """
     if diff.strict_types:
         return
     mixed: list[str] = []
+    rounded: list[str] = []
     for rule in rules:
         source, target = _compared_dtypes(diff, rule, source_schema, target_schema)
-        if source is not None and target is not None and not _comparable_in_sql(source, target):
-            mixed.append(
-                f"'{rule.rename_to or rule.column_names[0]}' ({source} in the source, "
-                f"{target} in the target)"
-            )
+        if source is None or target is None or source == target:
+            continue
+        name = rule.rename_to or rule.column_names[0]
+        reject_zone_guess(name, source, target)
+        described = f"'{name}' ({source} in the source, {target} in the target)"
+        if not _comparable_in_sql(source, target):
+            mixed.append(described)
+        elif not (rule.absolute_tolerance or rule.relative_tolerance) and _rounds(source, target):
+            rounded.append(described)
     if mixed:
         raise ConfigError(
             f"Pushdown compares two types only when both are numeric, and these columns "
             f"hold two other types: {', '.join(mixed)}. A database would convert one side "
-            "by its own rules, where a local run casts the target to the source type. "
-            "Give each a rule with cast_to, or set strict_types: true."
+            "by its own rules, where a local run converts the target to the source type "
+            "and counts only a value that converts back to itself. Give each a rule with "
+            "cast_to, or set strict_types: true."
+        )
+    if rounded:
+        raise ConfigError(
+            "Pushdown cannot compare a decimal, or an integer past the 64-bit signed range, "
+            f"with a float exactly, and these columns hold such a pair: {', '.join(rounded)}. "
+            "A database rounds the decimal or integer to a float first, so a value the "
+            "float cannot hold would match, where a local run reports it. Give each a "
+            "rule with a tolerance or with cast_to, or set strict_types: true, or compare "
+            "locally (pushdown: false)."
         )
 
 

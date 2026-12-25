@@ -31,10 +31,12 @@ from veridelta._checks import (
     warning_finding,
 )
 from veridelta._matching import (
+    exact_match,
     null_equality,
     pairable,
     similarity_expr,
     similarity_test,
+    soft_cast,
     tolerance_match,
 )
 from veridelta._pushdown import (
@@ -69,6 +71,7 @@ from veridelta._resolution import (
     normalize_header_names,
     polars_datetime_format,
     reject_unzoned_timezone,
+    reject_zone_guess,
     rewrites_values,
     rules_applied,
     unconverted_values_error,
@@ -1048,30 +1051,52 @@ class DiffEngine:
             raise ConfigError(f"Column '{column}' sets an unusable timezone. {exc}") from exc
 
     def _build_match_expr(self, col_name: str, rule: EffectiveRule, dtype: pl.DataType) -> pl.Expr:
-        """Build stages 8 and 9 of the transform order: comparison and null equality."""
+        """Build stages 8 and 9 of the transform order: comparison and null equality.
+
+        Two sides of different types match under `strict_types` only where both
+        are NULL. Otherwise two numeric types compare by value, exactly, and any
+        other pair through a soft cast: the target converts to the source's
+        type, and a value counts only when it converts back to itself, so no
+        conversion hides a difference.
+
+        Raises:
+            ConfigError: If one side's timestamps carry a timezone and the other
+                side's carry none, which a conversion would read as UTC.
+        """
         src = pl.col(f"{col_name}_source")
         tgt = pl.col(f"{col_name}_target")
+        tgt_dtype = self.target.collect_schema()[col_name]
+        # The target as it is compared, and its type, once any soft cast below applies.
+        compared = tgt
+        compared_dtype = tgt_dtype
+        lossless: pl.Expr | None = None
 
-        tgt_dtype = self.target.collect_schema().get(col_name)
-        # The type the target is compared as, once any soft cast below applies.
-        compared_tgt_dtype = tgt_dtype
-
+        numbers = dtype.is_numeric() and tgt_dtype.is_numeric()
         if dtype != tgt_dtype:
             if self.config.strict_types:
                 return null_equality(pl.lit(False), src, tgt, rule)
             # Numbers skip the cast, which would truncate a Float64 `10.7` to an Int64 `10`.
-            elif not (dtype.is_numeric() and tgt_dtype is not None and tgt_dtype.is_numeric()):
-                tgt = cast_expr(tgt, tgt_dtype, dtype, strict=False)
-                compared_tgt_dtype = dtype
+            if not numbers:
+                reject_zone_guess(col_name, dtype, tgt_dtype)
+                cast = soft_cast(tgt, tgt_dtype, dtype)
+                if cast is None:
+                    return null_equality(pl.lit(False), src, tgt, rule)
+                compared, lossless = cast
+                compared_dtype = dtype
 
         similar = similarity_test(rule) if isinstance(dtype, pl.String) else None
         if dtype.is_numeric() and (rule["abs_tol"] != 0.0 or rule["rel_tol"] != 0.0):
-            val_match = tolerance_match(src, tgt, rule, dtype, compared_tgt_dtype)
+            val_match = tolerance_match(src, compared, rule, dtype, compared_dtype)
         elif similar is not None:
             # Equal text matches outright, so only a differing pair is scored.
-            val_match = (src == tgt) | similarity_expr(src, tgt, similar)
+            val_match = (src == compared) | similarity_expr(src, compared, similar)
+        elif numbers and dtype != tgt_dtype:
+            val_match = exact_match(src, tgt, dtype, tgt_dtype)
         else:
-            val_match = src == tgt
+            val_match = src == compared
+        if lossless is not None:
+            val_match = val_match & lossless
+        # The target as stored: a value the cast turned into null is not a NULL.
         return null_equality(val_match, src, tgt, rule)
 
     def _align_structure(self) -> None:

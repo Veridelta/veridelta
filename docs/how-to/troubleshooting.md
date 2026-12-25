@@ -71,11 +71,13 @@ Pushdown refuses the same keys with the same message, an integer key against a f
 
 One systematic difference is the usual cause: rounding, case, padding, a placeholder for NULL, or a code for each value. `veridelta suggest` and `veridelta crosswalk` find these, with the evidence for each rule they propose. [From drift to rules](from-drift-to-rules.ipynb) walks through both.
 
-A column stored as two types compares as [Column types](../configuration.md#column-types) says: two numbers by value, and any other pair by casting the target to the source type.
+A column stored as two types compares as [Column types](../configuration.md#column-types) says: two numbers by exact value, and any other pair by converting the target to the source type, where a value matches only when it converts back to itself.
 
-## Timestamps differ by whole hours
+## Only one side of a timestamp carries a timezone
 
-When one side stores a time zone and the other does not, the side without one is read as UTC. A `09:00` without a zone matches `09:00` UTC, and differs from `09:00` in New York, which is `14:00` UTC.
+When one side stores a time zone and the other does not, the run stops with a `ConfigError` that names the column and both types. Veridelta assumes no zone for the side without one, since a wrong guess shifts every value by whole hours.
+
+If the side without a zone holds UTC, give the column a `cast_to: Datetime`. It reads the zoned side in UTC and drops the zone, so a `09:00` without a zone matches `09:00` UTC, and differs from `09:00` in New York, which is `14:00` UTC.
 
 If the side without a zone holds local time, export it with its zone. Where it is text, parse it with a `datetime_format` that reads the offset, such as `%Y-%m-%dT%H:%M:%S%z`. A `timezone` rule converts zoned timestamps only, and refuses a column without a zone; see [Dates and timezones](../rules.md#dates-and-timezones).
 
@@ -98,4 +100,4 @@ warning: Neither side has a column named 'vv', so the rules that name it do noth
 
 ## Pushdown refuses a column of two types
 
-A comparison inside a database refuses a column whose two sides hold two types, unless both are numeric, since the database would convert one side by its own rules. Give the column a `cast_to`, or set `strict_types`; [Upgrading](../upgrading.md#0330) shows both.
+A comparison inside a database refuses a column whose two sides hold two types, unless both are numeric, since the database would convert one side by its own rules. Give the column a `cast_to`, or set `strict_types`; [Upgrading](../upgrading.md#0330) shows both. It refuses a decimal against a float too, unless the column has a tolerance; see [Differences from a local run](../pushdown.md#differences-from-a-local-run).

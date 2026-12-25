@@ -79,10 +79,14 @@ A violation raises `ConfigError` before any rows are read.
 
 With `strict_types: false`, a column stored as different types on the two sides is still compared:
 
-- Two numeric types compare by value. An integer `10` and a float `10.7` differ, and a `Float32` `0.1` differs slightly from a `Float64` `0.1`. Add a tolerance to forgive precision gaps.
-- Any other pair casts the target to the source type: the text `"10"` matches the integer `10`.
+- Two numeric types compare by exact value. An integer `10` and a float `10.7` differ, and a `Float32` `0.1` differs slightly from a `Float64` `0.1`. An integer or a decimal matches a float only when the float holds that exact number: `9007199254740993` differs from the float `9007199254740992.0`, which is the nearest number a float holds. Add a tolerance to forgive precision gaps.
+- Any other pair converts the target to the source type, and a target value matches only when it converts back to itself. The text `"10"` matches the integer `10`. The text `"007"` and the text `"n/a"` match no integer, and `"n/a"` does not match a NULL either. A timestamp matches a date only at midnight.
+- A pair of types with no conversion between them, such as a time of day against a timestamp, or a column with no type against any other, fails every row that holds a value.
+- A timestamp with a timezone against one without, or against a date, raises `ConfigError` before any row is compared. Veridelta assumes no zone for the side that has none. Store both sides with a timezone, or give the column a `cast_to: Datetime`, which reads a zoned timestamp in UTC.
 
-Pushdown compares two different types only when both are numeric, and refuses any other pair; see [Differences from a local run](pushdown.md#differences-from-a-local-run).
+Two NULLs still match under `treat_null_as_equal`, whatever the two types.
+
+Pushdown compares two different types only when both are numeric, and refuses any other pair. It also refuses a decimal against a float with no tolerance; see [Differences from a local run](pushdown.md#differences-from-a-local-run).
 
 With `strict_types: true`, a column whose two sides hold different types after normalization fails every row. A `cast_to` or `datetime_format` that brings both sides to one type keeps such a column comparable. Under `treat_null_as_equal`, two NULLs still match.
 

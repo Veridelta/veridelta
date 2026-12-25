@@ -23,16 +23,19 @@ from tests.integration.seeded_drift import (
     LEGACY_FORMAT,
     Case,
     Ledger,
+    both,
     change,
     delete,
     drop_target,
     duplicate_key,
+    empty_source,
     grade,
     insert,
     legacy_dates,
     null_both,
     rename_target,
     sentinel,
+    stored_as,
 )
 from veridelta.cli import EXIT_ERROR, EXIT_MATCH, EXIT_MISMATCH, build_parser, run
 from veridelta.exceptions import ConfigError, DataIntegrityError
@@ -51,6 +54,21 @@ def _config(*rules: DiffRule, **settings: object) -> DiffConfig:
 
 def _amount_by(delta: float) -> pl.Expr:
     return pl.col("amount") + delta
+
+
+_QUANTITY_AS_TEXT = stored_as(
+    "quantity", None, pl.col("quantity").cast(pl.String), "target quantity as text"
+)
+_QUANTITY_AS_FLOAT = stored_as(
+    "quantity", None, pl.col("quantity").cast(pl.Float64), "target quantity as a float"
+)
+_PLACED_AT_AS_DATE = stored_as(
+    "placed_at",
+    pl.col("placed_at").dt.date(),
+    pl.col("placed_at").dt.truncate("1d"),
+    "source placed_at as a date, target placed_at at midnight",
+)
+_PAST_THE_FLOATS = 2**53 + 1
 
 
 CASES = [
@@ -223,6 +241,109 @@ CASES = [
         pushdown_refuses="placed_at",
     ),
     Case(
+        "number-as-text",
+        _config(),
+        seeds=(
+            change("quantity", 3, lambda: pl.lit("n/a"), "text that is no number"),
+            both("quantity", 3, None, "n/a", "text that is no number against a source NULL"),
+            change("quantity", 2, lambda: "0" + pl.col("quantity"), "a leading zero"),
+            change("quantity", 2, lambda: pl.col("quantity") + ".0", "a decimal point"),
+            null_both("quantity", 2, forgiven=True),
+        ),
+        reshapes=(_QUANTITY_AS_TEXT,),
+        pushdown_refuses="quantity",
+    ),
+    Case(
+        "text-as-number",
+        _config(),
+        seeds=(
+            change("quantity", 3, lambda: pl.lit("n/a"), "text that is no number", in_source=True),
+            both("quantity", 3, "n/a", None, "text that is no number against a target NULL"),
+            change(
+                "quantity", 2, lambda: "0" + pl.col("quantity"), "a leading zero", in_source=True
+            ),
+        ),
+        reshapes=(
+            stored_as(
+                "quantity", pl.col("quantity").cast(pl.String), None, "source quantity as text"
+            ),
+        ),
+        pushdown_refuses="quantity",
+    ),
+    Case(
+        "date-as-timestamp",
+        _config(),
+        seeds=(
+            change(
+                "placed_at",
+                3,
+                lambda: pl.col("placed_at") + pl.duration(hours=10),
+                "a time of day the date drops",
+            ),
+            change(
+                "placed_at", 2, lambda: pl.col("placed_at") + pl.duration(days=1), "a day later"
+            ),
+        ),
+        reshapes=(_PLACED_AT_AS_DATE,),
+        pushdown_refuses="placed_at",
+    ),
+    Case(
+        "date-as-timestamp-cast",
+        _config(DiffRule(column_names=["placed_at"], cast_to="Date")),
+        seeds=(
+            change(
+                "placed_at",
+                3,
+                lambda: pl.col("placed_at") + pl.duration(hours=10),
+                "a time of day the date drops",
+                forgiven=True,
+            ),
+            change(
+                "placed_at", 2, lambda: pl.col("placed_at") + pl.duration(days=1), "a day later"
+            ),
+        ),
+        reshapes=(_PLACED_AT_AS_DATE,),
+    ),
+    pytest.param(
+        Case(
+            "empty-source-column",
+            _config(),
+            seeds=(change("status", 2, lambda: pl.lit("cancelled"), "set to cancelled"),),
+            reshapes=(empty_source("note"),),
+            pushdown_refuses="note",
+        ),
+        id="empty-source-column",
+        marks=pytest.mark.only_on(
+            "duckdb", reason="A database table holds no column without a type."
+        ),
+    ),
+    Case(
+        "integer-as-float",
+        _config(),
+        seeds=(
+            both(
+                "quantity",
+                3,
+                _PAST_THE_FLOATS,
+                float(_PAST_THE_FLOATS),
+                "an integer the float rounds to its neighbor",
+            ),
+            change("quantity", 2, lambda: pl.col("quantity") + 0.5, "half a unit more"),
+        ),
+        reshapes=(_QUANTITY_AS_FLOAT,),
+    ),
+    Case(
+        "integer-as-float-tolerance",
+        _config(DiffRule(column_names=["quantity"], absolute_tolerance=1)),
+        seeds=(
+            change(
+                "quantity", 3, lambda: pl.col("quantity") + 0.5, "half a unit more", forgiven=True
+            ),
+            change("quantity", 2, lambda: pl.col("quantity") + 2.0, "two units more"),
+        ),
+        reshapes=(_QUANTITY_AS_FLOAT,),
+    ),
+    Case(
         "everything-at-once",
         _config(
             DiffRule(column_names=["amount"], absolute_tolerance=0.01),
@@ -267,8 +388,9 @@ def test_a_local_run_reports_exactly_the_seeded_drift(case: Case) -> None:
 def test_pushdown_reports_exactly_the_seeded_drift(case: Case) -> None:
     """Ensure pushdown reports the seeded counts, per column, and the verdict.
 
-    Text against a timestamp is a pair only a local run converts, so pushdown
-    refuses it before reading a row, naming the column.
+    Text against a number or a timestamp, a date against a timestamp, and a
+    column with no type are pairs only a local run converts, so pushdown
+    refuses each before reading a row, naming the column.
     """
     pair = case.build()
     if case.pushdown_refuses is not None:
