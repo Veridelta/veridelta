@@ -4,6 +4,7 @@
 """Unit tests for dialect-specific SQL pushdown compilation."""
 
 import inspect
+import warnings
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -17,6 +18,7 @@ from veridelta.connectors.sql import (
     _EDIT_DISTANCE_FUNCTIONS,
     _EDIT_DISTANCE_REFUSALS,
     _LITERAL_ESCAPES,
+    _NAMED_CLASSES,
     _PLAIN_REPLACEMENTS,
     _REGEX_REPLACE_FLAGS,
     _REGEX_REPLACE_REFUSALS,
@@ -2570,6 +2572,128 @@ class TestRegexShorthandClasses:
 
         with pytest.raises(ConfigError, match="regex_replace cannot be pushed down to tsql"):
             SQLPushdownCompiler(SQLDialect.TSQL).compile_column_predicate(rule, "name")
+
+
+def _class_rule(pattern: str) -> DiffRule:
+    """Build a rule around a pattern that Python's `re`, which the model checks it with, warns on.
+
+    Python warns that `[[`, `&&`, `--`, and `~~` inside a class may come to
+    mean what they already mean to Polars.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        return DiffRule(column_names=["name"], regex_replace={pattern: ""})
+
+
+_REGEX_DIALECTS = [dialect for dialect in SQLDialect if dialect is not SQLDialect.TSQL]
+"""The dialects that take `regex_replace` at all."""
+
+
+class TestRegexClassSyntax:
+    """Validate that what Polars reads as a set inside a class never reaches a database that does not.
+
+    Polars reads `[[:alpha:]]` as the ASCII letters. Postgres reads it by the
+    database's locale, so it removed the `ü` of `Müller` where a local run
+    keeps it. Polars also reads a class inside a class as a set of its own,
+    and `&&`, `--`, and `~~` as operations on two sets, where DuckDB and
+    Postgres read the characters. One rule gave two verdicts.
+    """
+
+    @pytest.mark.parametrize(
+        ("pattern", "found", "written"),
+        [
+            pytest.param("[[:alpha:]]+", "[:alpha:]", "[A-Za-z]", id="letters"),
+            pytest.param("[^[:alnum:]_]", "[:alnum:]", "[0-9A-Za-z]", id="in-a-negated-class"),
+            pytest.param("[[:^digit:]]", "[:^digit:]", "[^0-9]", id="negated-by-name"),
+            pytest.param("[a-f[:space:]]", "[:space:]", r"[ \t\n\r\f\v]", id="after-a-range"),
+            pytest.param("[][:upper:]]", "[:upper:]", "[A-Z]", id="after-a-bracket-that-is-text"),
+            pytest.param(r"x[\][:punct:]]", "[:punct:]", r"[!-/:-@\[-`{-~]", id="after-an-escape"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "dialect",
+        [dialect for dialect in _REGEX_DIALECTS if dialect is not SQLDialect.DUCKDB],
+        ids=str,
+    )
+    def test_a_named_class_is_refused_with_the_characters_to_write(
+        self, dialect: SQLDialect, pattern: str, found: str, written: str
+    ) -> None:
+        """Ensure the error names the class found and the explicit one that reads alike."""
+        with pytest.raises(ConfigError) as caught:
+            SQLPushdownCompiler(dialect).compile_column_predicate(_class_rule(pattern), "name")
+
+        message = str(caught.value)
+        assert message.startswith(f"regex_replace pattern {pattern!r} holds {found}, which")
+        assert f"Write the characters out, as in {written}," in message
+        assert message.endswith("or compare locally instead (pushdown: false).")
+
+    @pytest.mark.parametrize("name", sorted(_NAMED_CLASSES))
+    def test_duckdb_takes_a_named_class_as_written(self, name: str) -> None:
+        """Ensure DuckDB, which reads each name over ASCII as Polars does, gets the pattern."""
+        pattern = f"[^[:{name}:]x]+"
+
+        sql = _duckdb().compile_column_predicate(_class_rule(pattern), "name")
+
+        assert f", '{pattern}', '', 'g')" in sql
+
+    @pytest.mark.parametrize(
+        ("pattern", "found"),
+        [
+            pytest.param("[a[bc]]", "a class inside a class", id="nested"),
+            pytest.param("[a-z&&[^aeiou]]", "'&&' inside a class", id="intersection"),
+            pytest.param("[a-z--b]", "'--' inside a class", id="difference"),
+            pytest.param("[a~~b]", "'~~' inside a class", id="symmetric-difference"),
+            pytest.param(
+                "[[:letters:]]", "a class inside a class", id="a-name-polars-does-not-know"
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("dialect", _REGEX_DIALECTS, ids=str)
+    def test_a_set_inside_a_class_is_refused_everywhere(
+        self, dialect: SQLDialect, pattern: str, found: str
+    ) -> None:
+        """Ensure a nested class and each set operator stop every dialect, DuckDB included."""
+        with pytest.raises(ConfigError) as caught:
+            SQLPushdownCompiler(dialect).compile_column_predicate(_class_rule(pattern), "name")
+
+        message = str(caught.value)
+        assert message.startswith(f"regex_replace pattern {pattern!r} holds {found}, which")
+        assert "with a backslash before" in message
+        assert message.endswith("or compare locally instead (pushdown: false).")
+
+    def test_duckdb_reads_past_a_named_class_to_a_set(self) -> None:
+        """Ensure a named class DuckDB takes does not end the check of the class it sits in."""
+        with pytest.raises(ConfigError, match="holds a class inside a class, which"):
+            _duckdb().compile_column_predicate(_class_rule("[[:alpha:][.a.]]"), "name")
+
+    @pytest.mark.parametrize(
+        "pattern",
+        [
+            pytest.param(r"[\[\]]", id="escaped-brackets"),
+            pytest.param(r"[a\-\-b\&\&c\~\~]", id="escaped-operators"),
+            pytest.param("[]a]", id="a-bracket-that-opens-a-class"),
+            pytest.param("[^]a]", id="a-bracket-after-a-caret"),
+            pytest.param("[a-]&&[b~]~~--", id="operators-outside-a-class"),
+            pytest.param(r"\[[a]", id="an-escaped-bracket-before-a-class"),
+            pytest.param("[a&b-c~d]", id="single-characters"),
+        ],
+    )
+    @pytest.mark.parametrize("dialect", [SQLDialect.DUCKDB, SQLDialect.POSTGRES], ids=str)
+    def test_a_class_of_plain_characters_compiles(self, dialect: SQLDialect, pattern: str) -> None:
+        """Ensure only a set inside a class is refused, and each character that stands for itself stays."""
+        sql = SQLPushdownCompiler(dialect).compile_column_predicate(_class_rule(pattern), "name")
+
+        assert "regexp_replace" in sql.lower()
+
+    def test_every_named_class_has_the_characters_polars_reads(self) -> None:
+        """Ensure the class each error names removes what the name removes, over ASCII and past it."""
+        text = "".join(chr(code) for code in range(1, 128)) + "üÉ\u00a0\u0663\uff11ß\u3000"
+        frame = pl.DataFrame({"text": [text]})
+
+        for name, characters in _NAMED_CLASSES.items():
+            named = frame.select(pl.col("text").str.replace_all(f"[[:{name}:]]", "")).item()
+            written = frame.select(pl.col("text").str.replace_all(f"[{characters}]", "")).item()
+            assert written == named, name
 
 
 class TestPostgresDot:

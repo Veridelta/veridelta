@@ -73,6 +73,22 @@ A pattern that holds `\d`, `\w`, `\s`, `\b`, or the capital form of one raises `
 
 Add the letters your data holds to the class, as in `[A-Za-zÀ-ÿ0-9_]`. To keep the Unicode reading, compare locally.
 
+A class named inside a bracket class, such as `[[:alpha:]]`, raises `ConfigError` the same way, in every database but DuckDB. A local run reads each name over ASCII, so `ü` is no letter there. Postgres reads most of them by the database's locale, so `[[:alpha:]]+` removed the `ü` of `Müller` there and matched text a local run reports. DuckDB reads each name over ASCII too, so it takes the pattern as written. Elsewhere, write the characters out:
+
+| Class | Write | Class | Write |
+| :--- | :--- | :--- | :--- |
+| `[:alpha:]` | `A-Za-z` | `[:alnum:]` | `0-9A-Za-z` |
+| `[:digit:]` | `0-9` | `[:word:]` | `0-9A-Za-z_` |
+| `[:lower:]` | `a-z` | `[:upper:]` | `A-Z` |
+| `[:space:]` | ` \t\n\r\f\v` | `[:blank:]` | ` \t` |
+| `[:xdigit:]` | `0-9A-Fa-f` | `[:punct:]` | ``!-/:-@\[-`{-~`` |
+| `[:print:]` | ` -~` | `[:graph:]` | `!-~` |
+| `[:cntrl:]` | `\x00-\x1F\x7F` | `[:ascii:]` | `\x00-\x7F` |
+
+So `[[:alpha:]_]` becomes `[A-Za-z_]`, and `[[:^digit:]]` becomes `[^0-9]`.
+
+A class inside a class, such as `[a-z[0-9]]`, raises `ConfigError` in every database, DuckDB included. So does `&&`, `--`, or `~~` inside a class. A local run reads a class inside a class as a set of its own, and those three as the intersection, the difference, and the symmetric difference of two sets. A database reads the characters themselves, so `[a[bc]]` there removes `c]` from `abc]` where a local run removes `abc`. Write one class that lists its characters. Put a backslash before a `[`, `&`, `-`, or `~` that stands for itself, as in `[\[\]]`.
+
 A `.` reads any character but a line break, as in a local run. Postgres reads a `.` as any character, so pushdown writes each one there as `[^\n]`, unless the pattern sets the `s` flag.
 
 Any other syntax goes to the warehouse as written, and its engine reads less of it than Polars: Postgres has no `\z`, and DuckDB no `\u00e9`. A pattern the engine cannot read fails the statement with a `ConnectorError`.
@@ -132,7 +148,7 @@ Convert such a column in a view, or compare locally.
 - **A decimal at the very edge of a `relative_tolerance` can match in place and differ locally.** A database computes the limit as an exact decimal, so `0.77` is within a tenth of `0.70`. A local run computes the limit in floating point, where a tenth of `0.70` is `0.06999999999999999`, and reports the pair. One step further from the edge, both agree.
 - **`case_insensitive` lowercases with the database's own `lower`**, which differs from Polars for a few letters. In DuckDB and Postgres, `İ` becomes `i` where Polars writes `i` and a combining dot, and a final `Σ` becomes `σ` where Polars writes `ς`. So `İ` against `i` matches in place and differs locally, and `ΟΔΟΣ` against `οδος` differs in place and matches locally.
 - **Some values only one path reads.** A `datetime_format` reads the text its parser reads; see [Dates and timezones](#dates-and-timezones). Only pushdown reads a Postgres `numeric` that holds `NaN`, or a DuckDB `HUGEINT` of 39 digits, and a local read stops on either. Each of these stops one path with an error and changes no verdict.
-- **A text-to-number or text-to-date `cast_to` is refused outside DuckDB and Postgres**, and `regex_replace` refuses the classes each database reads its own way; see [Casts](#casts) and [Text in SQL](#text-in-sql).
+- **A text-to-number or text-to-date `cast_to` is refused outside DuckDB and Postgres**, and `regex_replace` refuses the classes each database reads its own way, by letter, by name, or as a set inside a class; see [Casts](#casts) and [Text in SQL](#text-in-sql).
 - **Each database's section adds its own.** [BigQuery](#bigquery), [Postgres](#postgres), [SQL Server](#sql-server-azure-sql-and-synapse), [Redshift](#redshift), and [DuckDB](#duckdb-and-motherduck) each list what differs there.
 - **Where no live run has compared the two paths, a difference may be unlisted.** On Snowflake, Databricks, and BigQuery, text compares with the database's own `=`, so a column's collation or trailing spaces can decide a match. A session's time zone follows the account there and on Redshift. A numeric `null_values` entry against a 32-bit float column, and text a date parser reads beyond its format, are checked in DuckDB and Postgres only.
 - **`strict_types` compares the types the driver reports** for each side, after normalization. It fails every row of a column whose two types differ, as a local run does. These are the driver's types, not the declared ones. Snowflake's `NUMBER(38,0)`, for one, arrives as a decimal, so `strict_types` passes it against a `NUMBER(38,0)` column and fails it against a `FLOAT`.
@@ -176,6 +192,7 @@ Veridelta then runs each statement inside Postgres through ConnectorX, as in a w
 - A `jsonb` column compares as the text Postgres writes it as, so `{"a": 1.0}` differs from `{"a": 1}`, as in a local run. A `json` column compares as the text it stores. A local read parses each `json` document and writes it again, so it forgives spacing and key order that pushdown reports.
 - A `numeric` column that holds `NaN` compares in place, where Postgres counts one `NaN` as equal to another and different from every number. A local read stops on it, since a decimal has no `NaN`; see [Reading and types](sources.md#reading-and-types).
 - A `regex_replace` pattern that sets `(?i)` pairs each letter with its upper and lower case, by the database's locale. A local run folds case as Unicode does, so `(?i)k` there also reads the Kelvin sign `K`, which Postgres leaves.
+- A `regex_replace` pattern that can match in more than one way at one place takes the longest match in Postgres, and the first one in a local run. A local run tries each alternative, and each count of a repetition, in the order written. So `Inc|Inc\.` removes `Inc` from `Acme Inc.` locally and `Inc.` in Postgres, where the pair then matches `Acme ` and a local run reports it. `x*(xy)?` removes `xx` from `xxy` locally and all of it in Postgres. A pattern whose first quantifier is lazy, such as `a+?b*`, takes the shortest match in Postgres instead. Veridelta does not detect such a pattern. Write the longer alternative first, as in `Inc\.|Inc`, or an optional ending, as in `Inc\.?`, and a class in place of a lazy quantifier, as in `<[^>]*>` for `<.*?>`. Those read alike in both. DuckDB takes the first match, as a local run does.
 - The server must read string literals by the SQL standard, which is the Postgres default (`standard_conforming_strings` on). Veridelta checks before the first statement and raises `ConnectorError` if it is off, since a backslash in a value would otherwise be read as an escape.
 - Two more session settings are checked with it, since a role or a database can change either. `extra_float_digits` must be 1 or more, the default since Postgres 12: at 0, Postgres writes `0.1 + 0.2` as the text `0.3`. `DateStyle` must be `ISO`, the default, so a date written as text reads `2026-01-05`. Veridelta raises `ConnectorError` otherwise.
 - The session's time zone changes no verdict. A `cast_to: Date` or `cast_to: Datetime` reads a `timestamptz` in UTC, as a local run does, whatever zone the role or the server sets.

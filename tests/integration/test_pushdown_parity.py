@@ -4,6 +4,7 @@
 """Differential parity tests between the local engine and compiled pushdown SQL."""
 
 import logging
+import warnings
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -19,7 +20,7 @@ from tests.integration.duckdb_harness import (
     run_pushdown,
     run_value_map_pushdown,
 )
-from veridelta.connectors.sql import _EDIT_DISTANCE_FUNCTIONS, SQLDialect
+from veridelta.connectors.sql import _EDIT_DISTANCE_FUNCTIONS, _NAMED_CLASSES, SQLDialect
 from veridelta.engine import DiffEngine
 from veridelta.exceptions import ConfigError, DataIntegrityError
 from veridelta.models import (
@@ -32,6 +33,23 @@ from veridelta.models import (
 )
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
+
+_CLASS_TEXT = "".join(chr(code) for code in range(1, 128)) + "üÉé\u00a0\u0663\uff11ß\u00a1\u3000"
+"""Every ASCII character a column stores, then letters, digits, and spaces past ASCII."""
+
+
+def _regex_config(pattern: str) -> DiffConfig:
+    """Build a configuration that removes a pattern from `value`.
+
+    Python's `re`, which the model checks a pattern with, warns that `[[`,
+    `&&`, `--`, and `~~` inside a class may come to mean what they mean to
+    Polars already.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        rule = DiffRule(column_names=["value"], regex_replace={pattern: ""})
+    return DiffConfig(primary_keys=["id"], rules=[rule])
+
 
 _NON_FINITE = pytest.mark.skip_on(
     "sqlserver", "synapse", reason="SQL Server's FLOAT holds no NaN or infinity."
@@ -1649,6 +1667,174 @@ class TestEdgeCaseParity:
             run_pushdown(config, src, tgt)
 
         assert local.summary.changed_count == local_changed
+
+    @pytest.mark.only_on(
+        "duckdb",
+        "motherduck",
+        "postgres",
+        reason="No run has shown what the other engines read in these classes.",
+    )
+    @pytest.mark.parametrize("name", sorted(_NAMED_CLASSES))
+    def test_it_agrees_on_the_characters_a_named_class_stands_for(self, name: str) -> None:
+        """Ensure the class a refusal tells a user to write removes what the name removes locally.
+
+        The text holds every ASCII character and letters, digits, and spaces
+        past it, which Postgres reads into `[[:alpha:]]` and its like.
+        """
+        kept = pl.DataFrame({"value": [_CLASS_TEXT]}).select(
+            pl.col("value").str.replace_all(f"[[:{name}:]]", "")
+        )
+        src = pl.DataFrame({"id": [1], "value": [_CLASS_TEXT]})
+        tgt = pl.DataFrame({"id": [1], "value": [kept.item()]})
+        config = _regex_config(f"[{_NAMED_CLASSES[name]}]")
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.changed_count == 0
+
+    @pytest.mark.only_on("duckdb", "motherduck", reason="It pins what DuckDB's own engine reads.")
+    @pytest.mark.parametrize("name", sorted(_NAMED_CLASSES))
+    @pytest.mark.parametrize("form", ["[[:{}:]]", "[[:^{}:]]", "[^[:{}:]]", "(?i)[[:{}:]]"])
+    def test_duckdb_reads_a_named_class_over_ascii_as_a_local_run_does(
+        self, name: str, form: str
+    ) -> None:
+        """Ensure DuckDB, the one engine that takes a named class, reads each name as Polars does."""
+        pattern = form.format(name)
+        kept = pl.DataFrame({"value": [_CLASS_TEXT]}).select(
+            pl.col("value").str.replace_all(pattern, "")
+        )
+        src = pl.DataFrame({"id": [1], "value": [_CLASS_TEXT]})
+        tgt = pl.DataFrame({"id": [1], "value": [kept.item()]})
+
+        summary = assert_parity(_regex_config(pattern), src, tgt)
+
+        assert summary.changed_count == 0
+
+    @pytest.mark.skip_on(
+        "duckdb", "motherduck", reason="DuckDB reads a named class over ASCII, as a local run does."
+    )
+    @pytest.mark.parametrize(
+        ("pattern", "source", "target"),
+        [
+            pytest.param("[[:alpha:]]+", "Müller 12", " 12", id="letters"),
+            pytest.param("[[:alnum:]]+", "é1", "", id="letters-and-digits"),
+            pytest.param("[[:upper:]]", "É", "", id="capitals"),
+            pytest.param("[[:punct:]]", "a\u00a1b", "ab", id="punctuation"),
+            pytest.param("[[:word:]]+", "é", "", id="word-characters"),
+        ],
+    )
+    def test_pushdown_refuses_a_named_class_that_a_database_reads_by_its_locale(
+        self, pattern: str, source: str, target: str
+    ) -> None:
+        """Ensure pushdown stops on `[[:alpha:]]` and its like, which a local run reads over ASCII.
+
+        Postgres read each by the database's locale. It removed the `ü` of
+        `Müller` as a letter and so matched ` 12`, where a local run reports
+        the row.
+        """
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [target]})
+        config = _regex_config(pattern)
+
+        local = run_local(config, src, tgt)
+        with pytest.raises(ConfigError, match=r"^regex_replace pattern .* holds \[:[a-z]+:\], "):
+            run_pushdown(config, src, tgt)
+
+        assert local.summary.changed_count == 1
+
+    @pytest.mark.parametrize(
+        ("pattern", "source", "target", "found"),
+        [
+            pytest.param("[a[bc]]", "abc]x", "]x", "a class inside a class", id="nested"),
+            pytest.param("[a-z&&[^aeiou]]", "abcde&[", "ae&[", "'&&'", id="intersection"),
+            pytest.param("[a-z--b]", "abc-", "b-", "'--'", id="difference"),
+            pytest.param("[a~~b]", "ab~c", "~c", "'~~'", id="symmetric-difference"),
+        ],
+    )
+    def test_pushdown_refuses_a_set_inside_a_class_that_a_local_run_reads(
+        self, pattern: str, source: str, target: str, found: str
+    ) -> None:
+        """Ensure pushdown stops on a class inside a class and on each set operator.
+
+        DuckDB and Postgres read the characters themselves, so `[a[bc]]`
+        removed `c]` from `abc]x` where a local run removes `abc`.
+        """
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [target]})
+        config = _regex_config(pattern)
+
+        local = run_local(config, src, tgt)
+        with pytest.raises(ConfigError, match=rf"^regex_replace pattern .* holds {found}"):
+            run_pushdown(config, src, tgt)
+
+        assert local.summary.changed_count == 0
+
+    @pytest.mark.parametrize(
+        ("pattern", "source", "target"),
+        [
+            pytest.param(r"[\[\]]", "a[b]c", "abc", id="brackets"),
+            pytest.param(r"[a\&\&b\-\-\~\~]", "a&b~-[c", "[c", id="operators"),
+        ],
+    )
+    def test_it_agrees_on_a_set_character_behind_a_backslash(
+        self, pattern: str, source: str, target: str
+    ) -> None:
+        """Ensure the escape those refusals tell a user to write reads alike in both engines."""
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [target]})
+
+        summary = assert_parity(_regex_config(pattern), src, tgt)
+
+        assert summary.changed_count == 0
+
+    @pytest.mark.only_on("postgres", reason="It pins which match Postgres itself takes.")
+    @pytest.mark.parametrize(
+        ("pattern", "source", "target", "local_changed"),
+        [
+            pytest.param(r"Inc|Inc\.", "Acme Inc.", "Acme ", 1, id="a-longer-alternative-second"),
+            pytest.param("x*(xy)?", "xxy", "y", 0, id="a-shorter-run-that-lets-more-follow"),
+            pytest.param("a+?b*", "aabb", "", 0, id="a-lazy-quantifier-first"),
+        ],
+    )
+    def test_postgres_takes_the_longest_match_where_polars_takes_the_first(
+        self, pattern: str, source: str, target: str, local_changed: int
+    ) -> None:
+        """Ensure the known difference in which match is taken stays as the pushdown guide says.
+
+        Polars tries each alternative and each repetition in the order
+        written and takes the first that matches. Postgres takes the longest
+        match at a place, or the shortest when the first quantifier is lazy.
+        """
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [target]})
+        config = _regex_config(pattern)
+
+        local = run_local(config, src, tgt)
+        pushdown, _ = run_pushdown(config, src, tgt)
+
+        assert local.summary.changed_count == local_changed
+        assert pushdown.summary.changed_count == 1 - local_changed
+
+    @pytest.mark.parametrize(
+        ("pattern", "source", "target"),
+        [
+            pytest.param(
+                r"Inc\.|Inc", "Acme Inc. and Beta Inc", "Acme  and Beta ", id="longer-first"
+            ),
+            pytest.param(r"Ltd\.?", "A Ltd. B Ltd", "A  B ", id="an-optional-ending"),
+            pytest.param("<[^>]*>", "<b>x</b>", "x", id="a-class-in-place-of-a-lazy-dot"),
+        ],
+    )
+    def test_it_agrees_where_the_first_match_is_the_longest(
+        self, pattern: str, source: str, target: str
+    ) -> None:
+        """Ensure the forms the pushdown guide tells a user to write read alike in both engines."""
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [target]})
+
+        summary = assert_parity(_regex_config(pattern), src, tgt)
+
+        assert summary.changed_count == 0
 
     @pytest.mark.parametrize(
         ("pattern", "replacement", "source", "target", "expected_changed"),

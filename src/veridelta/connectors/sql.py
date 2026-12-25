@@ -568,6 +568,77 @@ def _shorthand_class(pattern: str) -> str | None:
     return None
 
 
+_NAMED_CLASSES: Final[dict[str, str]] = {
+    "alnum": "0-9A-Za-z",
+    "alpha": "A-Za-z",
+    "ascii": r"\x00-\x7F",
+    "blank": r" \t",
+    "cntrl": r"\x00-\x1F\x7F",
+    "digit": "0-9",
+    "graph": "!-~",
+    "lower": "a-z",
+    "print": " -~",
+    "punct": r"!-/:-@\[-`{-~",
+    "space": r" \t\n\r\f\v",
+    "upper": "A-Z",
+    "word": "0-9A-Za-z_",
+    "xdigit": "0-9A-Fa-f",
+}
+"""Each class a pattern can name inside a bracket class, as in `[[:alpha:]]`, and the
+characters to write there instead.
+
+Polars reads each name over ASCII, so `ü` is no letter. Postgres reads most of them by
+the database's locale, where `ü` is one, and refuses the negated `[:^alpha:]`. The
+characters read alike in both.
+"""
+
+_NAMED_CLASS_READERS: Final = frozenset({SQLDialect.DUCKDB})
+"""The dialects a run has shown to read every named class as Polars does, over ASCII."""
+
+_NAMED_CLASS: Final = re.compile(r"\[:(\^?)([a-z]+):\]")
+"""A class named inside a bracket class, with the `^` that negates it."""
+
+_SET_OPERATORS: Final = ("&&", "--", "~~")
+"""What Polars reads inside a bracket class as the intersection, the difference, and the
+symmetric difference of two sets, and a database reads as characters."""
+
+
+def _sets_in_classes(pattern: str) -> list[str]:
+    r"""List what a pattern holds inside a bracket class that Polars reads as a set.
+
+    That is each named class, such as `[:alpha:]`, then the first `[` that
+    opens a class inside a class or the first set operator, where the walk
+    ends. A backslash escapes the character after it, and a `]` that opens a
+    class, or follows its `^`, is text.
+    """
+    found: list[str] = []
+    index = 0
+    in_class = False
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\":
+            index += 2
+        elif not in_class:
+            index += 1
+            if char == "[":
+                in_class = True
+                index += pattern.startswith("^", index)
+                index += pattern.startswith("]", index)
+        elif char == "[":
+            named = _NAMED_CLASS.match(pattern, index)
+            # Polars reads a name it does not know as a class of those characters.
+            if named is None or named.group(2) not in _NAMED_CLASSES:
+                return [*found, "["]
+            found.append(named.group(0))
+            index = named.end()
+        elif pattern.startswith(_SET_OPERATORS, index):
+            return [*found, pattern[index : index + 2]]
+        else:
+            in_class = char != "]"
+            index += 1
+    return found
+
+
 _FLAG_GROUP: Final = re.compile(r"\(\?([A-Za-z]+)")
 """The flags a group such as `(?is)` sets, at the parenthesis that opens it."""
 
@@ -2875,6 +2946,7 @@ class SQLPushdownCompiler:
         wrapped = expr
         for pattern, replacement in rule.regex_replace.items():
             self._refuse_shorthand(pattern)
+            self._refuse_sets_in_classes(pattern)
             written = self._regex_replacement(pattern, replacement)
             if self.dialect is SQLDialect.POSTGRES:
                 pattern = _dot_within_a_line(pattern)
@@ -2909,6 +2981,38 @@ class SQLPushdownCompiler:
             f"rules. {remedy} which both read alike, or compare locally instead "
             "(pushdown: false)."
         )
+
+    def _refuse_sets_in_classes(self, pattern: str) -> None:
+        """Refuse a pattern whose bracket class holds a set the dialect reads as characters.
+
+        Raises:
+            ConfigError: If a class holds a class inside it or a set operator,
+                or names a class and no run has shown the dialect to read the
+                name over ASCII. The error names what to write instead.
+        """
+        where = f"regex_replace pattern {pattern!r} holds"
+        for found in _sets_in_classes(pattern):
+            named = _NAMED_CLASS.fullmatch(found)
+            if named is None:
+                what = "a class inside a class" if found == "[" else f"'{found}' inside a class"
+                raise ConfigError(
+                    f"{where} {what}, which SQL pushdown cannot read as a local run does: a "
+                    "local run reads a class inside a class as a set of its own, and '&&', "
+                    "'--', and '~~' as operations on two sets, where a database reads the "
+                    "characters themselves. Write one class that lists its characters, with a "
+                    "backslash before a '[', '&', '-', or '~' that stands for itself, which "
+                    "both read alike, or compare locally instead (pushdown: false)."
+                )
+            if self.dialect in _NAMED_CLASS_READERS:
+                continue
+            explicit = f"[{named.group(1)}{_NAMED_CLASSES[named.group(2)]}]"
+            raise ConfigError(
+                f"{where} {found}, which SQL pushdown cannot read as a local run does in "
+                f"{self.dialect.value}: a local run reads a named class over ASCII, so that a "
+                "letter such as 'ü' is no letter, and a database can read it by its locale, "
+                f"as Postgres does. Write the characters out, as in {explicit}, which both "
+                "read alike, or compare locally instead (pushdown: false)."
+            )
 
     def _regex_replacement(self, pattern: str, replacement: str) -> str:
         """Rewrite a Polars replacement in the dialect's replacement syntax.

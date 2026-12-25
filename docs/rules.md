@@ -149,6 +149,8 @@ Patterns use the regular expression syntax of Polars, which has no look-around a
 
 `\d`, `\w`, `\s`, and `\b` read every script in a local run: `ü` is a word character and a no-break space is a space. Pushdown refuses these four and their capital forms, since each database reads them over other characters. Write the characters out, as in `[0-9]` or `[A-Za-z0-9_]`, in a rule that both paths run; see [Text in SQL](pushdown.md#text-in-sql).
 
+A class named inside a bracket class, such as `[[:alpha:]]`, reads ASCII only: `ü` is no letter there. A class inside a class is a set of its own, and `&&`, `--`, and `~~` inside a class intersect and subtract two sets, as in `[a-z&&[^aeiou]]`. Pushdown refuses the sets everywhere and a named class outside DuckDB, since a database reads them another way. Where a pattern can match in more than one way at one place, the first alternative written wins, so `Inc|Inc\.` removes `Inc` and leaves the period. Postgres takes the longest match instead; see [Postgres](pushdown.md#postgres).
+
 A replacement refers to capture groups as Polars does: `$1` or `${1}`, with `$0` for the whole match and `$$` for a dollar sign. `$1a` refers to a group named `1a`; write `${1}a` for group 1 followed by `a`. A backslash in a replacement is plain text. Pushdown rewrites each reference for the warehouse's SQL; see [Rules in SQL](pushdown.md#rules-in-sql).
 
 ## Whitespace and case
