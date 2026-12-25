@@ -7,15 +7,14 @@ A pre-signed URL or a SAS token grants access to the object for as long as it
 lasts, whatever the read's outcome. Polars names the object it asked for three
 ways when a read fails: by the URL it was given, by the URL it requested, and
 by the path and query alone, with no scheme. A local HTTP server answers each
-request with a status, or nothing listens at all, so the messages here are the
-ones the installed Polars writes.
+request with a status, or with a line that is not HTTP, so the messages here
+are the ones the installed Polars writes.
 """
 
 from __future__ import annotations
 
 import http.server
 import json
-import socket
 import subprocess
 import threading
 from typing import TYPE_CHECKING, ClassVar
@@ -40,14 +39,18 @@ _PARTS = (_SIGNATURE, "sig=", "sv=2021", "se=2030", "sp=r")
 
 
 class _Refusing(http.server.BaseHTTPRequestHandler):
-    """Answer every request with the status the test set."""
+    """Answer every request with the status the test set, or with a line that is not HTTP."""
 
-    status: ClassVar[int] = 403
+    status: ClassVar[int | None] = 403
 
     def do_GET(self) -> None:
-        """Send the status, with a body such as an object store's."""
+        """Send the status, with a body such as an object store's, or the line alone."""
+        status = type(self).status
+        if status is None:
+            self.wfile.write(b"this is not HTTP\r\n\r\n")
+            return
         body = b"<Error><Code>AuthenticationFailed</Code></Error>"
-        self.send_response(type(self).status)
+        self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD":
@@ -71,15 +74,6 @@ def server() -> Iterator[int]:
     httpd.shutdown()
     httpd.server_close()
     thread.join()
-
-
-@pytest.fixture
-def closed_port() -> int:
-    """Return a local port that nothing listens on."""
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port: int = probe.getsockname()[1]
-    return port
 
 
 def _url(port: int, kind: str) -> str:
@@ -135,15 +129,26 @@ class TestFailedReadOfASignedLink:
         assert "flag" not in str(caught.value)
         _assert_no_query(str(caught.value))
 
-    def test_a_refused_connection_names_the_file_without_its_query(
-        self, closed_port: int, kind: str
+    def test_an_answer_that_is_not_http_names_the_file_without_its_query(
+        self, server: int, kind: str
     ) -> None:
-        """Ensure a host that does not answer is named the same way."""
-        with pytest.raises(ConnectorError) as caught:
-            LoaderFactory.load(SourceConfig(path=_url(closed_port, kind)))
+        """Ensure a request that ends with no status names the file the same way.
 
-        assert f"'http://127.0.0.1:{closed_port}/lake/orders.{kind}' failed: " in str(caught.value)
-        _assert_no_query(str(caught.value))
+        Polars writes this failure as it writes a refused connection, and
+        does not retry it. It retries a refused connection ten times for each
+        of up to four requests, which no setting of an HTTP link bounds, and
+        Windows takes about two seconds to refuse each.
+        """
+        _Refusing.status = None
+
+        with pytest.raises(ConnectorError) as caught:
+            LoaderFactory.load(SourceConfig(path=_url(server, kind)))
+
+        message = str(caught.value)
+        assert f"'http://127.0.0.1:{server}/lake/orders.{kind}' failed: " in message
+        assert "error sending request" in message
+        assert "status code" not in message
+        _assert_no_query(message)
 
     def test_a_run_prints_no_query(self, server: int, kind: str, tmp_path: Path) -> None:
         """Ensure neither stream of `veridelta run --json` holds any part of the query.
