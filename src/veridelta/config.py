@@ -378,15 +378,20 @@ class _AliasCheckingLoader(yaml.SafeLoader):
         the first one, or be replaced by it, and the run would pass on
         settings nobody chose. A key that a `<<` merge brings in is not
         written in the mapping, so one written beside it still overrides it.
+        The `<<` key itself is held to the rule: of two merges, PyYAML lets
+        the second override the first, and one merge takes a list of mappings.
         """
         # The stub types the anchor, which is the anchor's name or None, as a dict.
         node = super().compose_mapping_node(anchor)
         first: dict[object, int] = {}
         for key, _ in node.value:
-            if not isinstance(key, yaml.ScalarNode) or key.tag == _MERGE_TAG:
+            if not isinstance(key, yaml.ScalarNode):
                 continue
-            # Two spellings of one value, such as 1 and 0x1, are one key to the constructor.
-            written: object = self.construct_object(key)  # pyright: ignore[reportUnknownMemberType] - the stub leaves the node untyped
+            # Two spellings of one value, such as 1 and 0x1, are one key to the constructor,
+            # which builds no value for a merge key.
+            written: object = (
+                _MERGE_TAG if key.tag == _MERGE_TAG else self.construct_object(key)  # pyright: ignore[reportUnknownMemberType] - the stub leaves the node untyped
+            )
             line = key.start_mark.line + 1
             if written in first:
                 raise ConfigError(

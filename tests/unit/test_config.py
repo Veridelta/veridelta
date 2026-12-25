@@ -219,6 +219,15 @@ class TestYAMLConfigurationParsing:
                 7,
                 id="two-spellings-of-one-key",
             ),
+            pytest.param(
+                "primary_keys: [id]\nsource: {path: a.csv}\n"
+                "target:\n  <<: {path: b.csv}\n  <<: {path: a.csv}\n",
+                "<<",
+                4,
+                5,
+                3,
+                id="two-merges",
+            ),
         ],
     )
     def test_it_refuses_a_key_written_twice(
