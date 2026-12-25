@@ -1449,6 +1449,26 @@ def compile_tsql_server_checks() -> tuple[str, str]:
     return settings, trims
 
 
+def compile_postgres_session_check() -> str:
+    """Compile the statement a Postgres pushdown session reads its settings with.
+
+    It returns three columns, each a session setting that changes what the
+    compiled SQL means: `standard_conforming_strings` as `literals`, which
+    says whether a backslash in a string literal is an escape,
+    `extra_float_digits` as `float_digits`, which says how many digits a float
+    is written with, and `DateStyle` as `date_style`, which says how a date
+    is written and read. Nothing from a configuration enters it.
+
+    Returns:
+        str: The check statement.
+    """
+    return (
+        "SELECT current_setting('standard_conforming_strings') AS literals, "
+        "current_setting('extra_float_digits') AS float_digits, "
+        "current_setting('DateStyle') AS date_style"
+    )
+
+
 def compile_redshift_server_check() -> str:
     """Compile the statement a Redshift pushdown session checks the server with.
 

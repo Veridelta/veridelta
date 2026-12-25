@@ -3,7 +3,7 @@ type: Rule
 title: Security rules for warehouse SQL and the execution boundary
 description: How every warehouse statement is assembled in connectors/sql.py from allowlisted identifiers, dialect quoting, and strict types, and what never reaches SQL.
 status: stable
-generated: { by: claude-code, at: 2026-12-03T18:17:00Z }
+generated: { by: claude-code, at: 2026-12-25T15:03:00Z }
 applies_to: [src/veridelta/connectors/, src/veridelta/models.py, src/veridelta/engine.py, src/veridelta/_warehouses.py, src/veridelta/_pushdown.py, src/veridelta/_checks.py, src/veridelta/_value_maps.py, src/veridelta/mcp_server.py, src/veridelta/config.py]
 ---
 
@@ -33,7 +33,7 @@ These rules apply to every change under `src/veridelta/connectors/`, and to `mod
 - `cast_to` is a closed `CastTarget` literal rendered through `_CAST_KEYWORDS`. A type name cannot be quoted or bound inside `CAST(x AS ...)`, so the table is the whole control. Never interpolate the config value directly, and never widen the literal without adding a keyword for every dialect.
 - `datetime_format` is translated one token at a time against `_STRPTIME_DIRECTIVES`, with literal runs restricted to `_FORMAT_LITERALS` and wrapped in the dialect's quoting. The allowlist excludes both quote characters, so no literal run can close its own quoting. Do not replace this with a regex substitution pass, which cannot tell a directive from literal text and leaves unrecognized input in the emitted format.
 - Redshift reads backslash escapes inside string literals, so its `_LITERAL_ESCAPES` double `\` before anything else, as Snowflake's do, and its session checks a literal with a backslash before any statement. Its `REGEXP_REPLACE` documents no syntax for a group or an escape in the replacement, so `_PLAIN_REPLACEMENTS` refuses a replacement holding a group reference, `$`, or a backslash rather than guess.
-- A SQL Server or Redshift pushdown session checks the server before any statement with the statements `compile_tsql_server_checks` and `compile_redshift_server_check` write, from a fixed probe text through `_string_literal` and the dialect's own tables. No configuration value reaches them.
+- A SQL Server or Redshift pushdown session checks the server before any statement with the statements `compile_tsql_server_checks` and `compile_redshift_server_check` write, from a fixed probe text through `_string_literal` and the dialect's own tables. A Postgres pushdown session reads its settings with the fixed statement `compile_postgres_session_check` writes. No configuration value reaches them.
 - A dialect whose `=` is not Polars' equality on text compares text through `_EXACT_TEXT`. T-SQL's default collation ignores case and accents, and its `=` ignores trailing spaces, so every text join, comparison, sentinel, map key, and grouping there names a binary collation and appends a sentinel character. This is a correctness control, not a security one: the operand is compiler output, never configuration.
 - Do not add sanitization libraries. Quoting plus allowlists plus strict types is the control.
 

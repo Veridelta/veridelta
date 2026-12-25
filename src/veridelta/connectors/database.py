@@ -55,6 +55,7 @@ from veridelta.connectors.sql import (
     compile_database_select,
     compile_mssql_utc_select,
     compile_postgres_columns_query,
+    compile_postgres_session_check,
     compile_postgres_text_select,
     compile_redshift_server_check,
     compile_tsql_server_checks,
@@ -78,13 +79,6 @@ _NEEDS_EXTRA = "Reading a database table"
 _DATABASE_EXTRA = missing_extra("database", _NEEDS_EXTRA)
 _UNCONNECTED = "Database connector is not connected. Call connect() first."
 _SQLITE_PREFIX = "sqlite://"
-_SESSION_SETTINGS: Final = (
-    "SELECT current_setting('standard_conforming_strings') AS literals, "
-    "current_setting('extra_float_digits') AS float_digits, "
-    "current_setting('DateStyle') AS date_style"
-)
-"""The Postgres session settings that change what the compiled SQL means."""
-
 _URL_SCHEME: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*(?=:)")
 """A URI's scheme, as a URL parser reads it before the first `:`."""
 
@@ -444,7 +438,7 @@ class PostgresPushdownSession(_ConnectorXPushdownSession):
 
     def _check_server(self, uri: str) -> None:
         """Refuse a session that reads a literal, or writes a float or a date, another way."""
-        settings = self._read(_SESSION_SETTINGS, uri, query_type="settings")
+        settings = self._read(compile_postgres_session_check(), uri, query_type="settings")
         literals, float_digits, date_style = settings.row(0)
         where = f"on Postgres at '{self._config.redacted_uri}'"
         remedy = "for the role or database, or compare locally (pushdown: false)."

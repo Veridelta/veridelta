@@ -3,6 +3,7 @@
 
 """Unit tests for warehouse and lakehouse connector scaffolding."""
 
+import inspect
 import logging
 import ntpath
 import posixpath
@@ -53,6 +54,7 @@ from veridelta.connectors.database import connection_uri, connectorx_url, sqlite
 from veridelta.connectors.sql import (
     SERVER_CHECK_TEXT,
     compile_postgres_columns_query,
+    compile_postgres_session_check,
     compile_redshift_server_check,
     compile_tsql_server_checks,
 )
@@ -1863,6 +1865,15 @@ class TestPostgresPushdownSession:
             "current_setting('DateStyle') AS date_style",
             _POSTGRES_URI,
         )
+
+    def test_the_session_check_is_written_in_the_sql_module(self, mocker: MockerFixture) -> None:
+        """Ensure the settings statement comes from `connectors/sql.py`, where all SQL is assembled."""
+        read = _read_database(mocker, return_value=_setting("on"))
+
+        _postgres_session().connect()
+
+        read.assert_called_once_with(compile_postgres_session_check(), _POSTGRES_URI)
+        assert "current_setting" not in inspect.getsource(database)
 
     def test_it_refuses_a_server_that_reads_backslashes_as_escapes(
         self, mocker: MockerFixture
