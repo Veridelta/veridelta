@@ -306,6 +306,21 @@ class TestLosslessSoftCasts:
         """
         assert _both_ways(nested, other) == (1, 1)
 
+    def test_a_list_against_a_list_of_lists_fails_a_row_that_holds_a_value_inside(self) -> None:
+        """Ensure two lists whose values hold two shapes pair as lists, value by value.
+
+        Two empty lists match, and so do two lists of as many missing
+        values. A value against a list inside fails, as does another length.
+        """
+        flat = pl.Series([[], [None], [None, None], None, [None], [1], []], dtype=pl.List(pl.Int32))
+        nested = pl.Series(
+            [[], [None], [None, None], None, [None, None], [[1]], [[]]],
+            dtype=pl.List(pl.List(pl.Int32)),
+        )
+
+        assert _both_ways(flat, nested) == (3, 3)
+        assert _both_ways(flat.head(4), nested.head(4)) == (0, 0)
+
     def test_a_list_still_matches_an_array_of_the_same_values(self) -> None:
         """Ensure the two sequence types still convert, so equal values match."""
         lists = pl.Series([[1, 2], [3, 4]])
