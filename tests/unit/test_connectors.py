@@ -9,6 +9,7 @@ import posixpath
 import sys
 import time
 import traceback
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -431,8 +432,47 @@ class TestLakehouseConnectors:
         assert str(exc_info.value) == (
             "Delta Lake scan of 's3://lake/events' failed: no table at s3://lake/events"
         )
+        assert exc_info.value.__cause__ is None
         assert "tok-do-not-print" not in caplog.text
         assert "Delta Lake scan of s3://lake/events failed" in caplog.text
+
+    @pytest.mark.parametrize(
+        ("connector", "scan"),
+        [
+            pytest.param(
+                lambda uri: DeltaLakeConnector(DeltaLakeConfig(table_uri=uri)),
+                "scan_delta",
+                id="delta",
+            ),
+            pytest.param(
+                lambda uri: IcebergConnector(IcebergConfig(table_uri=uri)),
+                "scan_iceberg",
+                id="iceberg",
+            ),
+        ],
+    )
+    def test_it_leaves_out_a_query_the_driver_quotes_with_no_scheme(
+        self, mocker: MockerFixture, connector: Callable[[str], ReaderConnector], scan: str
+    ) -> None:
+        """Ensure a driver's own form of a signed link, and its colour codes, reach no error.
+
+        An object store names what it asked for by its path and query alone,
+        which no rule about a URL finds, and deltalake colours its messages.
+        """
+        uri = "https://account.blob.core.windows.net/lake/events?sv=2021&sig=sig-do-not-print"
+        said = (
+            "\x1b[31mGeneric error\x1b[0m: 403 Forbidden "
+            "(location: lake/events/_delta_log?sv=2021&sig=sig-do-not-print)"
+        )
+        mocker.patch(f"veridelta.connectors.lakehouse.pl.{scan}", side_effect=RuntimeError(said))
+
+        with pytest.raises(ConnectorError) as exc_info:
+            connector(uri).connect()
+
+        assert str(exc_info.value).endswith(
+            "scan of 'https://account.blob.core.windows.net/lake/events' failed: "
+            "Generic error: 403 Forbidden (location: lake/events/_delta_log)"
+        )
 
     def test_it_connects_iceberg_via_scan_iceberg_and_returns_schema(
         self, mocker: MockerFixture, static_table: MagicMock
@@ -505,7 +545,7 @@ class TestLakehouseConnectors:
         assert "snapshot_id 99 not found" in str(info.value)
         assert "uv sync" not in str(info.value)
         assert info.value.quotes_data is True
-        assert isinstance(info.value.__cause__, pl.exceptions.ComputeError)
+        assert info.value.__cause__ is None
         assert "Iceberg scan of s3://lake/iceberg/events failed" in caplog.text
 
     def test_it_reports_a_delta_scan_failure_with_the_table_and_cause(

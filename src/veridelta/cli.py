@@ -190,9 +190,11 @@ def _report_failure(
         message = f"\n{type(exc).__name__}\n{exc}"
     else:
         # Anything reaching here came from Polars or a driver, where the message
-        # alone rarely says what the user should do about it.
+        # alone rarely says what the user should do about it. It can quote a
+        # signed link, so it is printed as `--json` holds it, with no query.
+        unread = error_report(exc)["error"]["message"]
         message = (
-            f"\nUnexpected System Error\n{type(exc).__name__}: {exc}\n\nThis is a bug or "
+            f"\nUnexpected System Error\n{type(exc).__name__}: {unread}\n\nThis is a bug or "
             "an unsupported input. Please report it at "
             f"https://github.com/Veridelta/veridelta/issues with the {settings} "
             "and this message."

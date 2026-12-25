@@ -309,6 +309,31 @@ class TestCommandLineInterface:
         }
         assert header in captured.err
 
+    def test_it_prints_no_query_of_a_link_in_an_error_it_did_not_expect(
+        self,
+        mocker: MockerFixture,
+        default_args: argparse.Namespace,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Ensure a driver's error that no connector read first still loses a signed link's query.
+
+        Such an error reaches the terminal and `--json` as the driver wrote
+        it, and an object store quotes the link with its signature.
+        """
+        failure = OSError("403 Forbidden (location: lake/orders.csv?sv=2021&sig=sig-do-not-print)")
+        mocker.patch("veridelta.cli.load_config", side_effect=failure)
+        default_args.json = True
+
+        exit_code = run(default_args)
+        captured = capsys.readouterr()
+
+        assert exit_code == 3
+        assert json.loads(captured.out) == {
+            "error": {"type": "OSError", "message": "403 Forbidden (location: lake/orders.csv)"}
+        }
+        assert "OSError: 403 Forbidden (location: lake/orders.csv)\n" in captured.err
+        assert "sig-do-not-print" not in captured.err
+
     @pytest.mark.parametrize("flag", ["html", "markdown", "otel"])
     def test_it_prints_only_the_error_when_a_file_fails_after_the_comparison(
         self,
@@ -772,17 +797,20 @@ class TestRunOnTwoFiles:
     def test_it_escapes_a_failure_whose_message_breaks_its_line(
         self, files: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        """Ensure an error from a driver that holds a raw line break cannot start a command."""
+        """Ensure an error from a driver that holds a raw line break cannot start a command.
+
+        A colour code is left out, and any other control character is escaped.
+        """
         mocker.patch(
             "veridelta.cli.DiffEngine.run_from_configs",
-            side_effect=RuntimeError("bad row 'a\n::error::x \x1b[31m'"),
+            side_effect=RuntimeError("bad row 'a\n::error::x \x1b[31m\x07'"),
         )
 
         code = self._main(mocker, "legacy.csv", "modern.csv", "--key", "id")
         err = capsys.readouterr().err
 
         assert code == 3
-        assert "bad row 'a\n\\x3a:error::x \\x1b[31m'" in err
+        assert "bad row 'a\n\\x3a:error::x \\x07'" in err
         assert not _acted_on(err)
 
     def test_it_escapes_a_configuration_path_in_its_progress(

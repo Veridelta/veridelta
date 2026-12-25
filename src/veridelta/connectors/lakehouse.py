@@ -41,7 +41,7 @@ from urllib.request import url2pathname
 
 import polars as pl
 
-from veridelta.connectors.base import ReaderConnector, shown_location, without_location
+from veridelta.connectors.base import ReaderConnector, driver_text, shown_location
 from veridelta.exceptions import (
     ConfigError,
     ConnectorError,
@@ -768,12 +768,13 @@ class DeltaLakeConnector(ReaderConnector):
         except Exception as exc:
             where = shown_location(self._config.table_uri)
             logger.warning("Delta Lake scan of %s failed", where)
-            # deltalake and Polars can quote a value from the table's files.
+            # deltalake and Polars can quote a value from the table's files. The error is
+            # not chained: a traceback would print the driver's message with a link's query.
             raise ConnectorError(
                 f"Delta Lake scan of '{where}' failed: "
-                f"{without_location(str(exc), self._config.table_uri)}",
+                f"{driver_text(str(exc), self._config.table_uri)}",
                 quotes_data=True,
-            ) from exc
+            ) from None
         self._frame = frame
         logger.info(
             "Opened Delta Lake scan of %s (version=%s)",
@@ -898,12 +899,13 @@ class IcebergConnector(ReaderConnector):
             where = shown_location(self._config.table_uri)
             logger.warning("Iceberg scan of %s failed", where)
             # PyIceberg and Polars can quote a value from the table's files, where a
-            # refusal of a file in Veridelta's words quotes none.
+            # refusal of a file in Veridelta's words quotes none. The error is not
+            # chained: a traceback would print the driver's message with a link's query.
             raise ConnectorError(
                 f"Iceberg scan of '{where}' failed: "
-                f"{without_location(str(exc), self._config.table_uri)}",
+                f"{driver_text(str(exc), self._config.table_uri)}",
                 quotes_data=may_quote_data(exc),
-            ) from exc
+            ) from None
         self._frame = frame
         logger.info(
             "Opened Iceberg scan of %s (snapshot_id=%s)",

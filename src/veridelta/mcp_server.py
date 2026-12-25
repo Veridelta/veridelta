@@ -60,11 +60,11 @@ from veridelta._checks import error_from_exception, unset_variable_findings
 from veridelta._reading import checking_file_names
 from veridelta.config import Reference, load_config_with_hook
 from veridelta.connectors.base import (
+    driver_text,
     mask_secrets,
     masking_first,
     names_another_machine,
     shown_location,
-    without_location,
     without_queries,
 )
 from veridelta.connectors.database import connection_uri, connectorx_url, sqlite_path
@@ -1638,7 +1638,7 @@ def _table_files(
         # a refusal in Veridelta's words quotes none.
         raise ConnectorError(
             f"The files of the {side} {kind} '{where}' could not be listed, so this server "
-            f"reads none of them: {without_location(str(exc), config.table_uri)}",
+            f"reads none of them: {driver_text(str(exc), config.table_uri)}",
             quotes_data=may_quote_data(exc),
         ) from exc
 
