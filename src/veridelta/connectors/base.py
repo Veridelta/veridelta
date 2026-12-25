@@ -135,6 +135,44 @@ def without_queries(text: str) -> str:
     return _URL_QUERY.sub(r"\g<quoted>\g<bare>", text)
 
 
+_ANSI: Final = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+"""A terminal escape sequence, such as the colour codes deltalake writes into its errors."""
+
+_PATH_QUERY: Final = re.compile(r"\?[^\s?=&]+=\S*?(?P<end>[)\]'\".,;:]*)(?=\s|$)")
+"""A query that follows a path with no scheme: a `?`, a `name=`, and the text up to a space.
+
+A mark that closes the sentence around it, such as a `)` just before the
+space, stays where it is.
+"""
+
+
+def driver_text(text: str, location: str | None = None) -> str:
+    """Make a reader's or a driver's message safe to put in an error.
+
+    A reader that fails on a file behind a signed link can quote the link
+    three ways: whole, as a URL it rebuilt, or as the path and query alone,
+    with no scheme. A query can hold a SAS token or a pre-signed signature,
+    which stays valid after the read fails, so each form loses its query.
+    Terminal escape sequences go too: an error is printed, written as JSON,
+    and uploaded by CI, where a colour code is noise.
+
+    Args:
+        text (str): The driver's message.
+        location (str | None): The location the driver was given, if one.
+
+    Returns:
+        str: The message with no escape sequence and no query in it.
+
+    Examples:
+        >>> driver_text("403 Forbidden (location: lake/orders.csv?sv=2021&sig=secret)")
+        '403 Forbidden (location: lake/orders.csv)'
+    """
+    text = _ANSI.sub("", text)
+    if location is not None:
+        text = without_location(text, location)
+    return _PATH_QUERY.sub(r"\g<end>", without_queries(text))
+
+
 def names_another_machine(path: str) -> bool:
     r"""Say whether the system reads a path, as written, as one that can reach another machine.
 

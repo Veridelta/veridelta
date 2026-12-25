@@ -14,7 +14,7 @@ target:
 primary_keys: ["user_id"]
 ```
 
-A source without a `type` is a file, read from `path` in the `format` its suffix names, or the one you give, with optional reader `options`. Set `type` to read a lakehouse table, a database, or a warehouse table instead; see [Sources](sources.md). To change how particular columns are compared, add `rules`; see [Rules](rules.md).
+A source without a `type` is a file, read from `path` in the `format` its suffix names, or the one you give, with optional [reader `options`](sources.md#reader-options). Set `type` to read a lakehouse table, a database, or a warehouse table instead; see [Sources](sources.md). To change how particular columns are compared, add `rules`; see [Rules](rules.md).
 
 ## Primary keys
 

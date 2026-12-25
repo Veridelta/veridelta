@@ -612,7 +612,8 @@ class TestLiveSchemaChecks:
     def test_it_names_what_a_side_read_when_a_key_is_missing(self, tmp_path: Path) -> None:
         """Ensure the schema check names a file and its format, as a run does."""
         source, _ = _parquet_pair(tmp_path)
-        unnamed = (tmp_path / "target.parquet").rename(tmp_path / "target.data")
+        unnamed = tmp_path / "target.data"
+        pl.DataFrame({"id": [1, 2], "amount": [10, 20]}).write_csv(unnamed, separator=";")
         target = SourceConfig(path=str(unnamed))
 
         [(severity, message)] = _check(source, target, schemas=True)

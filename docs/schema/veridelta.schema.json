@@ -911,7 +911,7 @@
         },
         "options": {
           "additionalProperties": true,
-          "description": "Options for the Polars reader, such as {'separator': ';'}.",
+          "description": "Options for the format's Polars reader, such as {'separator': ';'}. A name the reader does not take is refused, and so is ignore_errors. schema and schema_overrides name each type as cast_to does, such as String.",
           "title": "Options",
           "type": "object"
         }

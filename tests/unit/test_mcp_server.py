@@ -52,6 +52,7 @@ from packaging.version import Version
 from polars.exceptions import PanicException
 from pyarrow import fs as arrow_fs
 from pyarrow.fs import LocalFileSystem, SubTreeFileSystem
+from pydantic import ValidationError
 from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.manifest import ManifestFile, write_manifest_list
@@ -10228,7 +10229,6 @@ _OPTION_PROBES: dict[str, list[object]] = {
     "null_values": ["id", ["id", "name"], {"name": "x"}],
     "empty_string_is_null": [True, False],
     "missing_utf8_is_empty_string": [True, False],
-    "ignore_errors": [True],
     "truncate_ragged_lines": [True],
     "raise_if_empty": [False],
     "decimal_comma": [True],
@@ -10350,6 +10350,28 @@ class TestRowsAsNames:
             assert result.is_error is True, tool
             assert f"ConfigError: The source reader option '{option}'" in _text(result), tool
             assert _CANARY not in _text(result), tool
+
+    def test_it_refuses_an_encoding_that_moves_the_line_breaks(self, tmp_path: Path) -> None:
+        """Ensure no tool decodes a CSV file with an encoding that runs its header over its rows.
+
+        The loader decodes any encoding but Polars' own two before the reader
+        splits the file, and `cp037` reads the byte that ends a line as a
+        letter. The loader is asked first, so a change in what it does fails here.
+        """
+        _rows(tmp_path, "a.csv")
+        options = {"encoding": "cp037"}
+        _reading_rows(tmp_path, "a.csv", options)
+        read = DiffEngine.read_schema(SourceConfig(path="a.csv", options=options)).names()
+
+        assert any(_CANARY.encode().decode("cp037") in column for column in read)
+        for tool, arguments in self._TOOLS:
+            result = _call(Settings((tmp_path,)), arguments, tool=tool)
+
+            assert result.is_error is True, tool
+            assert (
+                "ConfigError: The source reader option 'encoding' takes only utf8 or utf8-lossy"
+                in _text(result)
+            ), tool
 
     @pytest.mark.parametrize(("name", "options", "option"), _ROWS_AS_NAMES)
     def test_it_passes_such_an_option_on_where_rows_may_come_back(
@@ -10518,7 +10540,8 @@ class TestRowsAsNames:
         Each option is tried with each reader of the installed Polars, on a file
         whose first row holds `_CANARY`. An option joins `_NO_ROW_OPTIONS` with
         values here, and every option but those the installed Polars lacks is
-        one some reader takes, so no probe passes by asking nothing.
+        one some reader takes, so no probe passes by asking nothing. A value
+        that `SourceConfig` refuses for a format reaches no reader.
         """
         taken: set[str] = set()
         for kind in get_args(SourceType):
@@ -10526,7 +10549,11 @@ class TestRowsAsNames:
             _rows(tmp_path, name)
             for option, values in _OPTION_PROBES.items():
                 for value in values:
-                    read = _names(SourceConfig(path=name, format=kind, options={option: value}))
+                    try:
+                        side = SourceConfig(path=name, format=kind, options={option: value})
+                    except ValidationError:
+                        continue
+                    read = _names(side)
                     if read is not None:
                         taken.add(option)
                         assert not any(_CANARY in column for column in read), (kind, option)
@@ -11239,16 +11266,21 @@ class TestServer:
     def test_it_leaves_out_a_cell_that_fails_to_parse_unless_rows_are_allowed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Ensure a CSV value past the rows the reader infers types from stays out by default.
+        """Ensure a CSV value past the rows the reader infers types from stays out of any answer.
 
         Polars quotes the value it cannot parse, and a third party who writes
-        the file chooses that text.
+        the file chooses that text. The file's own message names the column,
+        which a server without row values leaves out too, and never the value.
         """
         monkeypatch.chdir(tmp_path)
         rows = "".join(f"{i},{i}\n" for i in range(200))
         (tmp_path / "a.csv").write_text(f"id,amount\n{rows}200,{_CANARY}\n")
         (tmp_path / "b.csv").write_text(f"id,amount\n{rows}")
-        _write(tmp_path, _VALID)
+        _write(
+            tmp_path,
+            "source:\n  path: a.csv\n  options: {infer_schema_length: 100}\n"
+            "target:\n  path: b.csv\nprimary_keys: [id]\n",
+        )
 
         default = _call(Settings((tmp_path,)), {"path": "veridelta.yaml"}, tool="run_comparison")
         allowed = _call(
@@ -11259,12 +11291,13 @@ class TestServer:
 
         assert default.is_error is True
         assert _text(default).endswith(
-            "ComputeError: its message is left out, since it can quote values from the data, "
+            "ConnectorError: its message is left out, since it can quote values from the data, "
             "and this server was started without --allow-row-values. Run the configuration "
             "with veridelta run to read the message."
         )
         assert allowed.is_error is True
-        assert _CANARY in _text(allowed)
+        assert "Column 'amount' (column 2)" in _text(allowed)
+        assert _CANARY not in _text(allowed)
 
     def test_it_leaves_out_a_cell_a_pushdown_cast_cannot_convert_unless_rows_are_allowed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

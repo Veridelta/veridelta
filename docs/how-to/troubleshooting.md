@@ -88,6 +88,59 @@ If the side without a zone holds local time, export it with its zone. Where it i
 
 [Databases](../sources.md#databases) lists how each declared type arrives.
 
+## A CSV file reads as one column
+
+The symptom is a missing primary key whose error lists one column, such as `'id;status'`. The file separates its fields with another character than a comma. Name it in the file's options:
+
+```yaml
+source:
+  path: data/legacy_export.csv
+  options:
+    separator: ";"
+```
+
+The Polars name is `separator`. An option from another tool, such as `delimiter`, stops the load with an error that names the right one.
+
+## A CSV file is not UTF-8
+
+The run stops with `is not UTF-8 text`. Exports from Excel on Windows and from older systems are often written in Windows-1252 or Latin-1. Name the encoding in the file's options:
+
+```yaml
+source:
+  path: data/legacy_export.csv
+  options:
+    encoding: windows-1252
+```
+
+Such a file is read whole into memory and must be on this machine. For a large file, or one in object storage, convert it first: `iconv -f WINDOWS-1252 -t UTF-8 legacy_export.csv > legacy_utf8.csv`.
+
+## Codes with leading zeros differ
+
+A ZIP code or an account number written `00123` on one side and `123` on the other is a difference, and the report lists it. A CSV column that holds a leading zero is read as text, so nothing is lost before the comparison. [How CSV types are read](../sources.md#how-csv-types-are-read) gives the whole rule.
+
+When the zeros carry no meaning, say so in a rule. [`pad_zeros`](../rules.md#zero-padding) pads both sides to one width:
+
+```yaml
+rules:
+  - column_names: [zip]
+    pad_zeros: 5
+```
+
+## A numeric column holds text on some rows
+
+A CSV column of numbers with one `N/A` far down the file is read as text, whole. Each value is then compared as text, and a tolerance on the column has no effect. `run --verbose` names such columns.
+
+Declare the text that stands for a missing value, and the column is a number again:
+
+```yaml
+source:
+  path: data/legacy_export.csv
+  options:
+    null_values: ["N/A"]
+```
+
+The `ignore_errors` reader option is refused. It reads every value that does not parse as missing, on both sides, and two missing values match.
+
 ## A column is on one side only
 
 ```text

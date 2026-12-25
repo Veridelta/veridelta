@@ -274,7 +274,11 @@ class SourceConfig(BaseModel):
     )
     options: dict[str, Any] = Field(
         default_factory=dict,
-        description="Options for the Polars reader, such as {'separator': ';'}.",
+        description=(
+            "Options for the format's Polars reader, such as {'separator': ';'}. A name the "
+            "reader does not take is refused, and so is ignore_errors. schema and "
+            "schema_overrides name each type as cast_to does, such as String."
+        ),
     )
 
     @model_validator(mode="before")
@@ -317,6 +321,32 @@ class SourceConfig(BaseModel):
                 "Set format to {named}, or leave format out.",
                 {"message": exc.errors()[0]["msg"], "named": named},
             ) from exc
+
+    @model_validator(mode="after")
+    def _refuse_options_that_hide_values(self) -> "SourceConfig":
+        """Refuse a reader option that reads a value as empty where it does not fit its column.
+
+        Two empty values match, so a difference between two such values would
+        pass. `ignore_errors` does that in every reader that takes it, and
+        Polars' own errors recommend it. An Excel sheet typed from its first
+        rows does the same to a later cell.
+        """
+        if self.options.get("ignore_errors"):
+            raise ValueError(
+                "The reader option ignore_errors is refused. It reads each value that does "
+                "not fit its column's type as empty, on both sides, and two empty values "
+                "match, so a difference between them would pass. Remove it. A CSV column "
+                "that mixes numbers and text is read as text, and schema_overrides gives a "
+                "column a type by name."
+            )
+        if self.format == "excel" and self.options.get("infer_schema_length") is not None:
+            raise ValueError(
+                "The reader option infer_schema_length is refused for an Excel file. A cell "
+                "past those rows that does not fit its column's type is read as empty, with "
+                "no error, on both sides, and two empty values match. Remove it: every row "
+                "of the sheet then decides each column's type."
+            )
+        return self
 
     def __repr_args__(self) -> Iterable[tuple[str | None, Any]]:
         """Leave object-store credentials out of the printed reader options.

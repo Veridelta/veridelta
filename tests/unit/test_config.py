@@ -327,13 +327,13 @@ class TestYAMLConfigurationParsing:
         """Ensure a file whose aliases repeat about 100,000 characters still loads."""
         _, source, _ = _load_yaml(
             tmp_path,
-            "source:\n  path: a.csv\n  options:\n    junk:\n"
+            "source:\n  path: a.csv\n  options:\n    storage_options:\n"
             + _alias_chain(2, indent=" " * 6)
             + "target:\n  path: b.csv\nprimary_keys: [id]\n",
         )
 
         assert isinstance(source, SourceConfig)
-        assert source.options["junk"]["l2"][9][9] == "x" * 1000
+        assert source.options["storage_options"]["l2"][9][9] == "x" * 1000
 
     @pytest.mark.parametrize(
         ("blocks", "location"),
@@ -810,14 +810,18 @@ class TestEnvironmentExpansion:
 
         diff, source, _ = _load_yaml(
             tmp_path,
-            "source:\n  path: a.csv\n  options:\n    ${VD_KEY}: ${VD_KEY}\n    skip_rows: 2\n"
-            "    has_header: true\ntarget:\n  path: b.csv\nprimary_keys: [id]\n"
+            "source:\n  path: a.csv\n  options:\n    storage_options:\n      ${VD_KEY}: ${VD_KEY}\n"
+            "    skip_rows: 2\n    has_header: true\ntarget:\n  path: b.csv\nprimary_keys: [id]\n"
             "output_path: ${VD_KEY}\nrules:\n  - column_names: [code]\n"
             "    regex_replace:\n      '(\\d+)': '${1}'\n",
         )
 
         assert isinstance(source, SourceConfig)
-        assert source.options == {"${VD_KEY}": "expanded", "skip_rows": 2, "has_header": True}
+        assert source.options == {
+            "storage_options": {"${VD_KEY}": "expanded"},
+            "skip_rows": 2,
+            "has_header": True,
+        }
         assert diff.output_path == "${VD_KEY}"
         assert diff.rules[0].regex_replace == {"(\\d+)": "${1}"}
 

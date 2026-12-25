@@ -17,6 +17,7 @@ from typing import IO, Any, Final, cast
 import yaml
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
+from veridelta._reading import LoaderFactory
 from veridelta.exceptions import ConfigError, ConfigLocation
 from veridelta.models import DiffConfig, SchemaMode, SourceConfig, SourceRef
 
@@ -446,9 +447,12 @@ def _parse_source_ref(
             unset.extend(name for name in guessed if name not in unset)
     payload.setdefault("type", "file")
     try:
-        return _SOURCE_REF_ADAPTER.validate_python(payload)
+        parsed = _SOURCE_REF_ADAPTER.validate_python(payload)
     except ValidationError as e:
         raise _validation_failure(e, guessed or (), block=label, tag=payload["type"]) from None
+    if isinstance(parsed, SourceConfig):
+        LoaderFactory.check_options(parsed, block=label)
+    return parsed
 
 
 def load_config(

@@ -351,14 +351,30 @@ class TestLoaders:
     def test_it_leaves_a_scan_lazy_once_its_file_opens(
         self, tmp_path: Path, mocker: MockerFixture
     ) -> None:
-        """Ensure checking the file reads its schema only, never its rows."""
-        path = tmp_path / "data.csv"
-        pl.DataFrame({"id": [1, 2]}).write_csv(path)
+        """Ensure checking a file that carries its schema reads that only, never its rows."""
+        path = tmp_path / "data.parquet"
+        pl.DataFrame({"id": [1, 2]}).write_parquet(path)
         collect = mocker.spy(pl.LazyFrame, "collect")
 
-        LoaderFactory.load(SourceConfig(path=str(path), format="csv"))
+        LoaderFactory.load(SourceConfig(path=str(path)))
 
         collect.assert_not_called()
+
+    def test_it_returns_a_scan_of_a_csv_file_once_its_types_are_decided(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure a CSV file is still scanned by the comparison, with every type named.
+
+        Deciding the types reads the file once. The frame returned is a scan
+        that infers nothing, so each later read parses the file and no more.
+        """
+        path = tmp_path / "data.csv"
+        pl.DataFrame({"id": [1, 2], "code": ["a", "b"]}).write_csv(path)
+
+        loaded = LoaderFactory.load(SourceConfig(path=str(path)))
+
+        assert "Csv SCAN" in loaded.explain()
+        assert loaded.collect_schema() == {"id": pl.Int64, "code": pl.String}
 
     def test_it_reads_an_excel_workbook(self, tmp_path: Path) -> None:
         """Ensure the Excel loader materializes a sheet through the optional extra."""
@@ -518,16 +534,16 @@ class TestStructuralAlignment:
             DiffEngine(config, src.lazy(), tgt.lazy()).run()
 
     def test_it_names_what_a_side_read_when_a_primary_key_is_missing(self, tmp_path: Path) -> None:
-        """Ensure a Parquet file under a suffix that names no format fails naming the cause.
+        """Ensure a file under a suffix that names no format fails naming the cause.
 
         With no `format` and no suffix to read one from, the file is scanned as CSV
-        and the key is not among the columns. The message names the file, the
+        with a comma between fields, and the key is not among the columns. The message names the file, the
         format, that it is the default, and what was read instead, so the user
         sets `format` and not the key.
         """
         legacy, modern = tmp_path / "legacy.data", tmp_path / "modern.data"
-        pl.DataFrame({"id": [1], "status": ["open"]}).write_parquet(legacy)
-        pl.DataFrame({"id": [1], "status": ["open"]}).write_parquet(modern)
+        pl.DataFrame({"id": [1], "status": ["open"]}).write_csv(legacy, separator=";")
+        pl.DataFrame({"id": [1], "status": ["open"]}).write_csv(modern, separator=";")
 
         with pytest.raises(ConfigError) as caught:
             DiffEngine.run_from_configs(
@@ -538,7 +554,25 @@ class TestStructuralAlignment:
 
         assert str(caught.value).startswith(
             f"The primary key 'id' is not among the columns of the source, `{legacy}` read as "
-            "csv since `format` is not set. The columns read are: 'PAR1"
+            "csv since `format` is not set. The columns read are: 'id;status'."
+        )
+
+    def test_it_names_the_format_when_a_file_read_as_csv_is_not_text(self, tmp_path: Path) -> None:
+        """Ensure a Parquet file under a suffix that names no format fails naming `format`.
+
+        The file is read as CSV, and its bytes are no UTF-8 text. The message
+        says what the file was read as and why, before it names `encoding`.
+        """
+        legacy = tmp_path / "legacy.data"
+        pl.DataFrame({"id": [1], "status": ["open"]}).write_parquet(legacy)
+
+        with pytest.raises(ConnectorError) as caught:
+            LoaderFactory.load(SourceConfig(path=str(legacy)))
+
+        assert str(caught.value).startswith(
+            f"The file `{legacy}` read as csv since `format` is not set, is not UTF-8 text, "
+            "which a CSV file is read as. If it is no CSV file, set format to the format it "
+            "holds. For a CSV file in another encoding, set encoding"
         )
 
     def test_it_names_the_target_and_a_format_the_user_set(self, tmp_path: Path) -> None:
@@ -3101,7 +3135,7 @@ class TestValueMapProposals:
     def test_it_names_what_a_side_read_when_a_key_is_missing(self, tmp_path: Path) -> None:
         """Ensure a proposal run fails as a comparison does, naming the file and its format."""
         src, tgt = _codes(["M"] * 5, ["Male"] * 5)
-        src.write_parquet(tmp_path / "source.data")
+        src.write_csv(tmp_path / "source.data", separator=";")
         tgt.write_parquet(tmp_path / "target.parquet")
 
         with pytest.raises(ConfigError, match="read as csv since `format` is not set"):

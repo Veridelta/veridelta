@@ -39,7 +39,7 @@ uv add 'veridelta[all]'
 
 A file source reads `path` in one of these formats: `csv`, `parquet`, `json`, `ndjson`, `arrow`, `avro`, or `excel`. Any other `format` is rejected when the configuration loads. When `format` is absent, the file's suffix decides it, in any case and before any `?` in the path. The suffixes are `.csv`; `.parquet` or `.pq`; `.json`; `.ndjson` or `.jsonl`; `.arrow`, `.ipc`, or `.feather`; `.avro`; and `.xlsx` or `.xls`. A suffix not in that list, or none, reads as `csv`. A `format` you write always wins. A file read as the wrong format seldom holds the primary keys, and the error that stops the run names the file, the format it was read as, and the columns it found. When `format` is not one of these, or the file fails to read under it, the error also names the format the suffix names, if it names one.
 
-`options` go to the matching Polars reader. `{"separator": ";"}` reaches `scan_csv`, and `{"sheet_name": "Q3"}` reaches `read_excel`.
+`options` go to the matching Polars reader. `{"separator": ";"}` reaches `scan_csv`, and `{"sheet_name": "Q3"}` reaches `read_excel`. [Reader options](#reader-options) lists the ones that matter and the two that are refused.
 
 Most formats are read lazily, in streaming batches. Three are read whole into memory, because Polars has no lazy reader for them:
 
@@ -52,6 +52,85 @@ Avro columns keep the types in the file's schema. Its `options` take `columns` a
 Veridelta reads each file's schema before the comparison starts. So a missing file, a pattern that matches none, or a file that cannot be read fails at once, with a `ConnectorError` that names it.
 
 The error for a missing local file also names the data files in its folder, up to ten, so a misspelled name shows its fix. A cloud path's bucket is not listed.
+
+### How CSV types are read
+
+A CSV file holds text and no types, so the reader decides each column's type. Veridelta reads the whole file to decide, and a column is a number only when no value in it loses text by becoming one:
+
+| The column holds | It is read as |
+| :--- | :--- |
+| Whole numbers written as a number writes itself, such as `7`, `-12`, and `0` | `Int64`, or `Int128` past 64 bits |
+| Decimals such as `10.50`, `.5`, and `1e5`, with whole numbers among them or not | `Float64` |
+| `true` and `false`, in any case | `Boolean` |
+| A value with a leading zero before another digit, such as `00123` | Text |
+| A value with a leading plus sign, such as `+5` | Text |
+| A decimal with more digits than a 64-bit float holds, such as `0.12345678901234567891` | Text |
+| A whole number past 128 bits, or a decimal past the range of a float, such as `1e400` | Text |
+| Anything else, in any one value | Text |
+
+An empty field is a missing value and decides nothing. A column with no value at all is text.
+
+A column kept as text is compared as text, so `00123` against `123` is a difference, and so is a twentieth digit. Two things stay as Polars reads them. Zeros after a decimal point are not kept: `10.50` and `10.5` are one number. The case of a boolean is not kept: `TRUE` and `true` are one value.
+
+A decimal is a number when the float it parses to is written back with the same digits, zeros at either end aside. So a float printed in full, such as `0.30000000000000004`, stays a number.
+
+Deciding the types reads the file once before the comparison, which then scans it with every type named. On a pair of files with 1,000,000 rows and 8 columns, a run takes about a third longer than under Polars' own inference from 100 rows.
+
+`run --verbose` logs each column of numbers that was read as text. A numeric rule setting, such as `absolute_tolerance`, has no effect on a text column. Give such a column a type with [`cast_to`](rules.md#casts) in a rule, or with `schema_overrides` in the file's options, when the lost text does not matter.
+
+### How JSON, JSON Lines, and Excel types are read
+
+A JSON Lines or JSON file names its fields in each record, and Veridelta reads every record to find them. A field that first appears on the last line is a column, with no value in the records before it.
+
+JSON has one number type. A number with more than about 17 significant digits is read as the nearest 64-bit float, so write a long identifier as a string.
+
+An Excel sheet's types come from every row of the sheet. A text cell under a column of numbers makes the column text.
+
+### Reader options
+
+Veridelta checks each option's name against the installed Polars reader when the configuration loads. A name the reader does not take is a `ConfigError` that lists the names it takes. An option of another tool gets its Polars name: `delimiter` is answered with `separator`.
+
+These options matter most:
+
+| Option | Formats | What it does |
+| :--- | :--- | :--- |
+| `separator` | `csv` | The character between fields. The default is a comma. |
+| `encoding` | `csv` | The file's text encoding. The default is `utf8`. `utf8-lossy` replaces what is not UTF-8. Any other name Python knows, such as `windows-1252` or `latin-1`, reads a local file whole into memory and decodes it first. |
+| `has_header` | `csv`, `excel` | Whether the first row names the columns. The default is `true`. |
+| `null_values` | `csv` | The text, or list of texts, read as a missing value, such as `NA`. |
+| `quote_char` | `csv` | The character around a quoted field. `null` turns quoting off. |
+| `decimal_comma` | `csv` | Reads `1,5` as the number 1.5. The separator is then another character. |
+| `schema_overrides` | `csv`, `ndjson`, `json`, `excel` | The type of each column you name. The other columns keep the type the file gives them. |
+| `schema` | `csv`, `ndjson`, `json` | The type of every column, in the file's order. |
+| `infer_schema` | `csv` | `false` reads every column as text. |
+| `infer_schema_length` | `csv`, `ndjson`, `json` | The number of rows that decide the types. Leave it out to read the whole file. |
+| `try_parse_dates` | `csv` | Reads a column of ISO dates or timestamps as dates. A column kept as text stays text. |
+| `truncate_ragged_lines` | `csv` | Reads a line with too many fields without the extra ones, which are then compared with nothing. |
+| `sheet_name`, `sheet_id` | `excel` | The worksheet to read. |
+| `columns`, `n_rows` | most | The columns and the number of rows to read. |
+| `storage_options` | lazy formats | Settings for object storage, as Polars takes them. |
+
+A configuration file cannot hold a Polars type, so `schema` and `schema_overrides` name each type as [`cast_to`](rules.md#casts) does: `Int64`, `Float64`, `String`, `Boolean`, `Date`, or `Datetime`. This side reads its account numbers as text and its amounts as numbers:
+
+```yaml
+source:
+  path: data/legacy_export.csv
+  options:
+    separator: ";"
+    encoding: windows-1252
+    schema_overrides:
+      account: String
+      amount: Float64
+```
+
+A type you give wins for its column. A value that the type cannot hold stops the run as the file loads, with an error that names the column. The same holds for types read from the first rows under `infer_schema_length`.
+
+Under `infer_schema_length`, a JSON Lines file drops a field that first appears past those lines, as Polars does. Leave the option out unless the file is too large to read twice.
+
+Two options are refused when the configuration loads:
+
+- `ignore_errors`. It reads each value that does not fit its column's type as missing, on both sides. Two missing values match, so the difference between them would pass.
+- `infer_schema_length` on an Excel file. A cell past those rows that does not fit its column's type is read as missing, with no error.
 
 ## Lakehouse tables
 

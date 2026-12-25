@@ -486,7 +486,6 @@ _NO_ROW_OPTIONS: Final = frozenset(
         "null_values",
         "empty_string_is_null",
         "missing_utf8_is_empty_string",
-        "ignore_errors",
         "truncate_ragged_lines",
         "raise_if_empty",
         "decimal_comma",
@@ -520,6 +519,15 @@ which of a file's text becomes one. `skip_rows`, `skip_lines`, and
 the installed Polars is asked about in `tests/unit/test_mcp_server.py`. The
 set holds the names of both Polars 1.x and 2.x. A key outside it is refused,
 so an option a later Polars adds is refused until a test shows it here."""
+
+_NAME_ENCODINGS: Final = frozenset({"utf8", "utf8-lossy"})
+"""The values of a CSV side's `encoding` that a server passes on without `--allow-row-values`.
+
+Polars reads both itself, and splits the file into lines before it decodes
+any text. Under any other value, the loader decodes the whole file first, and
+an encoding chooses which bytes are line breaks: `cp037` reads `0x25` as one
+and `0x0A` as a letter. So the header of a file written in UTF-8 would run on
+over every row, and come back as column names."""
 
 _MCP_EXTRA = missing_extra("mcp", "veridelta mcp")
 
@@ -4107,8 +4115,9 @@ def _refuse_rows_as_names(settings: Settings, source: SourceRef, target: SourceR
     text as names, such as the first record of a JSON Lines file, or the whole
     of a JSON file written on one line. So on a server started without
     `--allow-row-values`, a file side passes only with reader options in
-    `_NO_ROW_OPTIONS`, and is read as CSV only at a path that names a CSV file,
-    as `_names_a_csv_file` reads it. A pattern is held to the same ending, and
+    `_NO_ROW_OPTIONS`, and is read as CSV only in an encoding in
+    `_NAME_ENCODINGS`, at a path that names a CSV file, as `_names_a_csv_file`
+    reads it. A pattern is held to the same ending, and
     so matches only such files. A folder is never read as CSV there, whatever
     its name, since Polars reads every file under it. `_runnable` lets a run
     on such a server write the rows that differ only apart from the roots, so
@@ -4121,8 +4130,9 @@ def _refuse_rows_as_names(settings: Settings, source: SourceRef, target: SourceR
 
     Raises:
         ConfigError: If a file side sets a reader option outside
-            `_NO_ROW_OPTIONS`, or is read as CSV at a folder, or at a path
-            that does not name a CSV file.
+            `_NO_ROW_OPTIONS`, or is read as CSV in an encoding outside
+            `_NAME_ENCODINGS`, at a folder, or at a path that does not name a
+            CSV file.
     """
     if settings.allow_row_values:
         return
@@ -4142,6 +4152,15 @@ def _refuse_rows_as_names(settings: Settings, source: SourceRef, target: SourceR
                 )
         if config.format != "csv":
             continue
+        if config.options.get("encoding", "utf8") not in _NAME_ENCODINGS:
+            raise ConfigError(
+                f"The {side} reader option 'encoding' takes only utf8 or utf8-lossy on this "
+                "server, since it was started without --allow-row-values. Another encoding "
+                "decides which bytes of the file end a line, so a row could come back as "
+                "column names, and a tool returns column names. Convert the file to UTF-8, "
+                "ask the person who started the server to add the flag, or run the "
+                "configuration with veridelta run."
+            )
         folder = any(_is_folder(local) for _, _, local in _data_locations(side, config))
         if folder or not _names_a_csv_file(config.path):
             raise ConfigError(
@@ -4164,8 +4183,8 @@ _HEADED: Final = frozenset({"csv", "excel"})
 _NAME_ROWS: Final = 100
 """The rows under a file's names among which a name is looked for, as a value of its own column.
 
-The CSV reader reads as many to tell each column's type, so the check reads
-about as much of a file as a read of its schema does."""
+Polars reads as many to tell a column's type where a loader leaves that to
+it, so the check reads no more of a file than a read of its schema does."""
 
 _READ_CHOICES: Final = frozenset({"n_rows", "skip_rows_after_header", "new_columns", "columns"})
 """Reader options that choose which rows or columns a tool reads, or rename a column.
