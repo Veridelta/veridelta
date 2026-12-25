@@ -116,6 +116,25 @@ class TestFailedReadOfASignedLink:
         assert caught.value.__cause__ is None
         assert caught.value.__suppress_context__ is True
 
+    @pytest.mark.parametrize("opening", ["flag&", "&"])
+    def test_a_query_whose_first_parameter_has_no_value_is_left_out_too(
+        self, server: int, kind: str, opening: str
+    ) -> None:
+        """Ensure a signature after `?flag&` or `?&` is no more printed than one after `?sv=`.
+
+        Polars names the path and query alone, with no scheme, and such a
+        query does not open with a name and a value.
+        """
+        _Refusing.status = 403
+        url = f"http://127.0.0.1:{server}/lake/orders.{kind}?{opening}{_QUERY}"
+
+        with pytest.raises(ConnectorError) as caught:
+            LoaderFactory.load(SourceConfig(path=url))
+
+        assert "status code: 403" in str(caught.value)
+        assert "flag" not in str(caught.value)
+        _assert_no_query(str(caught.value))
+
     def test_a_refused_connection_names_the_file_without_its_query(
         self, closed_port: int, kind: str
     ) -> None:

@@ -138,11 +138,12 @@ def without_queries(text: str) -> str:
 _ANSI: Final = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
 """A terminal escape sequence, such as the colour codes deltalake writes into its errors."""
 
-_PATH_QUERY: Final = re.compile(r"\?[^\s?=&]+=\S*?(?P<end>[)\]'\".,;:]*)(?=\s|$)")
-"""A query that follows a path with no scheme: a `?`, a `name=`, and the text up to a space.
+_PATH_QUERY: Final = re.compile(r"\?[^\s?=]*=\S*?(?P<end>[)\]'\".,;:]*)(?=\s|$)")
+"""A query that follows a path with no scheme: a `?`, and text with a `=` in it, up to a space.
 
-A mark that closes the sentence around it, such as a `)` just before the
-space, stays where it is.
+The `=` need not follow the first name: `?flag&sig=` and `?&sig=` are
+queries too. A mark that closes the sentence around it, such as a `)` just
+before the space, stays where it is.
 """
 
 
