@@ -62,6 +62,7 @@ from veridelta._reading import (
     ParquetLoader,
     csv_text_reason,
     describe_sides,
+    reread_failure,
     schema_frame,
     settle_csv_types,
 )
@@ -285,6 +286,9 @@ class DiffEngine:
         # Why a file reader made a column text, set by the entry points that load a
         # `SourceRef`, for the warning about a tolerance the text skips.
         self._why_text: Callable[[str], str] | None = None
+        # The sides an entry point loaded from a `SourceRef`, which a failed run
+        # reads again to find a file whose values do not fit its types.
+        self._loaded: tuple[SourceRef, ...] = ()
 
     @classmethod
     def _on_sources(cls, diff: DiffConfig, source: SourceRef, target: SourceRef) -> "DiffEngine":
@@ -294,6 +298,7 @@ class DiffEngine:
         engine = cls(diff, *settled)
         engine._sides = describe_sides(source, target)
         engine._why_text = partial(csv_text_reason, diff, (source, target), settled)
+        engine._loaded = (source, target)
         return engine
 
     @classmethod
@@ -1134,6 +1139,27 @@ class DiffEngine:
         except pl.exceptions.ComputeError as exc:
             raise ConfigError(f"Column '{column}' sets an unusable timezone. {exc}") from exc
 
+    @contextmanager
+    def _unread_values(self) -> Generator[None]:
+        """Turn a value a JSON Lines file's own types cannot hold into a `ConnectorError`.
+
+        A JSON Lines scan parses a value only as the comparison collects it,
+        where Polars' error quotes the value and names no file. The file is
+        read through again only once a collect has failed.
+
+        Raises:
+            ConnectorError: If a side the run loaded is a JSON Lines file that
+                does not read through.
+        """
+        try:
+            yield
+        except pl.exceptions.PolarsError:
+            for config in self._loaded:
+                failure = reread_failure(config)
+                if failure is not None:
+                    raise failure from None
+            raise
+
     def _build_match_expr(self, col_name: str, rule: EffectiveRule, dtype: pl.DataType) -> pl.Expr:
         """Build stages 8 and 9 of the transform order: comparison and null equality.
 
@@ -1261,7 +1287,7 @@ class DiffEngine:
         for _path, message in (*shadowed_rules(self.config.rules), *self._skipped_settings):
             logger.warning("%s", message)
 
-        with self._unconverted_values():
+        with self._unread_values(), self._unconverted_values():
             # Runs after normalization: case folding or sentinel coercion on a key
             # column can collapse distinct rows into duplicates, and that must fail
             # here rather than silently exploding the joins below.

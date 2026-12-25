@@ -11436,15 +11436,20 @@ class TestServer:
         passes through the check that a failed call's message gets.
         """
         monkeypatch.chdir(tmp_path)
-        rows = ",".join(f'{{"id": {i}, "v": "x"}}' for i in range(200))
-        (tmp_path / "a.json").write_text(f'[{rows}, {{"id": 999, "v": {{"ssn": "{_CANARY}"}}}}]')
-        (tmp_path / "b.json").write_text(f"[{rows}]")
+        (tmp_path / "a.json").write_text('[{"id": 1}]')
+        (tmp_path / "b.json").write_text('[{"id": 1}]')
         _write(
             tmp_path,
             "source: {path: a.json, format: json}\ntarget: {path: b.json, format: json}\n"
             "primary_keys: [id]\n",
         )
         arguments = {"path": "veridelta.yaml", "schemas": True}
+
+        def stopped(*_args: object, **_options: object) -> pl.DataFrame:
+            """Fail as a reader does whose message quotes a value, which no known failure does."""
+            raise pl.exceptions.ComputeError(f"a reader stopped at the value {_CANARY}")
+
+        monkeypatch.setattr(pl, "read_json", stopped)
 
         default = _call(Settings((tmp_path,)), arguments)
         allowed = _call(Settings((tmp_path,), allow_row_values=True), arguments)

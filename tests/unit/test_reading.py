@@ -19,6 +19,7 @@ from hypothesis import strategies as st
 from pydantic import ValidationError
 from pytest_mock import MockerFixture
 
+from veridelta import _reading
 from veridelta._csv_types import HEAD_ROWS
 from veridelta.config import load_config
 from veridelta.connectors.base import driver_text
@@ -1032,8 +1033,8 @@ class TestCsvEncoding:
         message = _failure(tmp_path, text.encode("latin-1"))
 
         assert message == (
-            f"The file `{tmp_path / 'data.csv'}` read as csv, is not UTF-8 text, which a CSV "
-            "file is read as. For a CSV file in another encoding, set encoding in the file's "
+            f"The file `{tmp_path / 'data.csv'}` was read as csv, and it is not UTF-8 text, "
+            "which a CSV file is read as. For a CSV file in another encoding, set encoding in the file's "
             "options to the one it was written in, such as encoding: windows-1252 for an "
             "export from Excel on Windows, or convert the file to UTF-8, as iconv -f "
             "WINDOWS-1252 -t UTF-8 does."
@@ -1337,6 +1338,27 @@ class TestExcelCells:
 
         assert frame["v"].to_list() == [10.0, None, 30.0]
 
+    def test_a_whole_number_past_64_bits_names_the_column_and_no_value(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure a sheet's whole numbers that no 64-bit integer holds fail without the number.
+
+        A sheet stores each number as a float, and Polars' own message for
+        the conversion quotes the numbers.
+        """
+        path = _workbook(tmp_path, [["id", "v"], [1, 5], [2, 1e19]])
+
+        with pytest.raises(ConnectorError) as caught:
+            LoaderFactory.load(SourceConfig(path=path))
+
+        assert str(caught.value) == (
+            f"Column 'v' of the excel file '{path}' holds a whole number past the range of a "
+            "64-bit integer, which the reader cannot hold as one. Give the column a type in "
+            "the file's options, as schema_overrides does with Float64, which rounds such a "
+            "number, or with String."
+        )
+        assert _load_file(path, schema_overrides={"v": "Float64"})["v"].to_list() == [5.0, 1e19]
+
     def test_text_given_as_the_type_reads_each_cell_as_text(self, tmp_path: Path) -> None:
         """Ensure a column the options type as text is left as the reader reads it."""
         frame = _load_file(
@@ -1452,6 +1474,155 @@ class TestJsonTypes:
 
         assert frame["v"].to_list() == [read, None]
 
+    @pytest.mark.parametrize("zone", [None, "UTC"])
+    @pytest.mark.parametrize(("hour", "lost"), [(10, True), (8, False)])
+    def test_an_offset_the_reader_dropped_is_a_lost_value(
+        self, zone: str | None, hour: int, lost: bool
+    ) -> None:
+        """Ensure a timestamp read without the UTC offset its text names counts as lost.
+
+        Polars before 2.0 reads `10:00:00+02:00` as 10:00 under a timestamp
+        type with no zone, so two instants matched. The reading is built
+        here, so the test holds on every Polars.
+        """
+        held = pl.Series("t", ["2026-01-01T10:00:00+02:00", "2026-01-01T07:00:00", None])
+        read = pl.Series(
+            "t", [datetime(2026, 1, 1, hour), datetime(2026, 1, 1, 7), None]
+        ).dt.replace_time_zone(zone)
+
+        assert _reading._loses(read, held) is lost
+
+    @pytest.mark.parametrize(
+        "written",
+        [
+            pytest.param("2026-01-01T10:00:00+02:00", id="an-offset"),
+            pytest.param("2026-01-01T08:00:00Z", id="a-z"),
+            pytest.param("2026-01-01T08:00:00", id="no-offset"),
+        ],
+    )
+    def test_text_with_an_offset_is_read_as_its_instant_or_stops_the_load(
+        self, tmp_path: Path, written: str
+    ) -> None:
+        """Ensure no Polars reads `10:00+02:00` as 10:00: it is 08:00, or the load stops."""
+        path = _csv(tmp_path, f'[{{"id": 1, "t": "{written}"}}]', "events.json")
+        config = SourceConfig(path=path, options={"schema_overrides": {"t": "Datetime"}})
+
+        read: object
+        try:
+            read = LoaderFactory.load(config).collect()["t"].to_list()
+        except ConnectorError as stopped:
+            read = str(stopped).split(" holds a value ")[1].split(",")[0]
+
+        assert read in ([datetime(2026, 1, 1, 8)], "that does not read as Datetime(time_unit='us'")
+
+    def test_text_that_is_no_rfc_3339_is_left_to_the_reader(self) -> None:
+        """Ensure a string the second reading cannot parse does not stop a load by itself."""
+        read = pl.Series("t", [datetime(2026, 1, 1, 8), None])
+        held = pl.Series("t", ["01/01/2026 10:00 +0200", None])
+
+        assert _reading._loses(read, held) is False
+
+    def test_a_value_its_named_type_cannot_parse_is_left_out(self, tmp_path: Path) -> None:
+        """Ensure text under `Int64` in a JSON array stops the load with no value in the error."""
+        message = _failure(
+            tmp_path,
+            f'[{{"id": 1, "v": 5}}, {{"id": 2, "v": "{_CANARY}"}}]',
+            "events.json",
+            schema_overrides={"v": "Int64"},
+        )
+
+        assert message == (
+            f"A record of the json file '{tmp_path / 'events.json'}' holds a value that does "
+            "not read as the type its reader options give the field, through schema or "
+            "schema_overrides. In the file's options, give the field a type that every record "
+            "fits, such as String, or remove the type, so that every record decides it."
+        )
+
+
+_TWO_KINDS = (
+    "holds a value of another kind than the same field holds in other records, such as a "
+    "boolean, a list, or an object where they hold a number or text. A field is read as one "
+    "type. Write the field as one kind of value in the file"
+)
+_NAME_THE_TYPE = (
+    ", or name the field's type in the file's options, as schema_overrides does with String."
+)
+
+
+class TestFieldsOfTwoKinds:
+    """A JSON field that holds two kinds of value, which Polars reads as one type."""
+
+    @pytest.mark.parametrize(
+        "values",
+        [
+            pytest.param(("1", "true"), id="a-boolean-among-integers"),
+            pytest.param(("1.5", "true"), id="a-boolean-among-floats"),
+            pytest.param(("1", f'{{"a": "{_CANARY}"}}'), id="an-object-among-integers"),
+            pytest.param((f'{{"a": "{_CANARY}"}}', "1.5"), id="a-float-among-objects"),
+        ],
+    )
+    def test_a_json_lines_field_of_two_kinds_stops_the_run_by_name(
+        self, tmp_path: Path, values: tuple[str, str]
+    ) -> None:
+        """Ensure a run names the file, and never the value, where a scan fails mid-comparison.
+
+        The scan parses a record only as the comparison collects it, so the
+        failure once reached the user as an unexpected error with the value.
+        """
+        lines = "".join(f'{{"id": {row}, "v": {value}}}\n' for row, value in enumerate(values))
+        path = _csv(tmp_path, lines, "events.ndjson")
+        pl.DataFrame({"id": [0, 1], "v": [1, 2]}).write_parquet(tmp_path / "typed.parquet")
+
+        with pytest.raises(ConnectorError) as caught:
+            DiffEngine.run_from_configs(
+                DiffConfig(primary_keys=["id"], schema_mode="intersection"),
+                SourceConfig(path=str(tmp_path / "typed.parquet")),
+                SourceConfig(path=path),
+            )
+
+        assert (
+            str(caught.value)
+            == f"A record of the ndjson file '{path}' {_TWO_KINDS}{_NAME_THE_TYPE}"
+        )
+        assert caught.value.__cause__ is None
+
+    def test_naming_the_type_reads_the_field(self, tmp_path: Path) -> None:
+        """Ensure the advice works: under `String`, a number and a boolean are both text."""
+        frame = _load(
+            tmp_path,
+            '{"id": 1, "v": 1}\n{"id": 2, "v": true}\n',
+            "events.ndjson",
+            schema_overrides={"v": "String"},
+        )
+
+        assert frame["v"].to_list() == ["1", "true"]
+
+    def test_a_json_field_of_two_kinds_is_left_out_of_the_error(self, tmp_path: Path) -> None:
+        """Ensure a JSON array that holds a list under text fails with no value in the error."""
+        message = _failure(
+            tmp_path, f'[{{"id": 1, "v": "x"}}, {{"id": 2, "v": ["{_CANARY}"]}}]', "events.json"
+        )
+
+        assert message == f"A record of the json file '{tmp_path / 'events.json'}' {_TWO_KINDS}."
+
+    def test_a_run_that_fails_for_another_reason_keeps_its_error(
+        self, tmp_path: Path, mocker: MockerFixture
+    ) -> None:
+        """Ensure a failure that no file explains is raised as it was, after each file reads through."""
+        path = _csv(tmp_path, '{"id": 1, "v": 1}\n', "events.ndjson")
+        pl.DataFrame({"id": [1], "v": [1]}).write_parquet(tmp_path / "typed.parquet")
+        failure = pl.exceptions.ComputeError("the disk went away")
+        mocker.patch.object(DiffEngine, "_check_uniqueness", side_effect=failure)
+
+        with pytest.raises(pl.exceptions.ComputeError) as caught:
+            DiffEngine.run_from_configs(
+                DiffConfig(primary_keys=["id"]),
+                SourceConfig(path=path),
+                SourceConfig(path=str(tmp_path / "typed.parquet")),
+            )
+
+        assert caught.value is failure
+
 
 class TestReadFailures:
     """What a file that cannot be read fails with."""
@@ -1488,6 +1659,15 @@ class TestReadFailures:
 
         assert message == (
             f"The csv file '{tmp_path / 'data.csv'}' is empty: it holds no header and no rows."
+        )
+
+    def test_an_empty_json_lines_file_says_so(self, tmp_path: Path) -> None:
+        """Ensure a JSON Lines file of no bytes fails by what it lacks, in Veridelta's words."""
+        message = _failure(tmp_path, "", "events.ndjson")
+
+        assert (
+            message
+            == f"The ndjson file '{tmp_path / 'events.ndjson'}' is empty: it holds no record."
         )
 
     @pytest.mark.parametrize("options", [{}, {"infer_schema": False}])

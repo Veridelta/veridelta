@@ -183,10 +183,23 @@ _PAST_SCHEMA: Final = (
 )
 """How Polars opens its message for a JSON record that a schema read from earlier ones cannot hold."""
 
+_UTC_OFFSET: Final = r"(?:[Zz]|[+-][0-9]{2}:?[0-9]{2})$"
+"""How a timestamp's text ends when it names its offset from UTC."""
+
+_TWO_KINDS: Final = ("error deserializing value", "unexpected value while building Series")
+"""How Polars opens its message for a JSON value of another kind than its field's type, which
+quotes the value."""
+
 _UNPARSED_JSON: Final = re.compile(
     r"cannot parse '.*' \((?P<kind>\w+)\) as (?P<dtype>\w+)", re.DOTALL
 )
 """Polars' message for a JSON value that does not fit its field's type, which quotes the value."""
+
+_PAST_INT64: Final = re.compile(
+    r"conversion from `f64` to `i64` failed in column '(?P<column>.*)' for"
+)
+"""Polars' message for a column of whole numbers one of which no 64-bit integer holds, which
+quotes the number. An Excel sheet stores each number as a float."""
 
 _UNPARSED: Final = re.compile(
     r"could not parse .* as dtype `(?P<dtype>[^`]+)` "
@@ -326,11 +339,32 @@ def _loses(read: pl.Series, held: pl.Series) -> bool:
         return False
     if read.null_count() != held.null_count():
         return True
+    if isinstance(read.dtype, pl.Datetime) and held.dtype == pl.String:
+        return _loses_an_offset(read, held)
     if read.dtype == pl.String or not (held.dtype.is_numeric() or held.dtype == pl.Boolean):
         return False
     if held.dtype == pl.Boolean:
         return True
     return not (read.cast(held.dtype, strict=False) == held).fill_null(value=True).all()
+
+
+def _loses_an_offset(read: pl.Series, held: pl.Series) -> bool:
+    """Say whether a timestamp read from JSON text is another instant than its UTC offset names.
+
+    Before 2.0, Polars' JSON reader drops the offset of `10:00:00+02:00`
+    under a timestamp type with no zone, and reads 10:00. Two instants then
+    match. Since 2.0 it reads the instant, 08:00. So each string that ends in
+    an offset or a `Z` is read once more as RFC 3339, and the timestamp must
+    be that instant. A string that is no RFC 3339 is left to the reader.
+    """
+    zoned = held.str.contains(_UTC_OFFSET).fill_null(value=False)
+    if not zoned.any():
+        return False
+    instants = held.filter(zoned).str.to_datetime("%+", time_zone="UTC", strict=False)
+    stamps = read.filter(zoned)
+    if cast("pl.Datetime", read.dtype).time_zone is None:
+        stamps = stamps.dt.replace_time_zone("UTC")
+    return not (stamps == instants).fill_null(value=True).all()
 
 
 def _hold_json_types(config: SourceConfig, options: Mapping[str, Any], frame: pl.DataFrame) -> None:
@@ -684,8 +718,9 @@ def _not_utf8(config: SourceConfig) -> ConnectorError:
         if "format" in config.model_fields_set
         else " If it is no CSV file, set format to the format it holds."
     )
+    read = _describe_source(config).replace("` read as ", "` was read as ", 1)
     return ConnectorError(
-        f"The file {_describe_source(config)}, is not UTF-8 text, which a CSV file is read "
+        f"The file {read}, and it is not UTF-8 text, which a CSV file is read "
         f"as.{other_format} For a CSV file in another encoding, set encoding in the file's "
         "options to the one it was written in, such as encoding: windows-1252 for an export "
         "from Excel on Windows, or convert the file to UTF-8, as iconv -f WINDOWS-1252 -t "
@@ -1217,6 +1252,131 @@ def _past_schema(config: SourceConfig) -> ConnectorError:
     )
 
 
+def _two_kinds(config: SourceConfig, *, typed: bool) -> ConnectorError:
+    """Build the error for a JSON value of another kind than its field's type, with no value in it.
+
+    Polars' own message quotes the value. A field has its type from the
+    reader options, or from its other records: a field that holds a number
+    in one record and a boolean or an object in another is read as one of
+    the two, which the other value does not fit.
+
+    Args:
+        config (SourceConfig): The file side.
+        typed (bool): Whether the reader options name a type.
+
+    Returns:
+        ConnectorError: The error, which names the file and no field or value.
+    """
+    where = f"A record of the {config.format} file '{shown_location(config.path)}'"
+    if typed:
+        return ConnectorError(
+            f"{where} holds a value that does not read as the type its reader options give "
+            "the field, through schema or schema_overrides. In the file's options, give the "
+            "field a type that every record fits, such as String, or remove the type, so "
+            "that every record decides it."
+        )
+    as_text = (
+        ", or name the field's type in the file's options, as schema_overrides does with String"
+        if config.format == "ndjson"
+        else ""
+    )
+    return ConnectorError(
+        f"{where} holds a value of another kind than the same field holds in other records, "
+        "such as a boolean, a list, or an object where they hold a number or text. A field "
+        f"is read as one type. Write the field as one kind of value in the file{as_text}."
+    )
+
+
+def reread_failure(config: SourceRef) -> ConnectorError | None:
+    """Read a JSON Lines side through after a run failed on it, and word the failure.
+
+    A scan of a JSON Lines file parses no value until the comparison collects
+    it, so a value its field's type cannot hold fails there, in Polars' words
+    and with the value quoted. Reading every file through as it loads would
+    cost each run a pass. So a run that fails calls this, which reads the
+    file once more and finds whether the file is the cause.
+
+    Args:
+        config (SourceRef): One side of the run that failed.
+
+    Returns:
+        ConnectorError | None: The error to raise, or None when the side is
+            no JSON Lines file, or reads through with no error.
+    """
+    if not (isinstance(config, SourceConfig) and config.format == "ndjson"):
+        return None
+    try:
+        NDJSONLoader().load(config).select(pl.all().count()).collect()
+    except pl.exceptions.PolarsError as exc:
+        return _read_failure(config, exc)
+    return None
+
+
+def _csv_failure(config: SourceConfig, exc: Exception) -> ConnectorError | None:
+    """Build the error for a failure of a CSV file that Veridelta has words for, if it is one."""
+    shown = shown_location(config.path)
+    text = str(exc)
+    found = _UNPARSED.search(text)
+    if found is not None:
+        return _unparsed(config, found)
+    if "invalid utf-8" in text:
+        return _not_utf8(config)
+    if "found more fields than defined" in text:
+        return ConnectorError(
+            f"A line of the csv file '{shown}' holds more fields than its header names. "
+            "The usual cause is a field that holds the separator with no quotes around "
+            "it, or a file that separates its fields with another character than the "
+            "header's. Quote such a field in the file, or set separator, in the file's "
+            "options, to the character that separates every line's fields. Setting "
+            "truncate_ragged_lines: true reads such a line without its extra fields, "
+            "which are then compared with nothing."
+        )
+    if isinstance(exc, pl.exceptions.NoDataError):
+        return ConnectorError(f"The csv file '{shown}' is empty: it holds no header and no rows.")
+    return None
+
+
+def _unheld_value(config: SourceConfig, text: str) -> ConnectorError | None:
+    """Build the error for a file with no record, or with a value its column cannot hold.
+
+    Polars' own message for each such value quotes it, so these name the file
+    and the column alone.
+
+    Args:
+        config (SourceConfig): The file the read failed on.
+        text (str): The reader's message.
+
+    Returns:
+        ConnectorError | None: The error, or None for a failure of another kind.
+    """
+    shown = shown_location(config.path)
+    if config.format == "ndjson" and "on empty reader" in text:
+        return ConnectorError(f"The ndjson file '{shown}' is empty: it holds no record.")
+    past = _PAST_INT64.search(text)
+    if past is not None:
+        return ConnectorError(
+            f"Column '{past['column']}' of the {config.format} file '{shown}' holds a whole "
+            "number past the range of a 64-bit integer, which the reader cannot hold as one. "
+            "Give the column a type in the file's options, as schema_overrides does with "
+            "Float64, which rounds such a number, or with String.",
+            quotes_data=True,
+        )
+    typed = any(option in config.options for option in _TYPE_OPTIONS)
+    unparsed = _UNPARSED_JSON.search(text)
+    if any(cause in text for cause in _TWO_KINDS) or (unparsed is not None and not typed):
+        return _two_kinds(config, typed=typed)
+    if unparsed is not None:
+        return ConnectorError(
+            f"A record of the {config.format} file '{shown}' holds a {unparsed['kind']} value "
+            f"that does not read as {unparsed['dtype']}, the type its reader options give the "
+            "field. In the file's options, give the field a type that every record fits, or "
+            "remove the type, so that every record decides it.",
+            # The two words come from the reader's own message.
+            quotes_data=True,
+        )
+    return None
+
+
 def _read_failure(config: SourceConfig, exc: Exception) -> ConnectorError:
     """Build the error for a file that a reader could not read.
 
@@ -1226,6 +1386,8 @@ def _read_failure(config: SourceConfig, exc: Exception) -> ConnectorError:
     reader's message up to its first blank line. Polars follows that line with
     advice written for Python, which names `ignore_errors`: a setting that
     reads what does not parse as empty on both sides, where it then matches.
+    A JSON value of another kind than its field's type gets words of
+    Veridelta's own too, since Polars' message quotes the value.
 
     Args:
         config (SourceConfig): The file the read failed on.
@@ -1236,38 +1398,13 @@ def _read_failure(config: SourceConfig, exc: Exception) -> ConnectorError:
     """
     shown = shown_location(config.path)
     text = str(exc)
-    if config.format == "csv":
-        found = _UNPARSED.search(text)
-        if found is not None:
-            return _unparsed(config, found)
-        if "invalid utf-8" in text:
-            return _not_utf8(config)
-        if "found more fields than defined" in text:
-            return ConnectorError(
-                f"A line of the csv file '{shown}' holds more fields than its header names. "
-                "The usual cause is a field that holds the separator with no quotes around "
-                "it, or a file that separates its fields with another character than the "
-                "header's. Quote such a field in the file, or set separator, in the file's "
-                "options, to the character that separates every line's fields. Setting "
-                "truncate_ragged_lines: true reads such a line without its extra fields, "
-                "which are then compared with nothing."
-            )
-        if isinstance(exc, pl.exceptions.NoDataError):
-            return ConnectorError(
-                f"The csv file '{shown}' is empty: it holds no header and no rows."
-            )
-    if "infer_schema_length" in config.options and any(cause in text for cause in _PAST_SCHEMA):
-        return _past_schema(config)
-    unparsed = _UNPARSED_JSON.search(text)
-    if unparsed is not None:
-        return ConnectorError(
-            f"A record of the {config.format} file '{shown}' holds a {unparsed['kind']} value "
-            f"that does not read as {unparsed['dtype']}, the type its reader options give the "
-            "field. In the file's options, give the field a type that every record fits, or "
-            "remove the type, so that every record decides it.",
-            # The two words come from the reader's own message.
-            quotes_data=True,
-        )
+    known = _csv_failure(config, exc) if config.format == "csv" else None
+    held = "infer_schema_length" in config.options
+    if known is None and held and any(cause in text for cause in _PAST_SCHEMA):
+        known = _past_schema(config)
+    known = known or _unheld_value(config, text)
+    if known is not None:
+        return known
     # Polars follows its first sentence with advice written for Python, such as a keyword
     # to pass, and its first paragraph with more of it.
     detail, advice, _ = driver_text(text, config.path).split("\n\n", 1)[0].partition(", or pass `")

@@ -636,17 +636,24 @@ class TestLiveSchemaChecks:
         assert severity == "error"
         assert message.startswith("Could not read the schemas:")
 
-    def test_it_leaves_out_a_reader_message_that_can_quote_the_data(self, tmp_path: Path) -> None:
+    def test_it_leaves_out_a_reader_message_that_can_quote_the_data(
+        self, tmp_path: Path, mocker: MockerFixture
+    ) -> None:
         """Ensure a JSON value the reader quotes stays out of a finding unless asked for.
 
         A JSON file is parsed whole to learn its schema, so the reader's error
-        can quote any value in it.
+        can quote any value in it. The failures Veridelta knows are worded
+        without the value, so the reader is stood in for here.
         """
-        rows = ",".join(f'{{"id": {i}, "v": "x"}}' for i in range(200))
-        (tmp_path / "a.json").write_text(f'[{rows}, {{"id": 999, "v": {{"ssn": "{_CANARY}"}}}}]')
-        (tmp_path / "b.json").write_text(f"[{rows}]")
+        (tmp_path / "a.json").write_text('[{"id": 1}]')
+        (tmp_path / "b.json").write_text('[{"id": 1}]')
         source = SourceConfig(path=str(tmp_path / "a.json"), format="json")
         target = SourceConfig(path=str(tmp_path / "b.json"), format="json")
+        mocker.patch.object(
+            pl,
+            "read_json",
+            side_effect=pl.exceptions.ComputeError(f"a reader stopped at the value {_CANARY}"),
+        )
 
         [(_, withheld)] = _check(source, target, schemas=True, quote_data=False)
         [(_, quoted)] = _check(source, target, schemas=True)
@@ -656,6 +663,24 @@ class TestLiveSchemaChecks:
             "quote values from the data. Run veridelta validate --schemas on the file to read it."
         )
         assert _CANARY in quoted
+
+    def test_a_json_field_of_two_kinds_is_named_without_its_value(self, tmp_path: Path) -> None:
+        """Ensure a JSON field that holds text and an object fails in words that hold no value."""
+        rows = ",".join(f'{{"id": {i}, "v": "x"}}' for i in range(200))
+        (tmp_path / "a.json").write_text(f'[{rows}, {{"id": 999, "v": {{"ssn": "{_CANARY}"}}}}]')
+        (tmp_path / "b.json").write_text(f"[{rows}]")
+        source = SourceConfig(path=str(tmp_path / "a.json"), format="json")
+        target = SourceConfig(path=str(tmp_path / "b.json"), format="json")
+
+        [(_, withheld)] = _check(source, target, schemas=True, quote_data=False)
+        [(_, quoted)] = _check(source, target, schemas=True)
+
+        assert withheld == quoted
+        assert withheld.startswith(
+            f"Could not read the schemas: A record of the json file '{tmp_path / 'a.json'}' "
+            "holds a value of another kind than the same field holds in other records"
+        )
+        assert _CANARY not in quoted
 
     def test_it_keeps_a_message_in_its_own_words_without_quoting_data(
         self, tmp_path: Path, mocker: MockerFixture

@@ -532,7 +532,10 @@ primary_keys: [id]
 
         assert result.returncode == 3
         assert "ConnectorError" in result.stderr
-        assert f"`{legacy}` read as csv since `format` is not set, is not UTF-8" in result.stderr
+        assert (
+            f"`{legacy}` was read as csv since `format` is not set, and it is not UTF-8"
+            in result.stderr
+        )
         assert "If it is no CSV file, set format to the format it holds." in result.stderr
 
     def test_e2e_unset_environment_variable_is_a_configuration_error(self, tmp_path: Path) -> None:
