@@ -643,8 +643,9 @@ class NDJSONLoader(BaseLoader):
     dropped and the comparison infers nothing. Under `infer_schema_length`,
     the first lines give the schema, and a file whose later lines hold another
     field or type is refused. Under `schema`, Polars reads the fields it
-    names, and the file is read through once, so a line the schema cannot
-    hold fails as the file loads.
+    names, and under `schema_overrides` a field as the type it names. Either
+    way the file is read through once, so a line the type cannot hold fails
+    as the file loads.
     """
 
     @staticmethod
@@ -676,7 +677,10 @@ class NDJSONLoader(BaseLoader):
         added = (options.get("row_index_name"), options.get("include_file_paths"))
         schema = {name: dtype for name, dtype in whole.items() if name not in added}
         rest = {name: value for name, value in options.items() if name != "schema_overrides"}
-        return pl.scan_ndjson(config.path, **rest, schema=schema)
+        frame = pl.scan_ndjson(config.path, **rest, schema=schema)
+        if "schema_overrides" in options:
+            _read_through(config, frame)
+        return frame
 
 
 class ArrowLoader(BaseLoader):

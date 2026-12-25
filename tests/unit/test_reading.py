@@ -1361,6 +1361,41 @@ class TestReadFailures:
             "type, so that every record decides it."
         )
 
+    def test_a_json_value_its_override_cannot_hold_fails_as_the_file_loads(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure a JSON Lines `schema_overrides` that a record does not fit stops the load.
+
+        The scan reads no record until the comparison runs, where the failure
+        once reached the user as an unexpected error that quoted the value.
+        """
+        message = _failure(
+            tmp_path,
+            f'{{"id": 1, "v": "1.50"}}\n{{"id": 2, "v": "{_CANARY}"}}\n',
+            "events.ndjson",
+            schema_overrides={"v": "Float64"},
+        )
+
+        assert message == (
+            f"A record of the ndjson file '{tmp_path / 'events.ndjson'}' holds a string value "
+            "that does not read as Float64, the type its reader options give the field. In the "
+            "file's options, give the field a type that every record fits, or remove the "
+            "type, so that every record decides it."
+        )
+
+    def test_a_json_lines_override_that_every_record_fits_reads_the_field_as_it(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure a type under `schema_overrides` that fits is the type the field is read as."""
+        frame = _load(
+            tmp_path,
+            '{"id": 1, "at": "2026-01-05"}\n{"id": 2, "at": null}\n',
+            "events.ndjson",
+            schema_overrides={"at": "Date"},
+        )
+
+        assert frame.schema == {"id": pl.Int64, "at": pl.Date}
+
     def test_a_schema_that_names_too_few_columns_passes_on_no_python_advice(
         self, tmp_path: Path
     ) -> None:
