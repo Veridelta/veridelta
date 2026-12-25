@@ -170,7 +170,7 @@ The summary and every report then name each column left out, under [What a verdi
 ## No column would be compared
 
 ```text
-No column would be compared: besides the primary keys, the two sides share no column, since only the source has 'AMOUNT' and 'NAME'; only the target has 'amount' and 'name'.
+No column would be compared: besides the primary keys, no column is left to compare, since only the source has 'AMOUNT' and 'NAME'; only the target has 'amount' and 'name'. These would pair if case and spacing were ignored: 'AMOUNT' with 'amount', 'NAME' with 'name'. Set normalize_column_names: true to compare them, or give each of these source columns a rule with rename_to. To compare the primary keys alone, give each of these columns a rule with ignore: true.
 ```
 
 A looser `schema_mode` leaves out each column on one side only. Here that leaves only the primary keys, so a run would pass without comparing a value. The usual cause is headers that differ in case or spacing, which the error names pair by pair and `normalize_column_names: true` pairs. To compare the keys alone on purpose, give each column the error names a rule with `ignore: true`.
