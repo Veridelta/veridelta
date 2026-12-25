@@ -62,6 +62,7 @@ from veridelta._reading import (
     LoaderFactory,
     NDJSONLoader,
     ParquetLoader,
+    csv_dates_reason,
     csv_text_reason,
     describe_sides,
     reread_failure,
@@ -292,6 +293,9 @@ class DiffEngine:
         # Why a file reader made a column text, set by the entry points that load a
         # `SourceRef`, for the warning about a tolerance the text skips.
         self._why_text: Callable[[str], str] | None = None
+        # Which side a file reader's `try_parse_dates` read as dates, set the same way,
+        # for the warning about a `datetime_format` that then reads the other side alone.
+        self._why_dates: Callable[[str], str] | None = None
         # The sides an entry point loaded from a `SourceRef`, which a failed run
         # reads again to find a file whose values do not fit its types.
         self._loaded: tuple[SourceRef, ...] = ()
@@ -304,6 +308,7 @@ class DiffEngine:
         engine = cls(diff, *settled)
         engine._sides = describe_sides(source, target)
         engine._why_text = partial(csv_text_reason, diff, (source, target), settled)
+        engine._why_dates = partial(csv_dates_reason, diff, (source, target), settled)
         engine._loaded = (source, target)
         return engine
 
@@ -592,6 +597,9 @@ class DiffEngine:
         engine._sides = describe_sides(source, target)
         engine._why_text = partial(
             csv_text_reason, diff, (source, target), (source_frame, target_frame)
+        )
+        engine._why_dates = partial(
+            csv_dates_reason, diff, (source, target), (source_frame, target_frame)
         )
         try:
             engine._plan()
@@ -1351,6 +1359,7 @@ class DiffEngine:
                 if column in target
             ),
             why_text=self._why_text,
+            why_dates=self._why_dates,
         )
         self._counted_columns = self._keep_original_values()
         self._normalize_sides()

@@ -562,3 +562,49 @@ class TestATextColumnOfACsvFile:
             ("absolute_tolerance", False),
             ("case_insensitive", False),
         ]
+
+    def test_only_a_format_beside_text_asks_which_side_read_dates(self) -> None:
+        """Ensure a `datetime_format` that reads one side alone is noted where a reader says why.
+
+        The format reads text, so it is asked about only beside a side that
+        holds text, and noted only where the caller names a side whose
+        reader had read the column as dates before any rule.
+        """
+        asked: list[str] = []
+
+        def why(column: str) -> str:
+            asked.append(column)
+            return "Because." if column == "read" else ""
+
+        config = DiffConfig.model_validate(
+            {
+                "primary_keys": ["id"],
+                "rules": [
+                    {"column_names": [name], "datetime_format": "%m/%d/%Y"}
+                    for name in ("read", "stored", "text", "dates")
+                ],
+            }
+        )
+        columns = [
+            ("read", pl.String(), pl.Date()),
+            ("stored", pl.Date(), pl.String()),
+            ("text", pl.String(), pl.String()),
+            ("dates", pl.Date(), pl.Date()),
+        ]
+
+        assert len(skipped_settings(config, columns)) == 1
+        notes = skipped_settings(config, columns, why_dates=why)
+
+        assert asked == ["read", "stored", "text"]
+        assert notes == [
+            (
+                ("rules", 0, "datetime_format"),
+                "rules[0] sets datetime_format on 'read', which holds String in the source and "
+                "Date in the target, so the format reads the source alone. Because.",
+            ),
+            (
+                ("rules", 3, "datetime_format"),
+                "rules[3] sets datetime_format on 'dates', which holds Date in the source and "
+                "Date in the target, so the setting does nothing there. It parses text alone.",
+            ),
+        ]

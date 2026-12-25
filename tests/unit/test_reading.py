@@ -937,6 +937,53 @@ class TestCsvTypesInAComparison:
             [f"Read 'at' of the csv file '{left}' as the text the file holds"] if warned else []
         )
 
+    @pytest.mark.parametrize("dates_are", ["source", "target"])
+    def test_a_format_on_dates_the_option_read_is_warned_to_read_one_side_alone(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, dates_are: str
+    ) -> None:
+        """Ensure a run and `validate` say that a format skips the file `try_parse_dates` read.
+
+        The option reads `01/02/2026` day first, and a format that puts the
+        month first reads the same cells of the other file as other dates, so
+        every row differs. The verdict stays. The test follows the warning:
+        named as text in the file's options, the column takes the format on
+        both sides and matches.
+        """
+        rows = "id,day\n1,01/02/2026\n2,03/04/2026\n"
+        read = _csv(tmp_path, rows, "read.csv")
+        text = SourceConfig(path=_csv(tmp_path, rows, "text.csv"))
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["day"], datetime_format="%m/%d/%Y")]
+        )
+        other = "target" if dates_are == "source" else "source"
+        types = ("Date", "String") if dates_are == "source" else ("String", "Date")
+        warning = (
+            f"rules[0] sets datetime_format on 'day', which holds {types[0]} in the source and "
+            f"{types[1]} in the target, so the format reads the {other} alone. try_parse_dates "
+            f"read 'day' of the {dates_are}'s csv file as dates before any rule, and takes "
+            "01/02/2026 for 1 February whatever the format says. If that file writes its dates "
+            "in the format, name 'day' as String under schema_overrides in its options, so the "
+            "format reads both sides."
+        )
+
+        def sides(**options: Any) -> tuple[SourceConfig, SourceConfig]:
+            dates = SourceConfig(path=read, options={"try_parse_dates": True, **options})
+            return (dates, text) if dates_are == "source" else (text, dates)
+
+        summary = DiffEngine.run_from_configs(config, *sides()).summary
+
+        assert summary.column_mismatches == {"day": 2}
+        assert caplog.messages == [warning]
+        findings = DiffEngine.check_configs(config, *sides(), schemas=True)
+        assert [(finding.severity, finding.message) for finding in findings] == [
+            ("warning", warning)
+        ]
+        caplog.clear()
+        advised = sides(schema_overrides={"day": "String"})
+        assert DiffEngine.run_from_configs(config, *advised).summary.is_match is True
+        assert caplog.messages == []
+        assert DiffEngine.check_configs(config, *advised, schemas=True) == []
+
     def test_it_logs_the_columns_it_reads_as_text_for_the_other_side(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:

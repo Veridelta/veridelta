@@ -1856,6 +1856,45 @@ def csv_text_reason(
     )
 
 
+def csv_dates_reason(
+    diff: DiffConfig,
+    sources: tuple[SourceRef, SourceRef],
+    frames: tuple[pl.LazyFrame, pl.LazyFrame],
+    column: str,
+) -> str:
+    """Say which side `try_parse_dates` read a compared column of as dates, and what to do.
+
+    A `datetime_format` on such a column reads the other side's text alone,
+    since the file's dates are read before any rule. `try_parse_dates` reads
+    a date day first, so a format that puts the month first then differs from
+    the same cells on every row, and the warning about the format ends with this.
+
+    Args:
+        diff (DiffConfig): The comparison's settings, for how names pair.
+        sources (tuple[SourceRef, SourceRef]): The source side and the target side.
+        frames (tuple[pl.LazyFrame, pl.LazyFrame]): What `settle_csv_types`
+            returned for them, or frames with those schemas.
+        column (str): The column, under the name the comparison pairs it by.
+
+    Returns:
+        str: Sentences that follow a warning, or no text when no CSV side
+            holds the column as a date or a timestamp that the option read.
+    """
+    for label, config, frame in zip(("source", "target"), sources, frames, strict=True):
+        if not _is_csv(config):
+            continue
+        side = _side(diff, config, frame, renames=label == "source")
+        stored = side.stored.get(column)
+        if stored in side.by_rule and isinstance(side.schema[stored], (pl.Date, pl.Datetime)):
+            return (
+                f"try_parse_dates read '{stored}' of the {label}'s csv file as dates before any "
+                "rule, and takes 01/02/2026 for 1 February whatever the format says. If that "
+                f"file writes its dates in the format, name '{stored}' as String under "
+                "schema_overrides in its options, so the format reads both sides."
+            )
+    return ""
+
+
 def schema_frame(config: SourceRef) -> pl.LazyFrame:
     """Read one local side's columns and types, as a frame with no rows."""
     if isinstance(config, DatabaseConfig):

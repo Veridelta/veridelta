@@ -387,6 +387,7 @@ def skipped_settings(
     columns: Iterable[tuple[str, pl.DataType, pl.DataType]],
     *,
     why_text: Callable[[str], str] | None = None,
+    why_dates: Callable[[str], str] | None = None,
 ) -> list[RuleNote]:
     """Describe each setting that a rule writes for a column whose types skip it.
 
@@ -399,6 +400,11 @@ def skipped_settings(
     author least expects, since the file holds numbers there. So `why_text`,
     when the caller knows how each side was read, is asked why the column is
     text, and its answer ends the note.
+
+    A `datetime_format` reads text alone, so beside a side that a file reader
+    made dates it reads the other side only. So `why_dates`, when the caller
+    knows how each side was read, is asked which side the reader's
+    `try_parse_dates` read, and its answer makes a note of its own.
     """
     notes: list[RuleNote] = []
     for column, source, target in columns:
@@ -458,6 +464,17 @@ def skipped_settings(
             )
             for setting in found
         )
+        read = why_dates(column) if why_dates is not None and rule.datetime_format and text else ""
+        if read:
+            reads = "source" if isinstance(source, pl.String) else "target"
+            notes.append(
+                (
+                    ("rules", index, "datetime_format"),
+                    f"rules[{index}] sets datetime_format on '{column}', which holds "
+                    f"{type_name(source)} in the source and {type_name(target)} in the target, "
+                    f"so the format reads the {reads} alone. {read}",
+                )
+            )
     return notes
 
 
