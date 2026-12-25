@@ -683,6 +683,37 @@ class TestCsvTypesInAComparison:
         plain = DiffEngine.run_from_configs(DiffConfig(primary_keys=["id"]), *sides).summary
         assert plain.column_mismatches == {"day": 2}
 
+    def test_a_date_the_option_read_and_the_run_reads_as_text_is_warned_about(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Ensure a run says why day-first dates differ from the same dates as ISO 8601 text.
+
+        Before the column was read as text there, the two matched as dates,
+        so the warning names the rule that compares them as dates again, and
+        a run under that rule warns of nothing.
+        """
+        path = _csv(tmp_path, "id,day,n\n1,05/01/2026,7\n2,10/02/2026,8\n")
+        csv = SourceConfig(path=path, options={"try_parse_dates": True})
+        lines = '{"id": 1, "day": "2026-01-05", "n": 7}\n{"id": 2, "day": "2026-02-10", "n": 8}\n'
+        text = SourceConfig(path=_csv(tmp_path, lines, "export.ndjson"))
+
+        plain = DiffEngine.run_from_configs(DiffConfig(primary_keys=["id"]), csv, text).summary
+
+        assert plain.column_mismatches == {"day": 2}
+        assert caplog.messages == [
+            f"Read 'day' of the csv file '{path}' as the text the file holds, since the other "
+            "side holds text there, though try_parse_dates reads a date or a time in it. Text "
+            "that writes a date another way then differs, as 2026-01-05 does from 05/01/2026. "
+            "To compare the column as dates, give it a rule with cast_to, as Date or Datetime, "
+            "or with datetime_format."
+        ]
+        caplog.clear()
+        cast = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["day"], cast_to="Date")]
+        )
+        assert DiffEngine.run_from_configs(cast, csv, text).summary.is_match is True
+        assert caplog.messages == []
+
     def test_it_logs_the_columns_it_reads_as_text_for_the_other_side(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:

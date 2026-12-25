@@ -1701,6 +1701,8 @@ def settle_csv_types(
     `schema_overrides` names is the user's, and stays. A date or a timestamp
     that `try_parse_dates` read stays only where a rule on the column reads
     the other side's text as dates, with `datetime_format` or a `cast_to`.
+    Read as text, it no longer matches ISO 8601 text on the other side unless
+    the file writes that form, so a warning names each such column and the rule.
 
     A primary key read as text this way pairs rows only where both sides
     write the key with the same characters. Between two CSV files that means
@@ -1737,6 +1739,17 @@ def settle_csv_types(
             quoted_list(columns),
             shown,
         )
+        dated = [name for name in columns if side.schema[name].is_temporal()]
+        if dated:
+            logger.warning(
+                "Read %s of the csv file '%s' as the text the file holds, since the other side "
+                "holds text there, though try_parse_dates reads a date or a time in it. Text "
+                "that writes a date another way then differs, as 2026-01-05 does from "
+                "05/01/2026. To compare the column as dates, give it a rule with cast_to, as "
+                "Date or Datetime, or with datetime_format.",
+                quoted_list(dated),
+                shown,
+            )
         paired = {name: pair for pair, name in side.stored.items()}
         keys = [name for name in columns if paired[name] in diff.primary_keys]
         if keys and _is_csv(other.config):
