@@ -41,6 +41,8 @@ The count of values a `datetime_format` does not fit costs one scan of the table
 
 The column probes check `schema_mode` and the primary keys before any comparison runs, and raise `ConfigError` on a violation. Rules that select columns by `pattern` match against the probed names before any SQL is compiled.
 
+A statement holds a column's name only when the name is ASCII letters, digits, and underscores, and starts with no digit. A primary key or a compared column with any other name, such as `order date`, raises `ConnectorError` before any statement runs. The error names each such column and its side. Give the column `ignore: true`, compare a view that renames it, or compare locally. A column that a rule ignores, or that only one side holds, can have any name.
+
 Probed names are compared exactly as the compiler quotes them, with no case folding. Write names in the case the warehouse stores them; Snowflake stores unquoted names in uppercase. `normalize_column_names` cannot change that: pushdown raises `ConfigError` if the setting would rename a stored column.
 
 ## Rules in SQL

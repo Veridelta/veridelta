@@ -55,6 +55,7 @@ from veridelta.connectors.sql import (
 )
 from veridelta.exceptions import ConfigError, ConnectorError, DataIntegrityError
 from veridelta.models import (
+    SQL_IDENTIFIER_SEGMENT,
     AcceptedChange,
     Baseline,
     CastTarget,
@@ -644,6 +645,45 @@ def _with_declared_types(schema: pl.Schema, declared: Mapping[str, pl.DataType])
     return pl.Schema({name: declared.get(name, dtype) for name, dtype in schema.items()})
 
 
+def _refuse_unwritable_names(key_rules: Sequence[DiffRule], rules: Sequence[DiffRule]) -> None:
+    """Name each column a statement would hold whose name the compiler cannot write.
+
+    The compiler writes a name into SQL only when the allowlist admits it:
+    ASCII letters, digits, and underscores. It refuses any other name without
+    saying which, since it sees one segment at a time. This check runs before
+    it, and names every such key and compared column with its side.
+
+    Args:
+        key_rules (Sequence[DiffRule]): The resolved rule of each primary key.
+        rules (Sequence[DiffRule]): The resolved rule of each compared column.
+
+    Raises:
+        ConnectorError: If a key or a compared column has such a name.
+    """
+    named: list[str] = []
+    for kind, resolved in (("primary key", key_rules), ("column", rules)):
+        for rule in resolved:
+            stored = rule.column_names[0]
+            sides = {"source": stored, "target": rule.rename_to or stored}
+            refused: dict[str, list[str]] = {}
+            for side, name in sides.items():
+                if SQL_IDENTIFIER_SEGMENT.fullmatch(name) is None:
+                    refused.setdefault(name, []).append(side)
+            named.extend(
+                f"{kind} '{name}' of the {' and the '.join(where)}"
+                for name, where in refused.items()
+            )
+    if not named:
+        return
+    listed = named[0] if len(named) == 1 else f"{', '.join(named[:-1])}, and {named[-1]}"
+    raise ConnectorError(
+        f"Pushdown cannot write {listed} into SQL: a statement holds a name only when it is "
+        "ASCII letters, digits, and underscores, and starts with no digit. Leave a column out "
+        "with ignore: true, compare a view that renames it, or compare locally "
+        "(pushdown: false). A primary key cannot be left out."
+    )
+
+
 class _PushdownPlan(NamedTuple):
     """What a warehouse run learns before it reads a row."""
 
@@ -678,6 +718,7 @@ def plan_pushdown(
     key_rules = resolve_pushdown_keys(diff, source_schema, target_schema)
     rules = resolve_pushdown_rules(diff, source_schema, target_schema)
     refuse_mixed_pushdown_types(diff, rules, source_schema, target_schema)
+    _refuse_unwritable_names(key_rules, rules)
     return _PushdownPlan(source_schema, target_schema, key_rules, rules)
 
 

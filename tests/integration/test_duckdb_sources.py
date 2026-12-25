@@ -639,6 +639,100 @@ class TestDuckDBPushdown:
 
         assert local.summary.is_match is True
 
+    @pytest.mark.parametrize(
+        ("columns", "config", "named"),
+        [
+            pytest.param(
+                ('id INT, "order date" INT', 'id INT, "order date" INT'),
+                DiffConfig(primary_keys=["id"]),
+                "column 'order date' of the source and the target",
+                id="a-column-no-rule-names",
+            ),
+            pytest.param(
+                ('"Customer ID" INT, v INT', '"Customer ID" INT, v INT'),
+                DiffConfig(primary_keys=["Customer ID"]),
+                "primary key 'Customer ID' of the source and the target",
+                id="a-primary-key",
+            ),
+            pytest.param(
+                ('id INT, "order date" INT', "id INT, order_date INT"),
+                DiffConfig(
+                    primary_keys=["id"],
+                    rules=[DiffRule(column_names=["order date"], rename_to="order_date")],
+                ),
+                "column 'order date' of the source",
+                id="a-source-column-renamed-to-a-plain-name",
+            ),
+            pytest.param(
+                ("id INT, order_date INT", 'id INT, "order date" INT'),
+                DiffConfig(
+                    primary_keys=["id"],
+                    rules=[DiffRule(column_names=["order_date"], rename_to="order date")],
+                ),
+                "column 'order date' of the target",
+                id="a-target-column",
+            ),
+            pytest.param(
+                ('id INT, "order date" INT, "été" INT', 'id INT, "order date" INT, "été" INT'),
+                DiffConfig(primary_keys=["id"]),
+                "column 'order date' of the source and the target, and column 'été' of the "
+                "source and the target",
+                id="every-such-column",
+            ),
+        ],
+    )
+    def test_a_column_name_sql_cannot_hold_is_named_with_what_to_do(
+        self, tmp_path: Path, columns: tuple[str, str], config: DiffConfig, named: str
+    ) -> None:
+        """Ensure the error for a name with a space says which column, which side, and the fix.
+
+        Pushdown writes a name into SQL only when it is letters, digits, and
+        underscores. The error once read `SQL identifier is not a valid
+        unquoted identifier.`, with no column and nothing to do about it.
+        """
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            f"CREATE TABLE legacy ({columns[0]})",
+            f"CREATE TABLE modern ({columns[1]})",
+        )
+
+        local = DiffEngine.run_from_configs(config, *_sides(database, pushdown=False))
+        with pytest.raises(ConnectorError) as stopped:
+            DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+
+        assert local.summary.is_match is True
+        assert str(stopped.value).startswith(f"Pushdown cannot write {named} into SQL: ")
+        assert str(stopped.value).endswith(
+            "Leave a column out with ignore: true, compare a view that renames it, or compare "
+            "locally (pushdown: false). A primary key cannot be left out."
+        )
+
+    @pytest.mark.parametrize(
+        ("columns", "rules"),
+        [
+            pytest.param(
+                ('id INT, "order date" INT', 'id INT, "order date" INT'),
+                [DiffRule(column_names=["order date"], ignore=True)],
+                id="an-ignored-column",
+            ),
+            pytest.param(('id INT, "x y" INT', "id INT, v INT"), [], id="a-column-of-one-side"),
+        ],
+    )
+    def test_a_column_pushdown_never_names_can_hold_any_name(
+        self, tmp_path: Path, columns: tuple[str, str], rules: list[DiffRule]
+    ) -> None:
+        """Ensure only a column a statement names is held to the plain names."""
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            f"CREATE TABLE legacy ({columns[0]})",
+            f"CREATE TABLE modern ({columns[1]})",
+        )
+        config = DiffConfig(primary_keys=["id"], rules=rules)
+
+        pushdown = DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+
+        assert pushdown.summary.is_match is True
+
     def test_a_failed_statement_quotes_no_cell_and_no_sql(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
