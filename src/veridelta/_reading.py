@@ -305,6 +305,67 @@ def _read_through(config: SourceConfig, frame: pl.LazyFrame) -> None:
         raise _unparsed(config, found, dtype) from None
 
 
+def _loses(read: pl.Series, held: pl.Series) -> bool:
+    """Say whether a JSON field read under a named type lost a value its records hold.
+
+    A value is lost when the type reads it as empty, when a boolean becomes a
+    number, or when a number does not come back from the type as it was:
+    `1.5` under `Int64` comes back as `1`, and `9007199254740993` under
+    `Float64` as its neighbor. Text is held to the count of its values alone,
+    since a date read from a string has no text to come back to. A field read
+    as text loses nothing.
+
+    Args:
+        read (pl.Series): The field as its named type read it.
+        held (pl.Series): The field as the file's own records type it.
+
+    Returns:
+        bool: Whether the named type reads the file's values as other values.
+    """
+    if read.dtype == held.dtype:
+        return False
+    if read.null_count() != held.null_count():
+        return True
+    if read.dtype == pl.String or not (held.dtype.is_numeric() or held.dtype == pl.Boolean):
+        return False
+    if held.dtype == pl.Boolean:
+        return True
+    return not (read.cast(held.dtype, strict=False) == held).fill_null(value=True).all()
+
+
+def _hold_json_types(config: SourceConfig, options: Mapping[str, Any], frame: pl.DataFrame) -> None:
+    """Stop on a JSON value that the type its reader options name does not hold.
+
+    Polars' JSON reader gives no error for most such values. It reads a
+    string that is no date as empty, a whole number past the type as empty,
+    `1.5` as the integer `1`, and `true` as `1`. Two sides read that way
+    match where their files differ. So the file is read once more with no
+    type named, and each field must hold under its named type what that
+    reading holds.
+
+    Args:
+        config (SourceConfig): The file side.
+        options (Mapping[str, Any]): The options the file was read with.
+        frame (pl.DataFrame): The file as those options read it.
+
+    Raises:
+        ConnectorError: If a field's named type loses a value. The message
+            names the field, and so sets `quotes_data`, and never the value.
+    """
+    untyped = {key: value for key, value in options.items() if key not in _TYPE_OPTIONS}
+    held = pl.read_json(config.path, **untyped)
+    for name in [name for name in frame.columns if name in held.columns]:
+        if _loses(frame[name], held[name]):
+            raise ConnectorError(
+                f"The field '{name}' of the json file '{shown_location(config.path)}' holds a "
+                f"value that does not read as {frame[name].dtype}, the type its reader options "
+                "give it: the type reads the value as empty, or as another value. In the "
+                "file's options, give the field a type that every record fits, such as "
+                "String, or remove the type, so that every record decides it.",
+                quotes_data=True,
+            )
+
+
 class BaseLoader(ABC):
     """Base class for the file loaders, each turning a `SourceConfig` into a LazyFrame.
 
@@ -775,6 +836,11 @@ class JSONLoader(BaseLoader):
     way newline-delimited records can. The file is read whole and wrapped. Prefer
     `ndjson` for large files. The schema comes from every record, where Polars
     alone reads the first 100, unless `infer_schema_length` says otherwise.
+
+    Under a type from `schema` or `schema_overrides`, Polars reads a value the
+    type cannot hold as empty, or as another number, with no error. So such a
+    file is read once more as its records type it, and a field whose named
+    type lost a value stops the load.
     """
 
     @staticmethod
@@ -792,7 +858,10 @@ class JSONLoader(BaseLoader):
             pl.LazyFrame: A lazy wrapper over the rows read.
         """
         options = {"infer_schema_length": None, **_reader_options(config)}
-        return pl.read_json(config.path, **options).lazy()
+        frame = pl.read_json(config.path, **options)
+        if any(option in options for option in _TYPE_OPTIONS):
+            _hold_json_types(config, options, frame)
+        return frame.lazy()
 
 
 class ExcelLoader(BaseLoader):

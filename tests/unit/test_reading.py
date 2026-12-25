@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import re
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, get_args
@@ -1279,6 +1280,79 @@ class TestExcelCells:
             f"Reading the excel file '{tmp_path / 'broken.xlsx'}' failed: calamine error"
         )
         assert "\n" not in message
+
+
+class TestJsonTypes:
+    """A JSON file under `schema` or `schema_overrides` holds every value, or the load stops."""
+
+    @staticmethod
+    def _records(value: str) -> str:
+        """Write a JSON array of two records, whose field `v` holds a value and then none."""
+        return f'[{{"id": 1, "v": {value}}}, {{"id": 2, "v": null}}]'
+
+    @pytest.mark.parametrize(
+        ("value", "dtype"),
+        [
+            pytest.param('"2026-01-05"', "Datetime", id="a-date-under-a-timestamp"),
+            pytest.param(f'"{_CANARY}"', "Datetime", id="text-under-a-timestamp"),
+            pytest.param("1.5", "Int64", id="a-fraction-under-an-integer"),
+            pytest.param("true", "Int64", id="a-boolean-under-an-integer"),
+            pytest.param("true", "Float64", id="a-boolean-under-a-float"),
+            pytest.param("99999999999999999999", "Int64", id="a-number-past-the-integer"),
+            pytest.param("9007199254740993", "Float64", id="an-integer-no-float-holds"),
+        ],
+    )
+    def test_a_value_its_named_type_reads_as_another_stops_the_load(
+        self, tmp_path: Path, value: str, dtype: str
+    ) -> None:
+        """Ensure no value is read as empty, or as another number, under a type the options name.
+
+        Polars reads each of these with no error: the strings and the long
+        integer as empty, `1.5` as `1`, `true` as `1`, and the last integer
+        as the float beside it. Two sides read that way would match.
+        """
+        message = _failure(
+            tmp_path, self._records(value), "events.json", schema_overrides={"v": dtype}
+        )
+
+        assert message.startswith(
+            f"The field 'v' of the json file '{tmp_path / 'events.json'}' holds a value that "
+            f"does not read as {dtype}"
+        )
+        assert message.endswith(
+            "the type its reader options give it: the type reads the value as empty, or as "
+            "another value. In the file's options, give the field a type that every record "
+            "fits, such as String, or remove the type, so that every record decides it."
+        )
+        assert _CANARY not in message
+
+    def test_a_schema_is_held_to_its_values_too(self, tmp_path: Path) -> None:
+        """Ensure a type under `schema` stops the load as one under `schema_overrides` does."""
+        message = _failure(
+            tmp_path, self._records("1.5"), "events.json", schema={"id": "Int64", "v": "Int64"}
+        )
+
+        assert message.startswith(f"The field 'v' of the json file '{tmp_path / 'events.json'}'")
+
+    @pytest.mark.parametrize(
+        ("value", "dtype", "read"),
+        [
+            pytest.param(
+                '"2026-01-05T10:30:00"', "Datetime", datetime(2026, 1, 5, 10, 30), id="timestamp"
+            ),
+            pytest.param("7", "Float64", 7.0, id="an-integer-a-float-holds"),
+            pytest.param("2.0", "Int64", 2, id="a-whole-float-under-an-integer"),
+            pytest.param("7", "Int64", 7, id="the-type-the-records-give"),
+            pytest.param("1.50", "String", "1.5", id="a-number-as-text"),
+        ],
+    )
+    def test_a_value_its_named_type_holds_is_read_as_that_type(
+        self, tmp_path: Path, value: str, dtype: str, read: object
+    ) -> None:
+        """Ensure a type every value fits is the type the field is read as, with its nulls."""
+        frame = _load(tmp_path, self._records(value), "events.json", schema_overrides={"v": dtype})
+
+        assert frame["v"].to_list() == [read, None]
 
 
 class TestReadFailures:
