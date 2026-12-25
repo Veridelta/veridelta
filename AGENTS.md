@@ -138,5 +138,6 @@ Each of these choices has a record in `decisions/`, with what it was chosen over
 - [Pushdown refuses a set inside a class of a regular expression](decisions/pushdown-refuses-a-set-inside-a-regex-class.md)
 - [A decimal matches a float by the text each writes](decisions/a-decimal-matches-a-float-by-the-text-each-writes.md)
 - [Text matches a timestamp as its ISO 8601 form](decisions/text-matches-a-timestamp-as-its-iso-8601-form.md)
+- [A JSON file is read once more to find a boolean among numbers](decisions/a-json-file-is-read-once-more-for-a-boolean-among-numbers.md)
 
 Write a record with the `defend-decision` skill, in `.claude/skills/`, when a choice is non-obvious, likely to be questioned again, or made by an agent. A small choice needs none, and an old one is not backfilled.
