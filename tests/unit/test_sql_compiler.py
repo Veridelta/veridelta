@@ -552,7 +552,7 @@ class TestQueryAssembly:
             & set(inspect.signature(getattr(SQLPushdownCompiler, name)).parameters)
         ]
 
-        assert len(methods) == 11
+        assert len(methods) == 12
         assert taking == []
 
     def test_it_builds_changed_row_query_with_two_keys_and_two_rules(self) -> None:
@@ -1548,6 +1548,96 @@ class TestDatetimeFormatCompilation:
         )
 
         assert "try_strptime" not in sql
+
+
+class TestUnparsedQuery:
+    """Validate the count of values a `datetime_format` does not fit, which stops a run."""
+
+    def test_it_counts_each_parsed_column_that_holds_text(self) -> None:
+        """Ensure one count per parsed column tests the value the format reads, not the stored one."""
+        rules = [
+            DiffRule(column_names=["seen"], datetime_format="%Y-%m-%d", null_values=["N/A"]),
+            DiffRule(column_names=["amount"]),
+        ]
+
+        query = _duckdb().compile_unparsed_query(
+            "s", ["id"], rules, is_source=True, types={"id": pl.Int64(), "seen": pl.String()}
+        )
+
+        assert query is not None
+        text = """CASE WHEN "src"."seen" IN ('N/A') THEN NULL ELSE "src"."seen" END"""
+        assert query.statement == (
+            f"SELECT COALESCE(SUM(CASE WHEN {text} IS NOT NULL AND "
+            f"try_strptime({text}, '%Y-%m-%d') IS NULL THEN 1 ELSE 0 END), 0) "
+            'AS "_veridelta_unparsed_0" FROM "s" AS "src"'
+        )
+        assert query.columns == (("seen", "%Y-%m-%d"),)
+
+    def test_a_side_that_holds_timestamps_has_nothing_to_count(self) -> None:
+        """Ensure a side the format does not parse gets no statement."""
+        rules = [DiffRule(column_names=["seen"], datetime_format="%Y-%m-%d")]
+
+        query = _duckdb().compile_unparsed_query(
+            "t", ["id"], rules, is_source=False, types={"id": pl.Int64(), "seen": pl.Datetime()}
+        )
+
+        assert query is None
+
+    def test_a_padded_number_is_counted_as_the_text_it_becomes(self) -> None:
+        """Ensure `pad_zeros` makes a number text for the format to read, as in a local run."""
+        rules = [DiffRule(column_names=["day"], pad_zeros=8, datetime_format="%Y%m%d")]
+
+        query = _duckdb().compile_unparsed_query(
+            "t", ["id"], rules, is_source=False, types={"id": pl.Int64(), "day": pl.Int64()}
+        )
+
+        assert query is not None
+        assert "LPAD(" in query.statement
+        assert query.columns == (("day", "%Y%m%d"),)
+
+    def test_a_parsed_key_is_counted_first_under_its_stored_name(self) -> None:
+        """Ensure a key joins the counts, read on the source as the source stores it."""
+        key_rule = DiffRule(column_names=["day_text"], rename_to="day", datetime_format="%Y-%m-%d")
+        rules = [DiffRule(column_names=["seen"], datetime_format="%d/%m/%Y")]
+
+        source = _duckdb().compile_unparsed_query(
+            "s", ["day"], rules, is_source=True, key_rules=[key_rule]
+        )
+        target = _duckdb().compile_unparsed_query(
+            "t", ["day"], rules, is_source=False, key_rules=[key_rule]
+        )
+
+        assert source is not None
+        assert target is not None
+        assert source.columns == target.columns == (("day", "%Y-%m-%d"), ("seen", "%d/%m/%Y"))
+        assert """try_strptime("src"."day_text", '%Y-%m-%d')""" in source.statement
+        assert """try_strptime("tgt"."day", '%Y-%m-%d')""" in target.statement
+        assert 'AS "_veridelta_unparsed_1" FROM "t" AS "tgt"' in target.statement
+
+    def test_bigquery_takes_the_format_first(self) -> None:
+        """Ensure the count reads through the same parse call the comparison does."""
+        rules = [DiffRule(column_names=["seen"], datetime_format="%Y-%m-%d %H:%M:%S%z")]
+
+        query = SQLPushdownCompiler(SQLDialect.BIGQUERY).compile_unparsed_query(
+            "sales.t", ["id"], rules, is_source=True
+        )
+
+        assert query is not None
+        assert "SAFE.PARSE_TIMESTAMP('%Y-%m-%d %H:%M:%S%Ez', `src`.`seen`) IS NULL" in (
+            query.statement
+        )
+
+    @pytest.mark.parametrize(
+        "dialect", [SQLDialect.POSTGRES, SQLDialect.TSQL, SQLDialect.REDSHIFT], ids=str
+    )
+    def test_a_dialect_with_no_such_parse_refuses_before_any_statement(
+        self, dialect: SQLDialect
+    ) -> None:
+        """Ensure the count is refused where the comparison is, with the same reason."""
+        rules = [DiffRule(column_names=["seen"], datetime_format="%Y-%m-%d")]
+
+        with pytest.raises(ConfigError, match="datetime_format cannot be pushed down"):
+            SQLPushdownCompiler(dialect).compile_unparsed_query("t", ["id"], rules, is_source=True)
 
 
 class TestCTENormalization:

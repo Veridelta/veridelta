@@ -415,6 +415,22 @@ class TestRefusals:
         with pytest.raises(DataIntegrityError):
             run_pushdown(_config(), pair.source, pair.target)
 
+    def test_a_format_that_swaps_day_and_month_is_refused(self) -> None:
+        """Ensure a format the legacy dates do not fit stops both engines.
+
+        Each value past the twelfth day once became NULL on the source side
+        alone, and under a format wrong for both sides a whole column of NULLs
+        matched.
+        """
+        swapped = LEGACY_FORMAT.replace("%d/%m", "%m/%d")
+        config = _config(DiffRule(column_names=["placed_at"], datetime_format=swapped))
+        pair = Case("swapped", config, reshapes=(legacy_dates(forgiven=True),)).build()
+
+        with pytest.raises(DataIntegrityError, match="do not fit it in the source dataset"):
+            run_local(config, pair.source, pair.target)
+        with pytest.raises(DataIntegrityError, match="do not fit it in the source dataset"):
+            run_pushdown(config, pair.source, pair.target)
+
     def test_a_dropped_column_fails_an_exact_schema(self) -> None:
         """Ensure `exact` refuses a target that lost a column, before reading rows."""
         config = _config(schema_mode="exact")

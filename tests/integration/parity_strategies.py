@@ -26,7 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Final
 
 import polars as pl
 from hypothesis import strategies as st
@@ -184,6 +184,10 @@ _TEMPORAL_RULES: st.SearchStrategy[dict[str, Any]] = st.one_of(
 _STAMP_FORMAT = "%Y-%m-%d %H:%M:%S.%f"
 
 
+_GARBLED_STAMP: Final = "not a time"
+"""Text no timestamp format fits, which a rule may declare as a null sentinel."""
+
+
 @st.composite
 def _stamp_text(draw: st.DrawFn) -> str:
     """Draw a timestamp written as text with a one- to six-digit fraction."""
@@ -195,13 +199,14 @@ def _stamp_text(draw: st.DrawFn) -> str:
 def _stamp_drift(draw: st.DrawFn, value: Any) -> Any:
     """Change a written timestamp: lengthen its fraction, move it, or garble it.
 
-    A fraction stays within six digits. A local run also reads seven to nine,
-    where a warehouse reads NULL; that documented difference is pinned by
-    `TestDatetimeFormatParity` instead.
+    A garbled value stops both engines with the same error, unless the rule
+    declares it as a null sentinel. A fraction stays within six digits. A
+    local run also reads seven to nine, where a warehouse stops; that
+    documented difference is pinned by `TestDatetimeFormatParity` instead.
     """
     text = str(value)
     longer = f"{text}0" if len(text) < 26 else text[:-1]
-    return draw(st.sampled_from([longer, f"{text[:-1]}9", "not a time", draw(_stamp_text())]))
+    return draw(st.sampled_from([longer, f"{text[:-1]}9", _GARBLED_STAMP, draw(_stamp_text())]))
 
 
 KINDS: dict[str, _Kind] = {
@@ -258,7 +263,8 @@ KINDS: dict[str, _Kind] = {
         _stamp_text(),
         _stamp_drift,
         st.fixed_dictionaries(
-            {"datetime_format": st.just(_STAMP_FORMAT), "treat_null_as_equal": st.booleans()}
+            {"datetime_format": st.just(_STAMP_FORMAT), "treat_null_as_equal": st.booleans()},
+            optional={"null_values": st.just([_GARBLED_STAMP])},
         ),
     ),
     "datetime": _Kind(

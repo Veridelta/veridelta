@@ -383,11 +383,14 @@ class DiffRule(BaseModel):
             `['N/A', -999, false]`. Each applies only to columns whose type can hold
             it: text reaches string, categorical, and enum columns, numbers reach
             numeric columns, decimals included, and booleans reach boolean columns.
-            An explicit rule whose sentinels fit no column type raises `ConfigError`.
+            An explicit rule whose sentinels fit the column's type on neither side
+            raises `ConfigError`.
         treat_null_as_equal (bool | None): Whether two NULLs match.
         datetime_format (str | None): Format for `strptime`, such as
-            `%Y-%m-%d %H:%M:%S`, that parses text columns into datetimes. A value that does not match
-            becomes NULL. Pushdown translates the directives from a fixed table and
+            `%Y-%m-%d %H:%M:%S`, that parses text columns into datetimes. A value the format
+            does not fit stops the run with a `DataIntegrityError`, since read as NULL it
+            would match every other such value; `null_values` maps a placeholder to null
+            first. Pushdown translates the directives from a fixed table and
             raises `ConfigError` for any directive outside it.
         timezone (str | None): Timezone to convert timestamps to, such as `UTC`. The
             column must be timezone-aware once parsed: a naive timestamp raises

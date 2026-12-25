@@ -22,7 +22,7 @@ The stage column gives each field's place in the [transform order](#transform-or
 | `pattern` | | Regular expression matched against the start of each column name. |
 | `ignore` | | Whether to leave the governed columns out of the comparison. |
 | `rename_to` | | Target name for a single source column. |
-| `null_values` | 1 | Values to read as NULL. Overrides `default_null_values`, and must fit the column's type. |
+| `null_values` | 1 | Values to read as NULL. Overrides `default_null_values`, and must fit the column's type on one side at least. |
 | `regex_replace` | 2 | Map of regular expression to replacement, applied in order to text. |
 | `whitespace_mode` | 3 | Whitespace to strip from text: `none`, `left`, `right`, or `both`. Overrides `default_whitespace_mode`. |
 | `case_insensitive` | 3 | Whether to lowercase text before comparing. |
@@ -125,7 +125,7 @@ Each sentinel applies only to columns whose type can hold it:
 
 Quoting therefore decides the type. `-999` is a number: it nulls `-999` in an integer column and is skipped on a text column. `"-999"` is text and behaves the other way around. List both if a value appears in both forms.
 
-`default_null_values` spans a mixed schema, and it skips each sentinel that does not fit a column. An explicit `null_values` on a named column is a direct instruction: if none of its sentinels fits the column's type, Veridelta raises `ConfigError`. Pushdown applies the same check to the probed schema.
+`default_null_values` spans a mixed schema, and it skips each sentinel that does not fit a column. An explicit `null_values` on a named column is a direct instruction: if none of its sentinels fits the column's type on either side, Veridelta raises `ConfigError`. Where the two sides hold different types, such as text in the source and dates in the target, a sentinel that fits one side applies there and is skipped on the other. Pushdown applies the same check to the probed schema.
 
 `.nan` and `.inf` are rejected when the file loads. NaN never equals itself, and infinity has no portable SQL literal.
 
@@ -243,9 +243,18 @@ rules:
     timezone: "UTC"
 ```
 
-A value that does not fit the pattern becomes NULL. Two such values match only under `treat_null_as_equal`, and one against a parsed timestamp is a mismatch. Pushdown translates a fixed set of directives into each warehouse's format language; see [Rules in SQL](pushdown.md#rules-in-sql).
+A value that does not fit the pattern stops the run with a `DataIntegrityError` that names the column, the side, and how many values fail, but not the values. A format with a typo, or one that swaps the day and the month, then fails where it would otherwise read every value as NULL and pass the column. A NULL stays NULL. List a placeholder such as `N/A` in `null_values` to compare it as null:
 
-`%f` is a fraction of a second, as in Python: `.5` is half a second. A local run and a warehouse both read one to six digits. A local run also reads seven to nine digits, keeping microseconds, and parses a value with no fraction at all when the format writes `.%f`. A warehouse may read either as NULL.
+```yaml
+rules:
+  - column_names: ["created_at"]
+    datetime_format: "%d/%m/%Y"
+    null_values: ["N/A"]
+```
+
+Pushdown translates a fixed set of directives into each warehouse's format language, and counts the values that do not fit before it compares; see [Rules in SQL](pushdown.md#rules-in-sql).
+
+`%f` is a fraction of a second, as in Python: `.5` is half a second. A local run and a warehouse both read one to six digits. A local run also reads seven to nine digits, keeping microseconds, and parses a value with no fraction at all when the format writes `.%f`. A warehouse may not fit either, and the pushdown run then stops.
 
 `timezone` requires timezone-aware data. Naive timestamps raise `ConfigError`, because assuming a zone for them would shift every value by a real offset without a warning. To compare text timestamps that carry an offset, parse them with a format that contains `%z`.
 
@@ -310,4 +319,4 @@ Pushdown compiles `max_levenshtein_distance` for Snowflake, Databricks, and BigQ
 
 ## Null equality
 
-`treat_null_as_equal` decides whether two NULLs match. A rule without it uses `default_treat_null_as_equal`, which is `true`. A NULL never matches a value, whatever the setting. A value that an earlier stage turns into NULL, such as text that `datetime_format` cannot parse, follows the same rule.
+`treat_null_as_equal` decides whether two NULLs match. A rule without it uses `default_treat_null_as_equal`, which is `true`. A NULL never matches a value, whatever the setting. A value that an earlier stage turns into NULL, such as a sentinel listed in `null_values`, follows the same rule.

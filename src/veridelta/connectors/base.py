@@ -203,6 +203,7 @@ PushdownQueryType = Literal[
     "missing",
     "count",
     "duplicates",
+    "unparsed",
     "columns",
     "flags",
     "schema",
@@ -211,8 +212,9 @@ PushdownQueryType = Literal[
     "samples",
 ]
 """Warehouse pushdown round-trip: comparison rows, tallies, totals, key checks,
-probes, value map evidence, a check of the server's settings, or a sample of
-changed rows with their values."""
+a count of the values a `datetime_format` does not fit, probes, value map
+evidence, a check of the server's settings, or a sample of changed rows with
+their values."""
 
 
 class VerideltaConnector(ABC):
@@ -340,7 +342,8 @@ class PushdownSession(VerideltaConnector):
             statement (str): Compiler-produced SQL. Never user text.
             query_type (PushdownQueryType): Which round-trip the SQL represents
                 (`mismatch`, `added`, `missing`, `count`, `duplicates`,
-                `columns`, `schema`, `value_maps`, `settings`, or `samples`).
+                `unparsed`, `columns`, `flags`, `schema`, `value_maps`,
+                `settings`, or `samples`).
 
         Returns:
             pl.LazyFrame: Unevaluated result graph. Must not be collected here.

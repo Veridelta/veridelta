@@ -4,6 +4,7 @@ What changed in the product bundle and why, newest first. A commit's diff shows 
 
 ## 2026-12-25
 
+- **Update**: [the feature map](FEATURES.md) says that a value a `datetime_format` does not fit stops the run. The same audit found that such a value became NULL, and two NULLs match, so a format with a typo, or with the day and the month swapped, passed the whole column in a local run and in pushdown. Both now stop with a count that quotes no value, `null_values` declares a placeholder, and an explicit sentinel list is refused only when it fits the column on neither side. Serves [UC-01](USERS.md#uc-01-a-first-verdict-on-two-files) and [UC-05](USERS.md#uc-05-compare-two-tables-where-they-are-stored).
 - **Update**: [the feature map](FEATURES.md) says how a column of two types is compared, and [a decision record](../decisions/a-soft-cast-counts-only-when-it-loses-nothing.md) holds the rule. An audit found that a run with no rule passed the text `"n/a"` against a missing number, a timestamp against its date, and an integer against the float it rounds to, so a first verdict on two files could be a false pass. A target value now matches only when it converts to the source type and back to itself, a timestamp without a zone is refused against one with a zone, and pushdown reaches the same verdict or refuses the column. Serves [UC-01](USERS.md#uc-01-a-first-verdict-on-two-files) and [UC-05](USERS.md#uc-05-compare-two-tables-where-they-are-stored).
 
 ## 2026-10-29

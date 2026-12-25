@@ -399,13 +399,23 @@ class TestDatetimeFormatParity:
                 {"changed_count": 1},
                 id="parsed-timestamp",
             ),
-            # Polars parses non-strictly, while a strict SQL parse fails the whole query.
+            # A declared sentinel is NULL before the parse, so the format never reads it.
             pytest.param(
-                pl.DataFrame({"id": [1, 2], "ts": ["2026-01-02", "not a date"]}),
-                pl.DataFrame({"id": [1, 2], "ts": ["2026-01-02", "also not a date"]}),
-                DiffRule(column_names=["ts"], datetime_format="%Y-%m-%d", treat_null_as_equal=True),
+                pl.DataFrame({"id": [1, 2, 3], "ts": ["2026-01-02", "N/A", None]}),
+                pl.DataFrame({"id": [1, 2, 3], "ts": ["2026-01-02", None, "N/A"]}),
+                DiffRule(column_names=["ts"], datetime_format="%Y-%m-%d", null_values=["N/A"]),
                 {"is_perfect_match": True},
-                id="unparseable-text-becomes-null",
+                id="sentinel-is-null-before-the-parse",
+            ),
+            # The sentinel fits the text side alone, and the side of real dates lets it pass.
+            pytest.param(
+                pl.DataFrame({"id": [1, 2, 3], "ts": ["2026-01-02", "N/A", "2026-01-04"]}),
+                pl.DataFrame(
+                    {"id": [1, 2, 3], "ts": [datetime(2026, 1, 2), None, datetime(2026, 1, 5)]}
+                ),
+                DiffRule(column_names=["ts"], datetime_format="%Y-%m-%d", null_values=["N/A"]),
+                {"changed_count": 1},
+                id="sentinel-against-stored-timestamps",
             ),
             pytest.param(
                 pl.DataFrame({"id": [1], "ts": [20260102]}),
@@ -458,11 +468,69 @@ class TestDatetimeFormatParity:
 
         assert {key: getattr(summary, key) for key in expected} == expected
 
+    @pytest.mark.parametrize(
+        ("source", "target", "side", "count"),
+        [
+            pytest.param(
+                ["2026-01-05", "2026-03-01", None],
+                ["2026-02-07", "1999-12-31", None],
+                "source",
+                "2 values do",
+                id="format-fits-no-value",
+            ),
+            pytest.param(
+                ["05/01/2026", "01/03/2026", None],
+                ["05/01/2026", "not a date", None],
+                "target",
+                "1 value does",
+                id="one-value-in-the-target",
+            ),
+        ],
+    )
+    def test_a_value_the_format_does_not_fit_stops_both_paths(
+        self, source: list[str | None], target: list[str | None], side: str, count: str
+    ) -> None:
+        """Ensure neither path reads such a value as NULL, which would match another one.
+
+        A day-first format on ISO dates once passed the whole column on both
+        paths. Both now stop with the same count, and quote no value.
+        """
+        src = pl.DataFrame({"id": [1, 2, 3], "ts": source}, schema_overrides={"ts": pl.String})
+        tgt = pl.DataFrame({"id": [1, 2, 3], "ts": target}, schema_overrides={"ts": pl.String})
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["ts"], datetime_format="%d/%m/%Y")]
+        )
+        expected = (
+            f"Column 'ts' sets datetime_format='%d/%m/%Y', but {count} not fit it in the "
+            f"{side} dataset. Correct the format, or map such values to null with null_values."
+        )
+
+        with pytest.raises(DataIntegrityError) as local:
+            run_local(config, src, tgt)
+        with pytest.raises(DataIntegrityError) as pushdown:
+            run_pushdown(config, src, tgt)
+
+        assert str(local.value) == expected
+        assert str(pushdown.value) == expected
+
+    def test_a_key_the_format_does_not_fit_stops_both_paths(self) -> None:
+        """Ensure a parsed key fails as a value the format does not fit, not as a repeated key."""
+        frame = pl.DataFrame({"day": ["2026-01-05", "nope", "never"], "n": [1, 2, 3]})
+        config = DiffConfig(
+            primary_keys=["day"], rules=[DiffRule(column_names=["day"], datetime_format="%Y-%m-%d")]
+        )
+
+        with pytest.raises(DataIntegrityError, match="2 values do not fit it in the source"):
+            run_local(config, frame, frame)
+        with pytest.raises(DataIntegrityError, match="2 values do not fit it in the source"):
+            run_pushdown(config, frame, frame)
+
     def test_it_differs_on_fractions_longer_than_six_digits(self) -> None:
         """Pin the documented difference: only a local run reads seven to nine digits.
 
         Polars' `%.f` keeps the microseconds of a longer fraction, while DuckDB's
-        `%f`, like Python's, reads at most six digits and yields NULL.
+        `%f`, like Python's, reads at most six digits, so the format does not fit
+        the value there and the run stops.
         """
         src = pl.DataFrame({"id": [1], "ts": ["2026-01-02 01:02:03.1234567"]})
         tgt = pl.DataFrame({"id": [1], "ts": [datetime(2026, 1, 2, 1, 2, 3, 123456)]})
@@ -472,10 +540,10 @@ class TestDatetimeFormatParity:
         )
 
         local = run_local(config, src, tgt).summary
-        pushdown, _ = run_pushdown(config, src, tgt)
 
         assert local.changed_count == 0
-        assert pushdown.summary.changed_count == 1
+        with pytest.raises(DataIntegrityError, match="1 value does not fit it in the source"):
+            run_pushdown(config, src, tgt)
 
 
 class TestStrictTypesParity:
@@ -2167,6 +2235,23 @@ class TestValueMapProposalParity:
         with pytest.raises(DataIntegrityError):
             DiffEngine(config, source.lazy(), target.lazy()).propose_value_maps()
         with pytest.raises(DataIntegrityError):
+            run_value_map_pushdown(config, source, target)
+
+    def test_it_agrees_that_a_key_no_format_fits_stops_the_proposal(self) -> None:
+        """Ensure a parsed key that holds other text fails both engines the same way.
+
+        Read as NULL in the database, such keys would count as repeated, or
+        pair no row at all.
+        """
+        source = pl.DataFrame({"day": ["2026-01-05", "nope"], "code": ["M", "M"]})
+        target = pl.DataFrame({"day": ["2026-01-05", "nope"], "code": ["Male", "Male"]})
+        config = DiffConfig(
+            primary_keys=["day"], rules=[DiffRule(column_names=["day"], datetime_format="%Y-%m-%d")]
+        )
+
+        with pytest.raises(DataIntegrityError, match="1 value does not fit it in the source"):
+            DiffEngine(config, source.lazy(), target.lazy()).propose_value_maps()
+        with pytest.raises(DataIntegrityError, match="1 value does not fit it in the source"):
             run_value_map_pushdown(config, source, target)
 
     def test_a_warehouse_sample_is_repeatable_and_partial(self) -> None:

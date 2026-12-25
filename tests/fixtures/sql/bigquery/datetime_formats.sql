@@ -7,6 +7,10 @@ SELECT * FROM `shop`.`orders_v1` WHERE 1 = 0
 -- statement: probe
 SELECT * FROM `shop`.`orders_v2` WHERE 1 = 0
 
+-- statement: unparsed source
+-- columns: [["seen", "%Y-%m-%d %H:%M:%S"], ["sent", "%d/%m/%Y %H:%M %z"]]
+SELECT COALESCE(SUM(CASE WHEN `src`.`seen` IS NOT NULL AND SAFE.PARSE_DATETIME('%Y-%m-%d %H:%M:%S', `src`.`seen`) IS NULL THEN 1 ELSE 0 END), 0) AS `_veridelta_unparsed_0`, COALESCE(SUM(CASE WHEN `src`.`sent` IS NOT NULL AND SAFE.PARSE_TIMESTAMP('%d/%m/%Y %H:%M %Ez', `src`.`sent`) IS NULL THEN 1 ELSE 0 END), 0) AS `_veridelta_unparsed_1` FROM `shop`.`orders_v1` AS `src`
+
 -- statement: duplicates source
 SELECT COALESCE(SUM(`_veridelta_rows`), 0) AS `_veridelta_total` FROM (SELECT COUNT(*) AS `_veridelta_rows` FROM (SELECT `src`.`id` AS `id` FROM `shop`.`orders_v1` AS `src`) AS `_veridelta_keys` GROUP BY `id` HAVING COUNT(*) > 1) AS `_veridelta_duplicates`
 

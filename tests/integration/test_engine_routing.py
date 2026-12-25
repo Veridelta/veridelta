@@ -15,7 +15,7 @@ from veridelta._warehouses import _DATABASE_WAREHOUSES, _WAREHOUSES, _WarehouseC
 from veridelta.config import load_config
 from veridelta.connectors.database import DatabaseConnector, PostgresPushdownSession
 from veridelta.connectors.lakehouse import DeltaLakeConnector, IcebergConnector
-from veridelta.connectors.sql import COUNT_ALIAS, SampleQuery, SQLDialect
+from veridelta.connectors.sql import COUNT_ALIAS, SampleQuery, SQLDialect, UnparsedQuery
 from veridelta.engine import DiffEngine, LoaderFactory
 from veridelta.exceptions import ConfigError, ConnectorError, DataIntegrityError
 from veridelta.models import (
@@ -153,6 +153,8 @@ def _configure_warehouse_compiler(mocker: MockerFixture, name: str = "SnowflakeC
     connector.compiler.compile_duplicate_key_query.side_effect = lambda table, *_, **__: (
         f"SELECT duplicates FROM {table}"
     )
+    # No column sets a `datetime_format`, so neither side has values to count.
+    connector.compiler.compile_unparsed_query.return_value = None
     connector.compiler.compile_schema_probe_query.side_effect = lambda table: (
         f"SELECT probe FROM {table}"
     )
@@ -356,6 +358,85 @@ class TestEngineConnectorRouting:
         ]
         assert executed == ["schema", "schema", "duplicates", "duplicates"]
         connector.close.assert_called_once()
+
+    def test_it_rejects_a_value_no_format_fits_before_the_key_check(
+        self, mocker: MockerFixture
+    ) -> None:
+        """Ensure a count above zero stops the run, names the column and side, and quotes nothing.
+
+        A warehouse parse reads such a value as NULL, which would match every
+        other one, and as a key would count as a duplicate.
+        """
+        connector = _configure_warehouse_compiler(mocker).return_value
+        connector.compiler.compile_unparsed_query.side_effect = lambda table, *_, **__: (
+            UnparsedQuery(f"SELECT unparsed FROM {table}", (("id", "%Y"), ("amount", "%d/%m/%Y")))
+        )
+
+        def _unparsed_target(statement: str, query_type: str = "mismatch") -> pl.LazyFrame:
+            if query_type == "unparsed":
+                count = 4 if statement.upper().endswith("TGT") else 0
+                return pl.DataFrame({"a": [0], "b": [count]}).lazy()
+            return _pushdown_by_query_type(statement, query_type)
+
+        connector.execute_pushdown.side_effect = _unparsed_target
+
+        with pytest.raises(DataIntegrityError) as caught:
+            DiffEngine.run_from_configs(
+                DiffConfig(primary_keys=["id"]),
+                _snowflake_config(table="ANALYTICS.PUBLIC.SRC"),
+                _snowflake_config(table="ANALYTICS.PUBLIC.TGT"),
+            )
+
+        assert str(caught.value) == (
+            "Column 'amount' sets datetime_format='%d/%m/%Y', but 4 values do not fit it in the "
+            "target dataset. Correct the format, or map such values to null with null_values."
+        )
+        executed = [
+            query.kwargs["query_type"] for query in connector.execute_pushdown.call_args_list
+        ]
+        assert executed == ["schema", "schema", "unparsed", "unparsed"]
+        connector.close.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("result", "match"),
+        [
+            pytest.param(
+                pl.DataFrame({"a": [0, 0]}).lazy(), "did not return exactly one row", id="two-rows"
+            ),
+            pytest.param(
+                pl.DataFrame({"a": [0], "b": [0]}).lazy(),
+                "returned 2 columns where the statement selects 1",
+                id="two-columns",
+            ),
+            pytest.param(
+                pl.DataFrame({"a": ["many"]}).lazy(), "returned a non-numeric value", id="text"
+            ),
+        ],
+    )
+    def test_it_rejects_a_malformed_count_of_unparsed_values(
+        self, mocker: MockerFixture, result: pl.LazyFrame, match: str
+    ) -> None:
+        """Ensure a count in another shape fails loudly instead of passing the column."""
+        connector = _configure_warehouse_compiler(mocker).return_value
+        connector.compiler.compile_unparsed_query.side_effect = lambda table, *_, is_source, **__: (
+            UnparsedQuery(f"SELECT unparsed FROM {table}", (("amount", "%Y"),))
+            if is_source
+            else None
+        )
+
+        def _malformed(statement: str, query_type: str = "mismatch") -> pl.LazyFrame:
+            if query_type == "unparsed":
+                return result
+            return _pushdown_by_query_type(statement, query_type)
+
+        connector.execute_pushdown.side_effect = _malformed
+
+        with pytest.raises(ConnectorError, match=match):
+            DiffEngine.run_from_configs(
+                DiffConfig(primary_keys=["id"]),
+                _snowflake_config(table="ANALYTICS.PUBLIC.SRC"),
+                _snowflake_config(table="ANALYTICS.PUBLIC.TGT"),
+            )
 
     def test_a_statement_that_cannot_compile_fails_before_the_key_check_runs(
         self, mocker: MockerFixture

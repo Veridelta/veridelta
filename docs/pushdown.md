@@ -22,7 +22,7 @@ Database and DuckDB sources are read into memory and compared locally. Two Postg
 
 A pushdown run issues these statements:
 
-1. A zero-row column probe, a duplicate key check, and a `COUNT(*)` for each side.
+1. A zero-row column probe, a duplicate key check, and a `COUNT(*)` for each side. A side that parses a column with `datetime_format` gets one more: a count of the values the format does not fit.
 2. The changed rows: an inner join that finds mismatches.
 3. The added rows, found only in the target, and the removed rows, found only in the source.
 4. A tally of mismatches per column. It is skipped when no column is compared.
@@ -32,6 +32,8 @@ With `pushdown_sample_rows` set, one more statement fetches a sample of the chan
 These counts fill every `DiffSummary` field, `column_mismatches` included. `threshold`, `match_rate_percentage`, and the drift report mean what they mean in a local run.
 
 The duplicate key check costs one grouped scan of each table over its normalized keys. A key that repeats raises `DataIntegrityError` before any count or join runs, as a local run refuses repeated keys.
+
+The count of values a `datetime_format` does not fit costs one scan of the table. It runs first, and a count above zero raises `DataIntegrityError` with the column, the side, and the count, as a local run does. The warehouse parse reads such a value as NULL, and two NULLs match, so without the count a wrong format would pass the column.
 
 ## Columns
 
@@ -61,7 +63,7 @@ Escaping keeps the text, but each warehouse runs its own regular expression engi
 
 `datetime_format` is translated directive by directive into the warehouse's own format language, from a fixed table. `%Y-%m-%d` becomes `YYYY"-"MM"-"DD` on Snowflake and `yyyy'-'MM'-'dd` on Databricks, whose parser reads Java `DateTimeFormatter` patterns.
 
-The table covers `%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%f`, `%z`, and `%%`, separated by spaces or any of `-` `/` `:` `.` `,` `_` `T`. Any other directive raises `ConfigError`. An untranslated directive would parse nothing and return NULL for every row, which would read as a clean match.
+The table covers `%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%f`, `%z`, and `%%`, separated by spaces or any of `-` `/` `:` `.` `,` `_` `T`. Any other directive raises `ConfigError`, since an untranslated directive would fit no value.
 
 `timezone` emits no SQL. In a local run it rewrites only a column's timezone label, and every later cast and comparison reads the underlying UTC instant, so it cannot change a verdict. Warehouses have no per-column label to rewrite, and Spark's `TIMESTAMP` is a bare instant. Functions that look equivalent shift the value to a wall clock time instead, which would make pushdown disagree with a local run. The rule's precondition still holds: a column that is not a timezone-aware timestamp once `pad_zeros` and `datetime_format` apply raises `ConfigError`, as it does locally. Text parsed with a `%z` format is aware, and text parsed without one is naive.
 
@@ -109,7 +111,7 @@ Veridelta then runs each statement inside Postgres through ConnectorX, as in a w
 - Both `uri` values start with `postgresql://` or `postgres://` and match, as do both `password` values, so one connection reaches both tables. Each side names a `table`; a `query` cannot be compared in place. SQL Server and Redshift have their own sections below. Other databases are always read and compared locally.
 - Set `pushdown` on both sides or on neither. A pair where only one side sets it raises `ConfigError` instead of reading both.
 - The server must read string literals by the SQL standard, which is the Postgres default (`standard_conforming_strings` on). Veridelta checks before the first statement and raises `ConnectorError` if it is off, since a backslash in a value would otherwise be read as an escape.
-- `datetime_format` and `max_levenshtein_distance` raise `ConfigError` before any statement runs. Postgres has no date parse that returns NULL for text it cannot read, so one bad value would fail the whole statement. Its `levenshtein` needs the `fuzzystrmatch` extension and refuses text longer than 255 characters. Leave `pushdown` off to compare such columns locally; `veridelta validate` warns about both.
+- `datetime_format` and `max_levenshtein_distance` raise `ConfigError` before any statement runs. Postgres has no date parse that returns NULL for text it cannot read, so one bad value would fail the whole statement, where a local run counts such values. Its `levenshtein` needs the `fuzzystrmatch` extension and refuses text longer than 255 characters. Leave `pushdown` off to compare such columns locally; `veridelta validate` warns about both.
 - After the column probes, one catalog query per table reads the declared precision and scale of each `numeric` column, which a local read also keeps. `strict_types` tells `numeric(10, 2)` from `numeric(12, 4)`, and `pad_zeros` or `cast_to: String` writes seven in a `numeric(20, 0)` column as `7` with or without `pushdown`.
 - A `numeric` declared without a precision, with one above 38, or with a negative scale has the type ConnectorX reads it as: `Decimal(38, 10)`. Turned into text, seven in such a column is `7` with `pushdown` and `7.0000000000` without it.
 - Primary keys and row samples come back through ConnectorX too. A `numeric` value among them is rounded to ten decimal places, and one with more than 18 digits before the decimal point fails the statement.
@@ -178,7 +180,7 @@ The SQL has not yet run in a live Redshift. Everything above applies, with these
 - Redshift stores names in lowercase unless `enable_case_sensitive_identifier` is on. Write column names and keys in lowercase.
 - Text is compared character by character, under `COLLATE(…, 'case_sensitive')` with one character appended. Redshift ignores trailing spaces when it compares text, and a database can be created to ignore case. `case_insensitive` and `whitespace_mode` still forgive what they name.
 - Before the first statement, Veridelta checks that the server reads its SQL as written. A string literal holding a backslash must come back unchanged, since Redshift reads backslash escapes and Veridelta doubles each backslash. `NULL` joined with text must stay `NULL`. Exact text must tell case and trailing spaces apart. NaN must equal NaN. Each trim must strip the whitespace a local run strips. A failed check raises `ConnectorError`.
-- `datetime_format` and `max_levenshtein_distance` raise `ConfigError` before any statement runs. Redshift's `TO_TIMESTAMP` fails on a value it cannot read, where a local run returns NULL, and Redshift has no edit distance function. Leave `pushdown` off to compare such columns locally; `veridelta validate` warns about both.
+- `datetime_format` and `max_levenshtein_distance` raise `ConfigError` before any statement runs. Redshift's `TO_TIMESTAMP` fails on a value it cannot read, where a local run counts such values, and Redshift has no edit distance function. Leave `pushdown` off to compare such columns locally; `veridelta validate` warns about both.
 - `regex_replace` reads its pattern as PCRE, the closest Redshift has to a local run's regular expressions. Its replacement must be plain text. One that refers to a group, or holds `$` or a backslash, raises `ConfigError`, since Redshift documents no syntax for either.
 - `pad_zeros` and `cast_to: String` raise `ConfigError` on a `REAL` or `DOUBLE PRECISION` column. Redshift writes a float as text with 15 significant digits unless `extra_float_digits` says otherwise, so two different numbers could become the same text.
 - A `CHAR` column keeps its padding when read locally, and drops it when Redshift turns it into text. Compare a `CHAR` column with `whitespace_mode: right`, or keep `pushdown` off.

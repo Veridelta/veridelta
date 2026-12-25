@@ -26,6 +26,7 @@ from veridelta._resolution import (
     reject_zone_guess,
     rename_pairs,
     rules_applied,
+    unparsed_values_error,
     unusable_sentinel_error,
     validate_probe_schemas,
 )
@@ -40,6 +41,7 @@ from veridelta.connectors.base import PushdownQueryType, PushdownSession
 from veridelta.connectors.sql import (
     SampleQuery,
     SQLPushdownCompiler,
+    UnparsedQuery,
     compares_as_bigint,
     rounded_side,
 )
@@ -60,10 +62,10 @@ def _enforce_pushdown_preconditions(
 ) -> None:
     """Fail a pushdown rule that the probed column types can never satisfy."""
     if effective["null_values_explicit"] and effective["null_values"]:
-        for name, schema in sides:
-            dtype = schema.get(name)
-            if dtype is not None and not usable_sentinels(effective["null_values"], dtype):
-                raise unusable_sentinel_error(name, dtype, effective["null_values"])
+        held = [(name, dtype) for name, schema in sides if (dtype := schema.get(name)) is not None]
+        # A list that fits one side alone stands, as on text compared with stored dates.
+        if held and not any(usable_sentinels(effective["null_values"], dtype) for _, dtype in held):
+            raise unusable_sentinel_error(*held[0], effective["null_values"])
     if effective["timezone"]:
         for name, schema in sides:
             # The zone rule reads the column after padding and parsing, as locally.
@@ -364,6 +366,70 @@ def _pushdown_scalar(
         raise ConnectorError(f"{label} returned a non-numeric value.") from exc
 
 
+def unparsed_statements(
+    compiler: SQLPushdownCompiler,
+    diff: DiffConfig,
+    key_rules: Sequence[DiffRule],
+    rules: Sequence[DiffRule],
+    tables: tuple[str, str],
+    schemas: tuple[pl.Schema, pl.Schema],
+) -> tuple[UnparsedQuery | None, UnparsedQuery | None]:
+    """Compile the count of values no `datetime_format` fits, for the source, then the target.
+
+    A side that parses no column has no statement.
+    """
+    source_table, target_table = tables
+    source_types, target_types = schemas
+    return (
+        compiler.compile_unparsed_query(
+            source_table,
+            diff.primary_keys,
+            list(rules),
+            is_source=True,
+            key_rules=key_rules,
+            types=source_types,
+        ),
+        compiler.compile_unparsed_query(
+            target_table,
+            diff.primary_keys,
+            list(rules),
+            is_source=False,
+            key_rules=key_rules,
+            types=target_types,
+        ),
+    )
+
+
+def reject_unparsed_pushdown_values(
+    connector: PushdownSession,
+    tables: tuple[str, str],
+    statements: tuple[UnparsedQuery | None, UnparsedQuery | None],
+) -> None:
+    """Fail a pair that holds a value its `datetime_format` does not fit, as a local run does.
+
+    Raises:
+        DataIntegrityError: If a side holds such a value. The error counts the
+            values and quotes none.
+        ConnectorError: If a count comes back in another shape than the
+            statement selects, or is no number.
+    """
+    for table, query, side in zip(tables, statements, ("source", "target"), strict=True):
+        if query is None:
+            continue
+        label = f"Unparsed value query for '{table}'"
+        frame = connector.execute_pushdown(query.statement, query_type="unparsed").collect()
+        if frame.height != 1:
+            raise ConnectorError(f"{label} did not return exactly one row.")
+        counts = by_position(frame, [name for name, _fmt in query.columns], label).row(0)
+        for (column, fmt), value in zip(query.columns, counts, strict=True):
+            try:
+                count = int(value)
+            except (TypeError, ValueError) as exc:
+                raise ConnectorError(f"{label} returned a non-numeric value.") from exc
+            if count:
+                raise unparsed_values_error(column, fmt, side, count)
+
+
 def duplicate_key_statements(
     compiler: SQLPushdownCompiler,
     diff: DiffConfig,
@@ -479,6 +545,8 @@ def plan_pushdown(
 class _PushdownStatements(NamedTuple):
     """Every statement a pushdown run executes, compiled once from its plan."""
 
+    unparsed: tuple[UnparsedQuery | None, UnparsedQuery | None]
+    """The count of values no `datetime_format` fits in the source, then the target."""
     duplicates: tuple[str, str]
     """The count of repeated normalized keys in the source, then the target."""
     counts: tuple[str, str]
@@ -522,6 +590,9 @@ def compile_pushdown(
         else None
     )
     return _PushdownStatements(
+        unparsed=unparsed_statements(
+            compiler, diff, key_rules, rules, tables, (source_types, target_types)
+        ),
         duplicates=duplicate_key_statements(
             compiler, diff, key_rules, tables, (source_types, target_types)
         ),
@@ -688,9 +759,11 @@ def collect_pushdown_summary(
         check_baseline_keys(baseline, list(diff.primary_keys))
     plan = plan_pushdown(connector, source_table, target_table, diff)
     # As in a local run, a ConfigError from rule resolution or compiling wins
-    # over repeated keys, and repeated keys stop the run before any count or
-    # join executes.
+    # over a value no format fits and over repeated keys, and either of those
+    # stops the run before any count or join executes. The formats come first:
+    # a key that does not parse is NULL in the database, and would repeat.
     statements = compile_pushdown(connector.compiler, tables, diff, plan)
+    reject_unparsed_pushdown_values(connector, tables, statements.unparsed)
     reject_duplicate_pushdown_keys(connector, diff, tables, statements.duplicates)
 
     source_total, target_total = (

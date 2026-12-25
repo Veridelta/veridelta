@@ -75,6 +75,7 @@ from veridelta._resolution import (
     rewrites_values,
     rules_applied,
     unconverted_values_error,
+    unparsed_values_error,
     unusable_sentinel_error,
 )
 from veridelta._results import (
@@ -114,6 +115,7 @@ from veridelta.connectors.sql import (
 from veridelta.exceptions import (
     ConfigError,
     ConnectorError,
+    DataIntegrityError,
     VerideltaError,
 )
 from veridelta.models import (
@@ -227,7 +229,7 @@ class DiffEngine:
             is violated, or a rule cannot apply to the column it names.
         DataIntegrityError: From `run()` when primary keys are not unique on
             either side after normalization, or a `cast_to` meets a value it
-            cannot convert.
+            cannot convert, or a `datetime_format` a value it does not fit.
     """
 
     def __init__(
@@ -253,8 +255,9 @@ class DiffEngine:
         # How each side was read, set by the entry points that load a `SourceRef`,
         # so an error can name the file and its format rather than only a column.
         self._sides: dict[str, str] | None = None
-        # For each side with a `cast_to`, a query that counts the values each cast
-        # cannot convert. It runs only once a collect fails.
+        # For each side with a `datetime_format` or a `cast_to`, a query that counts
+        # the values each one cannot read. It runs only once a collect fails.
+        self._parse_checks: dict[str, pl.LazyFrame] = {}
         self._cast_checks: dict[str, pl.LazyFrame] = {}
 
     @classmethod
@@ -295,7 +298,8 @@ class DiffEngine:
             ConfigError: If primary keys are missing, `schema_mode` is violated, or a
                 baseline lists rows by other primary keys than the run compares on.
             DataIntegrityError: If either dataset repeats a normalized primary key,
-                or holds a value its `cast_to` cannot convert.
+                or holds a value its `cast_to` cannot convert or its
+                `datetime_format` does not fit.
             ConnectorError: If warehouse backends are mixed or connections differ.
 
         Examples:
@@ -583,7 +587,8 @@ class DiffEngine:
             ConfigError: If a threshold is out of range, or the configuration
                 fails as it would in a run.
             DataIntegrityError: If either dataset repeats a normalized primary key,
-                or holds a value its `cast_to` cannot convert.
+                or holds a value its `cast_to` cannot convert or its
+                `datetime_format` does not fit.
         """
         # Bad thresholds fail before a session opens or a file is read.
         check_value_map_thresholds(min_confidence, min_support, sample_fraction)
@@ -640,7 +645,8 @@ class DiffEngine:
             ConfigError: If a threshold is out of range, or the configuration fails as
                 it would in a run.
             DataIntegrityError: If either dataset repeats a normalized primary key,
-                or holds a value its `cast_to` cannot convert.
+                or holds a value its `cast_to` cannot convert or its
+                `datetime_format` does not fit.
 
         Examples:
             >>> import polars as pl
@@ -709,7 +715,8 @@ class DiffEngine:
             ConfigError: If `max_share` is out of range, the pair is compared where
                 it is stored, or the configuration fails as it would in a run.
             DataIntegrityError: If either dataset repeats a normalized primary key,
-                or holds a value its `cast_to` cannot convert.
+                or holds a value its `cast_to` cannot convert or its
+                `datetime_format` does not fit.
         """
         check_max_share(max_share)
         if check_backend_pairing(source, target) is not None:
@@ -744,7 +751,8 @@ class DiffEngine:
             ConfigError: If `max_share` is out of range, or the configuration fails
                 as it would in a run.
             DataIntegrityError: If either dataset repeats a normalized primary key,
-                or holds a value its `cast_to` cannot convert.
+                or holds a value its `cast_to` cannot convert or its
+                `datetime_format` does not fit.
 
         Examples:
             >>> import polars as pl
@@ -774,9 +782,10 @@ class DiffEngine:
                 tried = self._run_copy(
                     self.config.model_copy(update={"rules": [rule, *self.config.rules]})
                 )
-            except ConfigError:
-                # The configuration refuses the rule, such as a sentinel that one side's
-                # type cannot hold, so it explains nothing.
+            except (ConfigError, DataIntegrityError):
+                # The configuration refuses the rule, such as a sentinel that neither
+                # side's type can hold, or the rule stops the run, such as a date format
+                # that some value does not fit, so it explains nothing.
                 continue
             explained = differing_only_in(result.changed, tried.changed, keys, column)
             # A rule that makes a matching row differ, such as case folding ahead of a
@@ -850,9 +859,11 @@ class DiffEngine:
 
     def _normalize_sides(self) -> None:
         """Normalize both frames, then check that their primary keys can pair rows."""
+        self._parse_checks = {}
         self._cast_checks = {}
-        self.source = self._normalize_frame(self.source, is_source=True)
-        self.target = self._normalize_frame(self.target, is_source=False)
+        source, target = self.source.collect_schema(), self.target.collect_schema()
+        self.source = self._normalize_frame(self.source, target, is_source=True)
+        self.target = self._normalize_frame(self.target, source, is_source=False)
         self._check_key_types()
 
     def _check_key_types(self) -> None:
@@ -876,8 +887,14 @@ class DiffEngine:
         if mixed:
             raise mixed_key_types_error(mixed)
 
-    def _normalize_frame(self, frame: pl.LazyFrame, *, is_source: bool) -> pl.LazyFrame:
-        """Apply stages 1 through 7 of the canonical transform order to one dataset."""
+    def _normalize_frame(
+        self, frame: pl.LazyFrame, other: pl.Schema, *, is_source: bool
+    ) -> pl.LazyFrame:
+        """Apply stages 1 through 7 of the canonical transform order to one dataset.
+
+        `other` is the other side's schema before normalization, which decides
+        whether an explicit sentinel list fits the column on either side.
+        """
         schema = frame.collect_schema()
         rules = {
             column: rule
@@ -886,13 +903,25 @@ class DiffEngine:
             and not (rule := self._get_effective_rule(column))["ignore"]
         }
 
+        side = "source" if is_source else "target"
         value_exprs: list[pl.Expr] = []
+        unparsed: list[pl.Expr] = []
         for column, rule in rules.items():
-            value_expr = self._normalize_value_expr(
-                column, rule, schema[column], is_source=is_source
+            expr, applied, is_text = self._normalize_value_expr(
+                column, rule, schema[column], other.get(column, schema[column]), is_source=is_source
             )
-            if value_expr is not None:
-                value_exprs.append(value_expr)
+            if rule["datetime_format"] and is_text:
+                fmt = polars_datetime_format(rule["datetime_format"])
+                # A value the format does not fit stops the run, as one a `cast_to`
+                # cannot convert does. As a NULL, it would match every other such value.
+                lenient = expr.str.strptime(pl.Datetime, format=fmt, strict=False)
+                unparsed.append((expr.is_not_null() & lenient.is_null()).sum().alias(column))
+                expr = expr.str.strptime(pl.Datetime, format=fmt)
+                applied = True
+            if applied:
+                value_exprs.append(expr.alias(column))
+        if unparsed:
+            self._parse_checks[side] = frame.select(unparsed)
         if value_exprs:
             frame = frame.with_columns(value_exprs)
 
@@ -909,7 +938,7 @@ class DiffEngine:
         )
         cast = [column for column in temporal if rules[column]["cast_to"]]
         if cast:
-            self._cast_checks["source" if is_source else "target"] = frame.select(
+            self._cast_checks[side] = frame.select(
                 (
                     pl.col(column).is_not_null()
                     & self._normalize_temporal_expr(
@@ -922,18 +951,25 @@ class DiffEngine:
 
     @contextmanager
     def _unconverted_values(self) -> Generator[None]:
-        """Turn a `cast_to` that meets a value it cannot convert into a `DataIntegrityError`.
+        """Turn a value a `datetime_format` or a `cast_to` cannot read into a `DataIntegrityError`.
 
         Polars' error quotes the values, and an error reaches logs, CI output, and
-        an agent. The `DataIntegrityError` names the column, its target type, and
-        how many values fail. The counting query runs only once a collect has failed.
+        an agent. The `DataIntegrityError` names the column, its format or target
+        type, and how many values fail. The counting queries run only once a
+        collect has failed, the formats first, since a cast reads what they parsed.
 
         Raises:
-            DataIntegrityError: If a side holds a value its `cast_to` cannot convert.
+            DataIntegrityError: If a side holds a value its `datetime_format` does
+                not fit or its `cast_to` cannot convert.
         """
         try:
             yield
         except pl.exceptions.InvalidOperationError:
+            for side, check in self._parse_checks.items():
+                for column, count in check.collect().row(0, named=True).items():
+                    if count:
+                        fmt = self._get_effective_rule(column)["datetime_format"]
+                        raise unparsed_values_error(column, str(fmt), side, count) from None
             for side, check in self._cast_checks.items():
                 for column, count in check.collect().row(0, named=True).items():
                     if count:
@@ -942,9 +978,24 @@ class DiffEngine:
             raise
 
     def _normalize_value_expr(
-        self, column: str, rule: EffectiveRule, dtype: pl.DataType, *, is_source: bool
-    ) -> pl.Expr | None:
-        """Build stages 1 through 6a for one column: sentinels through datetime parsing."""
+        self,
+        column: str,
+        rule: EffectiveRule,
+        dtype: pl.DataType,
+        other: pl.DataType,
+        *,
+        is_source: bool,
+    ) -> tuple[pl.Expr, bool, bool]:
+        """Build stages 1 through 5 for one column: sentinels through zero padding.
+
+        `other` is the type the other side stores the column as. An explicit
+        sentinel list that fits neither type raises, and one that fits the other
+        side alone is skipped here, as on a text column compared with dates.
+
+        Returns:
+            tuple[pl.Expr, bool, bool]: The expression, whether any stage applied,
+                and whether the column holds text for `datetime_format` to parse.
+        """
         expr = pl.col(column)
         applied = False
         # Deliberately narrower than `is_text_dtype`: `is_in` accepts Categorical
@@ -963,7 +1014,11 @@ class DiffEngine:
             expr = pl.when(found).then(None).otherwise(expr)
             applied = True
         # Only an explicit rule raises: a global default is expected to span a mixed schema.
-        elif rule["null_values"] and rule["null_values_explicit"]:
+        elif (
+            rule["null_values"]
+            and rule["null_values_explicit"]
+            and not usable_sentinels(rule["null_values"], other)
+        ):
             raise unusable_sentinel_error(column, dtype, rule["null_values"])
 
         if is_text:
@@ -976,15 +1031,7 @@ class DiffEngine:
             applied = True
             is_text = True
 
-        if rule["datetime_format"] and is_text:
-            expr = expr.str.strptime(
-                pl.Datetime,
-                format=polars_datetime_format(rule["datetime_format"]),
-                strict=False,
-            )
-            applied = True
-
-        return expr.alias(column) if applied else None
+        return expr, applied, is_text
 
     @staticmethod
     def _normalize_text_expr(
@@ -1140,7 +1187,8 @@ class DiffEngine:
                 cannot pair, `schema_mode` is violated, a similarity limit needs
                 the missing `fuzzy` extra, or the artifact format has no writer.
             DataIntegrityError: If either dataset repeats a normalized primary key,
-                or holds a value its `cast_to` cannot convert.
+                or holds a value its `cast_to` cannot convert or its
+                `datetime_format` does not fit.
 
         Examples:
             >>> import polars as pl

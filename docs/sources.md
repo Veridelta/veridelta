@@ -400,7 +400,7 @@ logging.getLogger("veridelta.connectors").setLevel(logging.INFO)
 ```
 
 - `INFO` records a session or scan opening and closing. It also records each database read, pushdown statements included, with its row count and the URI with its password masked. Each DuckDB read, pushdown statements included, is recorded with its row count and `database`.
-- `INFO` also records each warehouse pushdown statement by its kind, with its duration. The kinds are `schema`, `duplicates`, `count`, `mismatch`, `added`, `missing`, `columns`, and `samples`.
+- `INFO` also records each warehouse pushdown statement by its kind, with its duration. The kinds are `schema`, `unparsed`, `duplicates`, `count`, `mismatch`, `added`, `missing`, `columns`, and `samples`.
 - `WARNING` records a connection, a read, or a statement that fails, before the error reports it. A warehouse session that does not close cleanly is recorded with the error's type only.
 - `DEBUG` adds the driver's traceback for a session that does not close cleanly.
 

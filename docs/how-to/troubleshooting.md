@@ -73,6 +73,16 @@ One systematic difference is the usual cause: rounding, case, padding, a placeho
 
 A column stored as two types compares as [Column types](../configuration.md#column-types) says: two numbers by exact value, and any other pair by converting the target to the source type, where a value matches only when it converts back to itself.
 
+## A value does not fit a date format
+
+```text
+Column 'placed_at' sets datetime_format='%d/%m/%Y', but 3 values do not fit it in the source dataset. Correct the format, or map such values to null with null_values.
+```
+
+A `datetime_format` reads every value of the column that is not NULL, and stops on one it does not fit. Read as NULL, such values would match each other, and a format that swaps the day and the month would pass the column. The error counts the values and quotes none, so look at the column in the dataset it names.
+
+Where the format is wrong, correct it. Where the column holds a placeholder such as `N/A` beside its dates, list the placeholder in the rule's `null_values`, which compares it as null. Values in two formats need one format in the data, or a `regex_replace` that rewrites one form into the other before the parse.
+
 ## Only one side of a timestamp carries a timezone
 
 When one side stores a time zone and the other does not, the run stops with a `ConfigError` that names the column and both types. Veridelta assumes no zone for the side without one, since a wrong guess shifts every value by whole hours.

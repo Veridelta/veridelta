@@ -85,6 +85,9 @@ sample and in the value map query."""
 SAMPLE_MATCH_PREFIX = "_veridelta_match_"
 """Positional alias prefix for each compared column's match flag in a sample."""
 
+UNPARSED_PREFIX = "_veridelta_unparsed_"
+"""Positional alias prefix for each count in a `compile_unparsed_query` statement."""
+
 FLAG_PREFIX = "_veridelta_flag_"
 """Alias prefix of each match flag a baseline run fetches for a changed row it names."""
 
@@ -116,6 +119,20 @@ class SampleQuery(NamedTuple):
 
     statement: str
     renames: dict[str, str]
+
+
+class UnparsedQuery(NamedTuple):
+    """A count of the values each `datetime_format` does not fit, and what each count is of.
+
+    Attributes:
+        statement (str): The SQL to run, which returns one row.
+        columns (tuple[tuple[str, str], ...]): For each count, in the order the
+            statement selects them, the column as the target names it and its
+            `datetime_format`.
+    """
+
+    statement: str
+    columns: tuple[tuple[str, str], ...]
 
 
 SAMPLE_BUCKETS: Final = 1_000_000
@@ -339,20 +356,21 @@ _PARSE_FUNCTIONS: Final[dict[SQLDialect, str]] = {
     SQLDialect.DUCKDB: "try_strptime",
     SQLDialect.BIGQUERY: "SAFE.PARSE_DATETIME",
 }
-"""Each dialect's non-throwing parse, matching Polars `strptime(strict=False)`."""
+"""Each dialect's non-throwing parse. It reads a value the format does not fit as NULL,
+which `compile_unparsed_query` counts before any comparison runs."""
 
 _DATETIME_FORMAT_REFUSALS: Final[dict[SQLDialect, str]] = {
     SQLDialect.POSTGRES: (
-        "it has no parse that returns NULL for a value it cannot read, as a local run does, "
-        "so one bad row would fail the whole statement"
+        "it has no parse that returns NULL for a value it cannot read, so one bad row would "
+        "fail the whole statement, where a local run counts such values"
     ),
     SQLDialect.TSQL: (
         "its TRY_CONVERT reads a fixed list of numbered styles, not a format string, so most "
         "formats have no spelling"
     ),
     SQLDialect.REDSHIFT: (
-        "its TO_TIMESTAMP fails on a value it cannot read, where a local run returns NULL, so "
-        "one bad row would fail the whole statement"
+        "its TO_TIMESTAMP fails on a value it cannot read, so one bad row would fail the "
+        "whole statement, where a local run counts such values"
     ),
 }
 """Why each dialect without a format-string parse refuses `datetime_format`."""
@@ -1228,14 +1246,16 @@ class SQLPushdownCompiler:
     with these statements, in this order:
 
     1. `compile_schema_probe_query` per side, to learn column names and types.
-    2. `compile_duplicate_key_query` per side, to assert normalized keys are
+    2. `compile_unparsed_query` per side that parses a column, to stop on a
+       value its `datetime_format` does not fit.
+    3. `compile_duplicate_key_query` per side, to assert normalized keys are
        unique before anything joins on them.
-    3. `compile_count_query` per side, for the `threshold` denominator.
-    4. `compile_query` for inner-join rows where a compared column differs.
-    5. `compile_added_query` and `compile_missing_query` for the anti-joins.
-    6. `compile_column_mismatch_query` for the per-column tally.
+    4. `compile_count_query` per side, for the `threshold` denominator.
+    5. `compile_query` for inner-join rows where a compared column differs.
+    6. `compile_added_query` and `compile_missing_query` for the anti-joins.
+    7. `compile_column_mismatch_query` for the per-column tally.
 
-    A value map proposal runs steps 1 and 2, then `compile_value_map_query`.
+    A value map proposal runs steps 1 to 3, then `compile_value_map_query`.
 
     Every join reads keys through the same stages 1-7 as compared columns,
     driven by `key_rules`, so rows match on the keys the local engine sees.
@@ -2099,6 +2119,72 @@ class SQLPushdownCompiler:
             f"GROUP BY {key_list} HAVING {count} > 1) AS {self._quote_ident(DUPLICATES_ALIAS)}"
         )
 
+    def compile_unparsed_query(
+        self,
+        table: str,
+        primary_keys: list[str],
+        rules: list[DiffRule],
+        *,
+        is_source: bool,
+        key_rules: Sequence[DiffRule] | None = None,
+        types: ColumnTypes | None = None,
+    ) -> UnparsedQuery | None:
+        """Assemble a count, per parsed column, of the values its `datetime_format` does not fit.
+
+        Each dialect's parser returns NULL for text it cannot read, and two
+        NULLs match, so a format with a typo would pass a whole column. The
+        local engine stops on such a value, and a run stops on a count above
+        zero here, before any comparison. A value that is NULL once
+        `null_values` and the text stages apply is not counted.
+
+        Args:
+            table (str): Relation to check (optionally dotted catalog path).
+            primary_keys (list[str]): Keys, spelled as the target stores them.
+            rules (list[DiffRule]): Per-column semantic overrides.
+            is_source (bool): Whether the relation is the source, which reads a
+                renamed column under its stored name and applies `value_map`.
+            key_rules (Sequence[DiffRule] | None): Key normalization, as for
+                `compile_query`.
+            types (ColumnTypes | None): Probed dtypes for this relation.
+
+        Returns:
+            UnparsedQuery | None: A single-row statement with one count per
+            column this side parses, or None when it parses none.
+
+        Raises:
+            ConfigError: If this dialect cannot parse a `datetime_format`.
+            ConnectorError: If the table or a column is not allowlisted, or a
+                key rule does not name exactly one primary key.
+        """
+        alias = _SOURCE_ALIAS if is_source else _TARGET_ALIAS
+        counts: list[str] = []
+        columns: list[tuple[str, str]] = []
+        for source_column, target_column, rule in (
+            *self._key_columns(primary_keys, key_rules),
+            *self._compared_columns(rules),
+        ):
+            raw_name = source_column if is_source else target_column
+            dtype = None if types is None else types.get(raw_name)
+            if rule is None or not rule.datetime_format or not self._parses(rule, dtype):
+                continue
+            text = self._before_parse(
+                self._entry(self._qualify(alias, raw_name), dtype), rule, dtype, is_source=is_source
+            )
+            parsed = self._apply_datetime_format(text, rule, dtype)
+            name = self._quote_ident(f"{UNPARSED_PREFIX}{len(counts)}")
+            counts.append(
+                f"COALESCE(SUM(CASE WHEN {text} IS NOT NULL AND {parsed} IS NULL "
+                f"THEN 1 ELSE 0 END), 0) AS {name}"
+            )
+            columns.append((target_column, rule.datetime_format))
+        if not counts:
+            return None
+        statement = (
+            f"SELECT {', '.join(counts)} "
+            f"FROM {self._quote_relation(table)} AS {self._quote_ident(alias)}"
+        )
+        return UnparsedQuery(statement, tuple(columns))
+
     def compile_schema_probe_query(self, table: str) -> str:
         """Assemble a zero-row projection used to read a relation's columns.
 
@@ -2172,6 +2258,20 @@ class SQLPushdownCompiler:
         is_source: bool,
     ) -> str:
         """Apply stages 1 through 7 to one side of a comparison."""
+        expr = self._before_parse(expr, rule, dtype, is_source=is_source)
+        expr = self._apply_datetime_format(expr, rule, dtype)
+        # Stage 6b, `timezone`, emits no SQL; see `reject_unzoned_timezone` in `_resolution.py`.
+        return self._apply_cast(expr, rule, dtype)
+
+    def _before_parse(
+        self,
+        expr: str,
+        rule: DiffRule,
+        dtype: pl.DataType | None,
+        *,
+        is_source: bool,
+    ) -> str:
+        """Apply stages 1 through 5 to one side: the value `datetime_format` reads."""
         # With no probed dtype, every sentinel is emitted as configured.
         sentinels = (
             list(rule.null_values or [])
@@ -2185,10 +2285,7 @@ class SQLPushdownCompiler:
             expr = self._apply_case(expr, rule)
             if is_source:
                 expr = self._apply_value_map(expr, rule)
-        expr = self._apply_pad_zeros(expr, rule, dtype)
-        expr = self._apply_datetime_format(expr, rule, dtype)
-        # Stage 6b, `timezone`, emits no SQL; see `reject_unzoned_timezone` in `_resolution.py`.
-        return self._apply_cast(expr, rule, dtype)
+        return self._apply_pad_zeros(expr, rule, dtype)
 
     def _key_columns(
         self, primary_keys: list[str], key_rules: Sequence[DiffRule] | None
@@ -2650,11 +2747,13 @@ class SQLPushdownCompiler:
                 f"floats: {reason}. Compare locally instead (pushdown: false)."
             )
 
+    def _parses(self, rule: DiffRule, dtype: pl.DataType | None) -> bool:
+        """Return whether `datetime_format` has text to parse on one side."""
+        return rule.pad_zeros is not None or self._is_text_side(dtype)
+
     def _apply_datetime_format(self, expr: str, rule: DiffRule, dtype: pl.DataType | None) -> str:
         """Parse text timestamps with the dialect's non-throwing parser."""
-        if not rule.datetime_format:
-            return expr
-        if rule.pad_zeros is None and not self._is_text_side(dtype):
+        if not rule.datetime_format or not self._parses(rule, dtype):
             return expr
         parse_function = _PARSE_FUNCTIONS.get(self.dialect)
         if parse_function is None:

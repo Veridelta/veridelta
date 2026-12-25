@@ -58,6 +58,20 @@ def unusable_sentinel_error(
     )
 
 
+def unparsed_values_error(column: str, fmt: str, side: str, count: int) -> DataIntegrityError:
+    """Build the error for a `datetime_format` that meets values it does not fit.
+
+    Such a value read as NULL would match every other one, so a format with a
+    typo would pass a whole column. Like `unconverted_values_error`, this one
+    counts the values and quotes none.
+    """
+    counted = "1 value does" if count == 1 else f"{count} values do"
+    return DataIntegrityError(
+        f"Column '{column}' sets datetime_format='{fmt}', but {counted} not fit it in the "
+        f"{side} dataset. Correct the format, or map such values to null with null_values."
+    )
+
+
 def duplicate_keys_error(keys: list[str], side: str, count: int) -> DataIntegrityError:
     """Build the error for primary keys that repeat within one dataset."""
     return DataIntegrityError(

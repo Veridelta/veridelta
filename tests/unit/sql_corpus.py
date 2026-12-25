@@ -28,6 +28,7 @@ from veridelta._pushdown import (
     compile_pushdown,
     plan_pushdown,
     type_drift_columns,
+    unparsed_statements,
     wide_integer_columns,
 )
 from veridelta._value_maps import collect_value_map_proposals
@@ -57,6 +58,7 @@ TABLES: Final = ("shop.orders_v1", "shop.orders_v2")
 
 STATEMENTS: Final[dict[str, str]] = {
     "compile_schema_probe_query": "probe",
+    "compile_unparsed_query": "unparsed",
     "compile_duplicate_key_query": "duplicates",
     "compile_count_query": "count",
     "compile_query": "changed",
@@ -458,7 +460,16 @@ def _run_statements(case: Case, session: _ProbeSession) -> list[str]:
     try:
         compiled = compile_pushdown(session.compiler, TABLES, case.diff, plan)
     except (ConfigError, ConnectorError) as exc:
-        return [*lines, *_refused("compile", exc)]
+        return [*lines, *_unparsed_refusal(case, session), *_refused("compile", exc)]
+    for side, query in zip(("source", "target"), compiled.unparsed, strict=True):
+        if query is not None:
+            columns = json.dumps(query.columns, ensure_ascii=False)
+            lines += [
+                f"-- statement: unparsed {side}",
+                f"-- columns: {escape(columns)}",
+                escape(query.statement),
+                "",
+            ]
     for side, sql in zip(("source", "target"), compiled.duplicates, strict=True):
         lines += _statement(f"duplicates {side}", sql)
     for side, sql in zip(("source", "target"), compiled.counts, strict=True):
@@ -474,6 +485,18 @@ def _run_statements(case: Case, session: _ProbeSession) -> list[str]:
         source_types, target_types, key_rules, rules = plan
         lines += _flags(case, session.compiler, (source_types, target_types), key_rules, rules)
     return lines
+
+
+def _unparsed_refusal(case: Case, session: _ProbeSession) -> list[str]:
+    """Render the refusal of the unparsed-value count, where that is what stops the compile."""
+    source_types, target_types, key_rules, rules = plan_pushdown(session, *TABLES, case.diff)
+    try:
+        unparsed_statements(
+            session.compiler, case.diff, key_rules, rules, TABLES, (source_types, target_types)
+        )
+    except (ConfigError, ConnectorError) as exc:
+        return _refused("unparsed", exc)
+    return []
 
 
 def _flags(
