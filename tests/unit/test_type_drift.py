@@ -383,6 +383,282 @@ _AMOUNTS = ("1234.56", "19.99", "0.07", "1.1", "123456.78", "99999999.99", "1234
 """Amounts a float holds, which the Spark and Hive default `decimal(38,18)` pads with zeros."""
 
 
+_DAY = date(2026, 1, 5)
+_STAMP = datetime(2026, 1, 5, 10, 30, 0, 500000)
+
+_PLAIN: dict[str, pl.Series] = {
+    "int64": pl.Series([1, 0, -5, 9007199254740993, None, 300, 2**62], dtype=pl.Int64),
+    "int8": pl.Series([1, 0, -5, 127, None, 44, 7], dtype=pl.Int8),
+    "uint64": pl.Series([1, 0, 5, 2**63 + 1, None, 300, 2**62], dtype=pl.UInt64),
+    "float64": pl.Series(
+        [1.0, -0.0, -5.0, 9007199254740992.0, None, 300.5, float("nan")], dtype=pl.Float64
+    ),
+    "float32": pl.Series([1.0, 0.0, 0.1, 1.1, None, 300.5, float("inf")], dtype=pl.Float32),
+    "decimal-2": pl.Series(
+        [Decimal(text) for text in ("1.00", "0.00", "0.10", "1.10")]
+        + [None, Decimal("300.50"), Decimal("7.00")],
+        dtype=pl.Decimal(10, 2),
+    ),
+    "decimal-18": pl.Series(
+        [Decimal(text) for text in ("1", "0", "0.1", "1.100000000000000128")]
+        + [None, Decimal("300.5"), Decimal("0.1234567890123456789")],
+        dtype=pl.Decimal(38, 18),
+    ),
+    "numbers-as-text": pl.Series(["1", "0", "-5", "01", None, "300.5", "x"]),
+    "floats-as-text": pl.Series(["1.0", "-0.0", "0.1", "1.10", None, "300.5", "NaN"]),
+    "booleans-as-text": pl.Series(["true", "false", "True", "1", None, "0", "x"]),
+    "boolean": pl.Series([True, False, True, True, None, False, True]),
+    "date": pl.Series([_DAY, date(2026, 1, 6), date(1970, 1, 1), _DAY, None, _DAY, _DAY]),
+    "dates-as-text": pl.Series(
+        ["2026-01-05", "2026-1-6", "1970-01-01", "05/01/2026", None, "2026-01-05T00:00:00", "x"]
+    ),
+    "timestamp": pl.Series(
+        [datetime(2026, 1, 5), _STAMP, datetime(1970, 1, 1), _STAMP, None, _STAMP, _STAMP],
+        dtype=pl.Datetime("us"),
+    ),
+    "timestamp-ms": pl.Series(
+        [datetime(2026, 1, 5), _STAMP, datetime(1970, 1, 1), _STAMP, None, _STAMP, _STAMP],
+        dtype=pl.Datetime("ms"),
+    ),
+    "timestamps-as-text": pl.Series(
+        [
+            "2026-01-05T00:00:00",
+            "2026-01-05 10:30:00.500",
+            "1970-01-01",
+            "2026-01-05T10:30:00.5",
+            None,
+            "2026-01-05T10:30",
+            "2026-01-05 10:30:00.5.0",
+        ]
+    ),
+    "timestamp-utc": pl.Series(
+        [datetime(2026, 1, 5), _STAMP, datetime(1970, 1, 1), _STAMP, None, _STAMP, _STAMP],
+        dtype=pl.Datetime("us", "UTC"),
+    ),
+    "timestamp-paris": pl.Series(
+        [datetime(2026, 1, 5, 1), _STAMP, datetime(1970, 1, 1, 1), _STAMP, None, _STAMP, _STAMP],
+        dtype=pl.Datetime("us"),
+    ).dt.replace_time_zone("Europe/Paris"),
+    "time": pl.Series(
+        [time(0), time(10, 30), time(10, 30, 0, 500000), time(23, 59, 59), None, time(1), time(2)]
+    ),
+    "times-as-text": pl.Series(
+        ["00:00:00", "10:30", "10:30:00.500", "23:59:59.000000000", None, "01:00:00.0.0", "x"]
+    ),
+    "duration": pl.Series([timedelta(days) for days in range(4)] + [None, timedelta(5)] * 2)[:7],
+    "bytes": pl.Series([b"1", b"0", b"-5", b"\xff", None, b"300.5", b"x"]),
+    "categories": pl.Series(["1", "0", "-5", "01", None, "300.5", "x"], dtype=pl.Categorical),
+    "enum": pl.Series(
+        ["1", "0", "-5", "01", None, "1", "0"], dtype=pl.Enum(["1", "0", "-5", "01"])
+    ),
+    "no-type": pl.Series([None] * 7, dtype=pl.Null),
+}
+"""Seven values of each plain type, with a missing one fifth, to compare with each other type."""
+
+
+def _matches(source: pl.Series, target: pl.Series) -> list[bool] | str:
+    """Say of each row whether it matches, paired by position, or name the error of the run."""
+    ids = pl.Series("id", range(len(source)))
+    try:
+        result = DiffEngine(
+            DiffConfig(primary_keys=["id"]),
+            pl.DataFrame([ids, source.alias("value")]).lazy(),
+            pl.DataFrame([ids, target.alias("value")]).lazy(),
+        ).run()
+    except ConfigError:
+        return "ConfigError"
+    changed = set(result.changed["id"].to_list())
+    return [row not in changed for row in range(len(source))]
+
+
+def _one_item(values: pl.Expr) -> pl.Expr:
+    """Hold each value as the one item of an array."""
+    return values.reshape((-1, 1))
+
+
+_NESTINGS: dict[str, tuple[pl.Expr, pl.Expr]] = {
+    "list": (_one_item(pl.col("value")).arr.to_list(), _one_item(pl.col("value")).arr.to_list()),
+    "array-against-list": (_one_item(pl.col("value")), _one_item(pl.col("value")).arr.to_list()),
+    "struct": (
+        pl.struct(held=pl.col("value"), beside=pl.lit("k")),
+        pl.struct(beside=pl.lit("k"), held=pl.col("value")),
+    ),
+    "list-of-structs-of-lists": (
+        _one_item(pl.struct(held=_one_item(pl.col("value")).arr.to_list())).arr.to_list(),
+        _one_item(pl.struct(held=_one_item(pl.col("value")).arr.to_list())).arr.to_list(),
+    ),
+}
+"""How a value is held on each side: as the one value of a list, of a struct, and deeper."""
+
+
+class TestNestedValues:
+    """A list, an array, or a struct of two types matches value by value, as two columns do."""
+
+    @pytest.mark.parametrize("held", list(_NESTINGS))
+    @pytest.mark.parametrize("source", list(_PLAIN))
+    def test_a_value_inside_matches_as_it_matches_in_a_column(self, source: str, held: str) -> None:
+        """Ensure every pair of plain types reaches one verdict in a column and inside a nesting.
+
+        Each type's values are compared with each other type's, first as two
+        columns, then with every value held in a list, an array, or a struct.
+        A missing value inside a list or a struct matches a missing value,
+        as it does in two lists of one type. A run refused for a timezone on
+        one side only is refused both ways.
+        """
+        ours, theirs = _NESTINGS[held]
+        differing: dict[str, tuple[object, object]] = {}
+        for name, target in _PLAIN.items():
+            flat = _matches(_PLAIN[source], target)
+            if isinstance(flat, list):
+                flat[4] = True
+            nested = _matches(
+                _PLAIN[source].to_frame("value").select(ours).to_series(),
+                target.to_frame("value").select(theirs).to_series(),
+            )
+            if nested != flat:
+                differing[name] = (flat, nested)
+
+        assert differing == {}
+
+    @pytest.mark.parametrize(
+        ("typed", "text"),
+        [
+            pytest.param(
+                pl.Series([[_DAY], [_DAY, None], []]),
+                pl.Series([["2026-01-05"], ["2026-1-5", None], []]),
+                id="dates",
+            ),
+            pytest.param(
+                pl.Series([[_STAMP], [_STAMP], [None]]),
+                pl.Series([["2026-01-05 10:30:00.500"], ["2026-01-05 10:30:00.5.0"], [None]]),
+                id="timestamps",
+            ),
+            pytest.param(
+                pl.Series([[time(10, 30)], [time(10, 30)], []]),
+                pl.Series([["10:30:00"], ["10:30"], []]),
+                id="times-of-day",
+            ),
+            pytest.param(
+                pl.Series([[], [True], [None]]),
+                pl.Series([[], ["true"], [None]], dtype=pl.List(pl.String)),
+                id="booleans",
+            ),
+            pytest.param(
+                pl.Series([[_DAY], [_DAY], [None]], dtype=pl.Array(pl.Date, 1)),
+                pl.Series([["2026-01-05"], ["05/01/2026"], [None]]),
+                id="an-array-of-dates",
+            ),
+            pytest.param(
+                pl.Series([{"on": _DAY, "n": 1}, {"on": _DAY, "n": 2}, {"on": None, "n": 3}]),
+                pl.Series(
+                    [
+                        {"n": 1, "on": "2026-01-05"},
+                        {"n": 2, "on": "2026-01-05T00:00:00"},
+                        {"n": 3, "on": None},
+                    ]
+                ),
+                id="a-struct-with-a-date",
+            ),
+            pytest.param(
+                pl.Series([[{"at": [_STAMP]}], [{"at": [_STAMP]}], []]),
+                pl.Series(
+                    [[{"at": ["2026-01-05T10:30:00.5"]}], [{"at": ["2026-01-05T10:30:01"]}], []]
+                ),
+                id="timestamps-three-deep",
+            ),
+        ],
+    )
+    def test_values_inside_match_the_text_that_writes_them(
+        self, typed: pl.Series, text: pl.Series
+    ) -> None:
+        """Ensure a nested column against text of the same shape reports the one row that differs.
+
+        A Parquet file's list of dates is a list of text in the JSON Lines
+        file written from it. Polars 2 casts no text to a date, a timestamp,
+        or a time, and no release casts text to a boolean, so the cast of
+        the whole list ended the run with an unexpected error. A boolean has
+        no conversion from text, so there a value matches nothing.
+        """
+        assert _both_ways(typed, text) == (1, 1)
+
+    @pytest.mark.parametrize(
+        ("source", "target"),
+        [
+            pytest.param(pl.Series([[1, 2], []]), pl.Series([[[1, 2]], []]), id="list-of-lists"),
+            pytest.param(
+                pl.Series([[{"a": 1}], []]), pl.Series([[[1]], []]), id="structs-against-lists"
+            ),
+            pytest.param(
+                pl.Series([{"a": [1]}, {"a": None}]),
+                pl.Series([{"a": 1}, {"a": None}]),
+                id="a-field-of-another-shape",
+            ),
+        ],
+    )
+    def test_two_shapes_inside_differ_where_a_value_is_held(
+        self, source: pl.Series, target: pl.Series
+    ) -> None:
+        """Ensure a list against a list of lists reports each row that holds a value, and no other."""
+        assert _both_ways(source, target) == (1, 1)
+
+    def test_a_decimal_inside_a_list_matches_a_float_by_the_text_each_writes(self) -> None:
+        """Ensure a decimal of more digits than a float writes matches no float inside a list.
+
+        Cast whole, Polars 2 reads the float `1.1` as the decimal
+        `1.100000000000000128`, so the two matched in a list where they
+        differ in a column.
+        """
+        decimals = pl.Series(
+            [[Decimal("1.1")], [Decimal("1.100000000000000128")]],
+            dtype=pl.List(pl.Decimal(38, 18)),
+        )
+
+        assert _both_ways(decimals, pl.Series([[1.1], [1.1]])) == (1, 1)
+
+    def test_an_integer_inside_a_list_matches_a_float_only_as_that_exact_number(self) -> None:
+        """Ensure the float nearest an integer past 2**53 differs from it inside a list too."""
+        integers = pl.Series([[1], [9007199254740993]])
+
+        assert _both_ways(integers, pl.Series([[1.0], [9007199254740992.0]])) == (1, 1)
+
+    def test_a_field_one_struct_lacks_matches_only_a_missing_value(self) -> None:
+        """Ensure a struct compares a field the other side lacks as a missing value there."""
+        short = pl.Series([{"a": 1}, {"a": 2}])
+        long = pl.Series([{"a": 1, "b": None}, {"a": 2, "b": "x"}])
+
+        assert _both_ways(short, long) == (1, 1)
+
+    @pytest.mark.parametrize(("treat_null", "changed"), [(True, 0), (False, 1)])
+    def test_a_missing_struct_matches_a_missing_struct_only_under_the_null_setting(
+        self, treat_null: bool, changed: int
+    ) -> None:
+        """Ensure two missing structs of two types follow `treat_null_as_equal`, as two cells do."""
+        dates = pl.Series([None], dtype=pl.Struct({"on": pl.Date}))
+        text = pl.Series([None], dtype=pl.Struct({"on": pl.String}))
+
+        assert _both_ways(dates, text, default_treat_null_as_equal=treat_null) == (changed, changed)
+
+    def test_a_missing_struct_differs_from_a_struct_of_missing_values(self) -> None:
+        """Ensure a struct that is missing is not taken for one whose fields are."""
+        missing = pl.Series([[None]], dtype=pl.List(pl.Struct({"on": pl.Date})))
+        empty = pl.Series([[{"on": None}]], dtype=pl.List(pl.Struct({"on": pl.String})))
+
+        assert _both_ways(missing, empty) == (1, 1)
+
+    def test_an_empty_list_of_no_type_matches_an_empty_list_of_any_type(self) -> None:
+        """Ensure a list field that a JSON Lines file never fills matches the typed column it left.
+
+        Such a field is read as a list of no type. A value on the other side
+        differs from it, and an empty list or a missing value does not.
+        """
+        untyped = pl.Series([[], [None], []], dtype=pl.List(pl.Null))
+        dates = pl.Series([[], [None], [_DAY]])
+        structs = pl.Series([[], [None], [{"a": 1}]])
+
+        assert _both_ways(untyped, dates) == (1, 1)
+        assert _both_ways(untyped, structs) == (1, 1)
+
+
 class TestExactNumbers:
     """Two numeric types compare by value, and a float never stands in for a wider number."""
 

@@ -12,7 +12,7 @@ from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from functools import partial
 from types import ModuleType
-from typing import Final
+from typing import Final, cast
 
 import polars as pl
 
@@ -48,27 +48,16 @@ def _sample(dtype: pl.DataType) -> object:
     return _SAMPLES.get(dtype.base_type())
 
 
-def _same_shape(dtype: pl.DataType, target: pl.DataType) -> bool:
-    """Whether two types are both sequences, a list or an array each, or both structs."""
-    sequences = (pl.List, pl.Array)
-    if isinstance(dtype, sequences) and isinstance(target, sequences):
-        return True
-    return dtype.base_type() == target.base_type()
-
-
 def _converts(dtype: pl.DataType, target: pl.DataType) -> bool:
     """Whether Polars has a conversion from `dtype` to `target`, whatever the values.
 
     Polars refuses a pair it cannot convert, such as a time into a timestamp,
     only once a value reaches the cast, which in a run is mid-comparison. So
-    one value of `dtype` is converted here, before any row is read. A list,
-    an array, or a struct converts only to its own shape, which the run then
-    tries: before 2.0, Polars refuses a list against text or a number even
-    in a cast that is not strict. A type with no value to try, such as an
-    object, is left for the run to find out.
+    one value of `dtype` is converted here, before any row is read. A type
+    with no value to try, such as an object, is left for the run to find out.
+    A list, an array, or a struct is never converted whole: `nested_match`
+    reads the pair value by value.
     """
-    if dtype.is_nested() or target.is_nested():
-        return _same_shape(dtype, target)
     value = _sample(dtype)
     if value is None:
         return True
@@ -102,6 +91,9 @@ def soft_cast(
     timestamp at midnight against a date, but not one at noon. A value that
     does not convert becomes null, and its round trip is null with it, so it
     matches nothing.
+
+    Neither type is a list, an array, or a struct: `nested_match` compares
+    those.
 
     Returns:
         tuple[pl.Expr, pl.Expr] | None: The converted target, and whether each
@@ -250,6 +242,250 @@ def exact_match(src: pl.Expr, tgt: pl.Expr, dtype: pl.DataType, tgt_dtype: pl.Da
     if dtype.is_float() and (tgt_dtype.is_integer() or tgt_dtype.is_decimal()):
         return _holds(tgt, tgt_dtype, src, dtype)
     return src == tgt
+
+
+_Form = Callable[[pl.Expr], pl.Expr]
+"""What turns one side's values into the form `nested_match` compares them in."""
+
+_Forms = tuple[_Form, _Form]
+"""The form of the source's values and the form of the target's. A source value matches a
+target value where the two forms are equal, and two missing values are equal."""
+
+_DATE_THEN_SPACE: Final = r"^([^ T]*) "
+"""The start of a timestamp written with a space between the date and the time."""
+
+
+def _same(values: pl.Expr) -> pl.Expr:
+    """Leave values of a type both sides hold as they are."""
+    return values
+
+
+def _valued(values: pl.Expr, *, side: int) -> pl.Expr:
+    """Form values that match nothing on the other side: a number for this side, where one is held."""
+    return pl.when(values.is_not_null()).then(pl.lit(side))
+
+
+_APART: Final[_Forms] = (partial(_valued, side=0), partial(_valued, side=1))
+"""The forms of two types with no conversion between them, such as a list against a number.
+A value matches nothing, and a missing value matches a missing value."""
+
+
+def _widened(values: pl.Expr, *, dtype: pl.DataType) -> pl.Expr:
+    """Read numbers as a type that holds every value of both sides."""
+    return values.cast(dtype, strict=False)
+
+
+def _as_text(values: pl.Expr, dtype: pl.DataType) -> pl.Expr:
+    """Write a float as text, as `same_value` compares one, and leave any other type."""
+    return values.cast(pl.String) if dtype.is_float() else values
+
+
+def _beside_floats(values: pl.Expr, *, dtype: pl.DataType, float_dtype: pl.DataType) -> pl.Expr:
+    """Form an integer or a decimal as `_holds` compares it with a float."""
+    if dtype.is_integer():
+        widened = values.cast(pl.Float64)
+        return pl.struct(number=widened, held=widened.cast(dtype, strict=False).eq_missing(values))
+    return pl.struct(number=values.cast(pl.String).cast(float_dtype, strict=False), written=values)
+
+
+def _beside_exact(values: pl.Expr, *, dtype: pl.DataType) -> pl.Expr:
+    """Form a float as `_holds` compares it with an integer or a decimal of type `dtype`."""
+    if dtype.is_integer():
+        return pl.struct(number=values.cast(pl.Float64), held=pl.lit(True))
+    return pl.struct(number=values, written=values.cast(pl.String).cast(dtype, strict=False))
+
+
+def _number_forms(source: pl.DataType, target: pl.DataType) -> _Forms:
+    """Return the forms two numeric types compare in, as `exact_match` compares them."""
+    if source.is_integer() and target.is_integer():
+        wide = partial(_widened, dtype=pl.Int128())
+        return wide, wide
+    if source.is_float() and target.is_float():
+        wide = partial(_widened, dtype=pl.Float64())
+        return wide, wide
+    if source.is_float():
+        return (
+            partial(_beside_exact, dtype=target),
+            partial(_beside_floats, dtype=target, float_dtype=source),
+        )
+    if target.is_float():
+        return (
+            partial(_beside_floats, dtype=source, float_dtype=target),
+            partial(_beside_exact, dtype=source),
+        )
+    # A decimal against an integer, or against a decimal of another scale, converts exactly.
+    return _round_trip_forms(source, target)
+
+
+def _stamp_text(values: pl.Expr, *, form: str) -> pl.Expr:
+    """Write a timestamp or a time of day as `written_match` compares it with text."""
+    return values.dt.to_string(form).str.replace(_FRACTION_ZEROS, _KEPT_DIGITS)
+
+
+def _text_of_a_stamp(values: pl.Expr, *, spaced: bool) -> pl.Expr:
+    """Read text as `written_match` compares it with a timestamp or a time of day.
+
+    A timestamp is written with a `T` or a space after the date, so a space
+    there reads as the `T`.
+    """
+    text = values.str.replace(_FRACTION_ZEROS, _KEPT_DIGITS)
+    return text.str.replace(_DATE_THEN_SPACE, "${1}T") if spaced else text
+
+
+def _written_pair(source: pl.DataType, target: pl.DataType) -> _Forms | None:
+    """Return the forms of text against a timestamp or a time of day it may write, if this is one.
+
+    The round trip of `soft_cast` matches no such text that `written_match`
+    does not: Polars casts a timestamp to text with a space and reads one
+    with a `T`, and casts a time of day to text without its fraction.
+    """
+    if isinstance(source, pl.String) and (forms := _written_forms(target)):
+        return (
+            partial(_text_of_a_stamp, spaced=_unzoned(target)),
+            partial(_stamp_text, form=forms[0]),
+        )
+    if isinstance(target, pl.String) and (forms := _written_forms(source)):
+        return (
+            partial(_stamp_text, form=forms[0]),
+            partial(_text_of_a_stamp, spaced=_unzoned(source)),
+        )
+    return None
+
+
+def _kept(values: pl.Expr, *, dtype: pl.DataType) -> pl.Expr:
+    """Form the source of a round trip: its value, beside a target value that lost nothing."""
+    return pl.struct(value=_as_text(values, dtype), lossless=pl.lit(True))
+
+
+def _converted(values: pl.Expr, *, dtype: pl.DataType, target: pl.DataType) -> pl.Expr:
+    """Form the target of a round trip: converted to `target`, and whether it came back as itself."""
+    converted = cast_expr(values, dtype, target, strict=False)
+    back = cast_expr(converted, target, dtype, strict=False)
+    return pl.struct(
+        value=_as_text(converted, target),
+        lossless=_as_text(back, dtype).eq_missing(_as_text(values, dtype)),
+    )
+
+
+def _round_trip_forms(source: pl.DataType, target: pl.DataType) -> _Forms:
+    """Return the forms of `soft_cast`, which hold the two apart where Polars has no conversion."""
+    if not (_converts(target, source) and _converts(source, target)):
+        return _APART
+    return partial(_kept, dtype=source), partial(_converted, dtype=target, target=source)
+
+
+def _scalar_forms(source: pl.DataType, target: pl.DataType) -> _Forms:
+    """Return the forms two plain types compare in, by the rules a column of each follows.
+
+    Numbers follow `exact_match`, text against bytes `bytes_match`, text
+    against a timestamp with no zone or a time of day `written_match`, and
+    any other pair the round trip of `soft_cast`.
+    """
+    if source.is_numeric() and target.is_numeric():
+        return _number_forms(source, target)
+    if isinstance(source, pl.String) and isinstance(target, pl.Binary):
+        return partial(_widened, dtype=pl.Binary()), _same
+    return _written_pair(source, target) or _round_trip_forms(source, target)
+
+
+def _each(values: pl.Expr, *, form: _Form, array: bool) -> pl.Expr:
+    """Form each value of a list, or of an array read as a list."""
+    lists = values.arr.to_list() if array else values
+    return lists.list.eval(form(pl.element()))
+
+
+def _members(values: pl.Expr, *, parts: tuple[tuple[str, _Form] | pl.DataType, ...]) -> pl.Expr:
+    """Form each field of a struct, with a missing value for a field this side lacks.
+
+    The fields go by their place, so the two sides hold them under one name,
+    and the last member says whether the struct itself is missing.
+    """
+    fields = [
+        (
+            part[1](values.struct.field(part[0]))
+            if isinstance(part, tuple)
+            else pl.lit(None, dtype=part)
+        ).alias(str(place))
+        for place, part in enumerate(parts)
+    ]
+    return pl.struct(*fields, values.is_null().alias("missing"))
+
+
+def _member(dtype: object) -> pl.DataType:
+    """Return the type of a list's values or of a struct's field, which a schema holds whole.
+
+    Polars types such a member as an instance or a bare class, and a schema
+    read from a frame holds instances.
+    """
+    return cast("pl.DataType", dtype)
+
+
+def _struct_forms(source: pl.Struct, target: pl.Struct) -> _Forms:
+    """Return the forms two structs compare in, field by field, paired by name.
+
+    A field one side lacks is compared as a missing value there, as a cast
+    of the whole struct would read it.
+    """
+    ours = {field.name: _member(field.dtype) for field in source.fields}
+    theirs = {field.name: _member(field.dtype) for field in target.fields}
+    left: list[tuple[str, _Form] | pl.DataType] = []
+    right: list[tuple[str, _Form] | pl.DataType] = []
+    for name in [*ours, *(name for name in theirs if name not in ours)]:
+        mine, yours = ours.get(name), theirs.get(name)
+        if mine is None or yours is None:
+            left.append((name, _same) if yours is None else yours)
+            right.append((name, _same) if mine is None else mine)
+            continue
+        forms = _forms(mine, yours)
+        left.append((name, forms[0]))
+        right.append((name, forms[1]))
+    return partial(_members, parts=tuple(left)), partial(_members, parts=tuple(right))
+
+
+def _forms(source: pl.DataType, target: pl.DataType) -> _Forms:
+    """Return the forms the values of two types compare in, at any depth.
+
+    A list or an array pairs with either, value by value, and a struct with
+    a struct, field by field. A value inside follows the rules a column of
+    its type follows. Any other pair of shapes, such as a list against a
+    number, has no conversion.
+    """
+    if source == target:
+        return _same, _same
+    sequences = (pl.List, pl.Array)
+    if isinstance(source, sequences) and isinstance(target, sequences):
+        inner = _forms(_member(source.inner), _member(target.inner))
+        return (
+            partial(_each, form=inner[0], array=isinstance(source, pl.Array)),
+            partial(_each, form=inner[1], array=isinstance(target, pl.Array)),
+        )
+    if isinstance(source, pl.Struct) and isinstance(target, pl.Struct):
+        return _struct_forms(source, target)
+    if source.is_nested() or target.is_nested():
+        return _APART
+    return _scalar_forms(source, target)
+
+
+def nested_match(src: pl.Expr, tgt: pl.Expr, dtype: pl.DataType, tgt_dtype: pl.DataType) -> pl.Expr:
+    """Match two columns of different types, one of them a list, an array, or a struct.
+
+    Polars converts a list or a struct whole, by its own casts: it refuses a
+    list of text as a list of dates, and reads a list of decimals as floats
+    with digits a float does not write. So each side is formed value by
+    value, and the two forms are equal where every value inside matches by
+    the rule a column of its type follows: numbers by exact value, text
+    against a timestamp as its ISO 8601 form, and any other pair through a
+    conversion that loses nothing. Two missing values inside match, as they
+    do in two columns of one nested type. Where two types inside have no
+    conversion between them, such as a list against a number, a value
+    matches nothing.
+
+    Returns:
+        pl.Expr: Whether each pair matches, which is null where a side is
+            missing.
+    """
+    forms = _forms(dtype, tgt_dtype)
+    return pl.when(src.is_not_null() & tgt.is_not_null()).then(forms[0](src) == forms[1](tgt))
 
 
 def tolerance_match(

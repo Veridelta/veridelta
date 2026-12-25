@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, time
+from decimal import Decimal
 from itertools import product
 from typing import TYPE_CHECKING, Final, get_args
 from urllib.parse import quote
@@ -352,3 +353,65 @@ class TestTextThatACsvFileWouldReadAsNumbers:
         differing = _differing_codes(*(pair if csv_is_source else pair[::-1]))
 
         assert differing == {"code": [1]}
+
+
+def _nested(*, changed: bool) -> pl.DataFrame:
+    """Build a table of lists and structs of typed values, with one changed value in each when asked.
+
+    The second row changes a day, a second of a timestamp, a minute of a
+    time, a cent of an amount, and a date inside a struct inside a list.
+    """
+    other = 6 if changed else 5
+    return pl.DataFrame(
+        {
+            "id": [1, 2, 3],
+            "days": [[date(2026, 1, 5)], [date(2026, 1, other), None], []],
+            "stamps": [[datetime(2026, 1, 5, 10, 30)], [datetime(2026, 1, 5, 10, 30, other)], None],
+            "times": [[time(10, 30)], [time(10, other)], [None]],
+            "amounts": [[Decimal("1.10")], [Decimal(f"2.0{other}")], []],
+            "flags": [[True], [False, True], []],
+            "event": [
+                {"on": date(2026, 1, 5), "n": 1},
+                {"on": date(2026, 1, other), "n": 2},
+                {"on": None, "n": 3},
+            ],
+            "visits": [[{"at": [date(2026, 1, 5)]}], [{"at": [date(2026, 1, other)]}], []],
+        },
+        schema_overrides={"amounts": pl.List(pl.Decimal(10, 2))},
+    )
+
+
+@pytest.mark.parametrize("typed_is_source", [True, False], ids=["typed-first", "typed-second"])
+class TestNestedValuesAgainstTheirJsonLinesExport:
+    """A Parquet file of lists and structs against the JSON Lines file written from it.
+
+    The export holds each date, timestamp, time of day, and decimal as text,
+    so every such column is a list or a struct of two types.
+    """
+
+    def _pair(self, folder: Path, *, changed: bool) -> list[SourceRef]:
+        _nested(changed=False).write_parquet(folder / "typed.parquet")
+        _nested(changed=changed).write_ndjson(folder / "export.ndjson")
+        return [
+            SourceConfig(path=str(folder / "typed.parquet")),
+            SourceConfig(path=str(folder / "export.ndjson")),
+        ]
+
+    def test_the_export_matches(self, tmp_path: Path, typed_is_source: bool) -> None:
+        """Ensure each list and struct matches the text its values are written as."""
+        pair = self._pair(tmp_path, changed=False)
+
+        differing = _differing_codes(*(pair if typed_is_source else pair[::-1]))
+
+        assert differing == {}
+
+    def test_a_changed_value_inside_is_reported(
+        self, tmp_path: Path, typed_is_source: bool
+    ) -> None:
+        """Ensure one changed value inside each list and struct reports its row, and no other."""
+        pair = self._pair(tmp_path, changed=True)
+
+        differing = _differing_codes(*(pair if typed_is_source else pair[::-1]))
+
+        changed = ("days", "stamps", "times", "amounts", "event", "visits")
+        assert differing == {name: [2] for name in changed}

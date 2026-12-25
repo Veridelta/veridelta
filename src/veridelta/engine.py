@@ -38,6 +38,7 @@ from veridelta._checks import (
 from veridelta._matching import (
     bytes_match,
     exact_match,
+    nested_match,
     null_equality,
     pairable,
     same_value,
@@ -1185,7 +1186,9 @@ class DiffEngine:
         type, and a value counts only when it converts back to itself, so no
         conversion hides a difference. Text also matches a timestamp with no
         zone, or a time of day, as the text that writes it, which
-        `written_match` defines, and bytes as its own bytes.
+        `written_match` defines, and bytes as its own bytes. A list, an
+        array, or a struct follows the same rules value by value, through
+        `nested_match`.
 
         Raises:
             ConfigError: If one side's timestamps carry a timezone and the other
@@ -1207,6 +1210,9 @@ class DiffEngine:
             # Numbers skip the cast, which would truncate a Float64 `10.7` to an Int64 `10`.
             if not numbers:
                 reject_zone_guess(col_name, dtype, tgt_dtype)
+                if dtype.is_nested() or tgt_dtype.is_nested():
+                    inside = nested_match(src, tgt, dtype, tgt_dtype)
+                    return null_equality(inside, src, tgt, rule)
                 # Text compares with bytes as bytes, unless a similarity limit scores it as text.
                 fixed = bytes_match(src, tgt, dtype, tgt_dtype) if similar is None else None
                 cast = soft_cast(tgt, tgt_dtype, dtype)
