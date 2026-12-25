@@ -866,6 +866,51 @@ class TestDuckDBPushdown:
         assert pushdown.summary.changed_count == 1
         assert pushdown.summary.column_mismatches == {"total": 1}
 
+    @pytest.mark.parametrize(
+        ("legacy", "modern", "tolerance"),
+        [
+            pytest.param(
+                f"{2**127 - 1}::HUGEINT", "-1::HUGEINT", 1.0, id="further-apart-than-its-range"
+            ),
+            pytest.param(
+                f"({-(2**127)})::HUGEINT", f"({1 - 2**127})::HUGEINT", 1.0, id="its-least-value"
+            ),
+            pytest.param(
+                f"{2**127}::UHUGEINT", f"{2**127 + 1}::UHUGEINT", 1.0, id="a-uhugeint-past-it"
+            ),
+            pytest.param(
+                f"{10**38}::HUGEINT", f"{10**38 - 1}::DECIMAL(38, 0)", 1.0, id="beside-a-decimal"
+            ),
+            pytest.param(
+                f"{10**38}::HUGEINT",
+                f"{10**38 - 1}::DECIMAL(38, 0)",
+                0.0,
+                id="beside-a-decimal-with-no-tolerance",
+            ),
+        ],
+    )
+    def test_pushdown_stops_on_a_step_past_a_hugeint(
+        self, tmp_path: Path, legacy: str, modern: str, tolerance: float
+    ) -> None:
+        """Pin the documented difference: DuckDB refuses arithmetic that passes a `HUGEINT`.
+
+        A local run of two files measures each pair by its exact difference.
+        Polars wraps the same subtraction, so the first pair once passed any
+        tolerance there. DuckDB stops the statement, and passes none of them.
+        It converts a `HUGEINT` beside a decimal to one, which holds 38 digits.
+        """
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            f"CREATE TABLE legacy AS SELECT 1 AS id, {legacy} AS total",
+            f"CREATE TABLE modern AS SELECT 1 AS id, {modern} AS total",
+        )
+        config = DiffConfig(primary_keys=["id"], default_absolute_tolerance=tolerance)
+
+        with pytest.raises(ConnectorError) as stopped:
+            DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+
+        assert str(stopped.value).startswith("DuckDB mismatch statement on ")
+
     def test_a_failed_statement_quotes_no_cell_and_no_sql(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:

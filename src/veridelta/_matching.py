@@ -236,8 +236,9 @@ def _beside_decimal(values: pl.Expr, dtype: pl.DataType, other: pl.DataType) -> 
 
     Polars 2 compares an integer with a decimal as two decimals, and stops
     the run on an integer of 39 digits, which no decimal holds. Converted
-    here, such an integer becomes null, so it equals no decimal and is within
-    no tolerance of one. A narrower integer has at most 20 digits.
+    here, such an integer becomes null, so it equals no decimal, and
+    `tolerance_match` measures how far it is from one by other means. A
+    narrower integer has at most 20 digits.
     """
     if isinstance(dtype, _WIDE_INTEGERS) and other.is_decimal():
         return values.cast(_WIDEST_DECIMAL, strict=False)
@@ -537,6 +538,54 @@ def nested_match(src: pl.Expr, tgt: pl.Expr, dtype: pl.DataType, tgt_dtype: pl.D
     return pl.when(src.is_not_null() & tgt.is_not_null()).then(forms[0](src) == forms[1](tgt))
 
 
+def _size(values: pl.Expr, dtype: pl.DataType) -> tuple[pl.Expr, pl.Expr]:
+    """Split integers into whether each is below zero, and how far it is from zero.
+
+    A UInt128 holds how far any integer is from zero, the least Int128
+    included, whose own `abs` wraps. A negative `n` is `-1 - n`, plus one, from
+    zero, and neither step wraps.
+    """
+    if dtype.is_unsigned_integer():
+        return pl.lit(False), values.cast(pl.UInt128)
+    wide = values.cast(pl.Int128)
+    below = wide < 0
+    size = (
+        pl.when(below)
+        .then((-1 - wide).cast(pl.UInt128, strict=False) + 1)
+        .otherwise(wide.cast(pl.UInt128, strict=False))
+    )
+    return below, size
+
+
+def _integer_gap(src: pl.Expr, tgt: pl.Expr, dtype: pl.DataType, tgt_dtype: pl.DataType) -> pl.Expr:
+    """Measure how far apart two integers are, as a Float64, with no subtraction that wraps.
+
+    Polars wraps an integer subtraction past its type, so `0 - (-2**127)` as
+    Int128 is `-2**127`, which is within any tolerance. An Int128 holds the
+    difference of any two integers of at most 64 bits. Beside a 128-bit
+    integer, two integers on one side of zero are apart by the larger size
+    less the smaller, which a UInt128 holds exactly. Two on either side of
+    zero are apart by the sum of their sizes. That sum wraps only past
+    `2**128`, where it comes out below its own first term, and is then taken
+    in floats, which hold a sum of that size to 16 digits.
+    """
+    if not isinstance(dtype, _WIDE_INTEGERS) and not isinstance(tgt_dtype, _WIDE_INTEGERS):
+        src, tgt = src.cast(pl.Int128), tgt.cast(pl.Int128)
+        # Subtract the smaller value from the larger, so the difference is never negative.
+        return pl.when(tgt >= src).then(tgt - src).otherwise(src - tgt).cast(pl.Float64)
+    src_below, src_size = _size(src, dtype)
+    tgt_below, tgt_size = _size(tgt, tgt_dtype)
+    between = pl.when(tgt_size >= src_size).then(tgt_size - src_size).otherwise(src_size - tgt_size)
+    across = src_size + tgt_size
+    return (
+        pl.when(src_below == tgt_below)
+        .then(between.cast(pl.Float64))
+        .when(across >= src_size)
+        .then(across.cast(pl.Float64))
+        .otherwise(src_size.cast(pl.Float64) + tgt_size.cast(pl.Float64))
+    )
+
+
 def tolerance_match(
     src: pl.Expr,
     tgt: pl.Expr,
@@ -544,33 +593,48 @@ def tolerance_match(
     dtype: pl.DataType,
     tgt_dtype: pl.DataType,
 ) -> pl.Expr:
-    """Match two numeric values within a rule's absolute and relative tolerance."""
-    src = _beside_decimal(src, dtype, tgt_dtype)
-    tgt = _beside_decimal(tgt, tgt_dtype, dtype)
-    magnitude = src.abs()
-    if dtype.is_integer():
-        if tgt_dtype.is_integer():
-            src = src.cast(pl.Int128)
-            tgt = tgt.cast(pl.Int128)
-            magnitude = src.abs()
-        else:
-            # An integer's own `abs` wraps at its minimum: `abs(-128)` on Int8 is -128.
-            magnitude = src.cast(pl.Float64).abs()
-    # Subtract the smaller value from the larger: `tgt - src` on unsigned
-    # columns wraps below zero instead of going negative.
-    abs_diff = pl.when(tgt >= src).then(tgt - src).otherwise(src - tgt)
+    """Match two numeric values within a rule's absolute and relative tolerance.
+
+    Two integers are measured by `_integer_gap`, whatever their types. So is
+    a 128-bit integer of 39 digits beside a decimal, against the decimal's
+    whole number: no decimal holds such an integer, the two are at least
+    `9e37` apart unless the decimal has no digit after the point, and a
+    Float64 tells no fraction at that size.
+    """
+    # An integer's own `abs` wraps at its minimum: `abs(-128)` on Int8 is -128.
+    magnitude = src.cast(pl.Float64).abs() if dtype.is_integer() else src.abs()
     threshold = rule["abs_tol"] + (rule["rel_tol"] * magnitude)
+    if dtype.is_integer() and tgt_dtype.is_integer():
+        # Two equal integers are no way apart, which is within every tolerance.
+        return _integer_gap(src, tgt, dtype, tgt_dtype) <= threshold
     # Floats round on read and on subtraction, so a difference written at the tolerance
     # can land just past it. Integers and decimals subtract exactly.
     if dtype.is_float() or tgt_dtype.is_float():
         threshold = threshold + ROUNDING_SLACK * (threshold + magnitude)
+    beside_src = _beside_decimal(src, dtype, tgt_dtype)
+    beside_tgt = _beside_decimal(tgt, tgt_dtype, dtype)
+    # Subtract the smaller value from the larger: `tgt - src` on unsigned
+    # columns wraps below zero instead of going negative.
+    abs_diff = (
+        pl.when(beside_tgt >= beside_src)
+        .then(beside_tgt - beside_src)
+        .otherwise(beside_src - beside_tgt)
+    )
     within = abs_diff <= threshold
+    if isinstance(dtype, _WIDE_INTEGERS) and tgt_dtype.is_decimal():
+        past = src.is_not_null() & beside_src.is_null()
+        gap = _integer_gap(src, tgt.cast(pl.Int128), dtype, pl.Int128())
+        within = pl.when(past).then(gap <= threshold).otherwise(within)
+    elif isinstance(tgt_dtype, _WIDE_INTEGERS) and dtype.is_decimal():
+        past = tgt.is_not_null() & beside_tgt.is_null()
+        gap = _integer_gap(src.cast(pl.Int128), tgt, pl.Int128(), tgt_dtype)
+        within = pl.when(past).then(gap <= threshold).otherwise(within)
     if dtype.is_float():
         # `0 * inf` is NaN, and Polars sorts NaN above every number, so a
         # non-finite source must never reach the allowance.
         within = within & src.is_finite()
     # Equality matches outright, so NaN meets NaN and an infinity meets itself.
-    return (src == tgt) | within
+    return (beside_src == beside_tgt) | within
 
 
 def pairable(source: pl.DataType, target: pl.DataType) -> bool:

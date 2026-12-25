@@ -9,6 +9,7 @@ directions: the verdict must not depend on which side is named the source.
 
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from fractions import Fraction
 from functools import cache
 
 import polars as pl
@@ -811,6 +812,54 @@ class TestNestedValues:
         assert _both_ways(untyped, structs) == (1, 1)
 
 
+_WIDTHS = [pl.Int8, pl.Int64, pl.UInt64, pl.Int128, pl.UInt128]
+"""A narrow integer type, the two of 64 bits, and the two of 128, signed and unsigned."""
+
+_WHOLE_NUMBERS = [
+    0,
+    1,
+    -5,
+    100,
+    -128,
+    2**53 + 1,
+    2**62,
+    2**63 - 1,
+    -(2**63),
+    2**63,
+    2**64 - 1,
+    10**37,
+    10**38,
+    2**126,
+    -(2**126),
+    2**127 - 1,
+    -(2**127),
+    2**127,
+    2**127 + 5,
+    2**128 - 1,
+]
+"""Integers at the edge of each type, and pairs of them that are `2**127` or more apart."""
+
+_TOLERANCES = [(0.5, 0.0), (1.0, 0.0), (0.0, 0.01), (2.0, 0.5), (0.0, 2.0), (1e39, 0.0)]
+"""An absolute and a relative tolerance, from one that forgives a half to one that forgives all."""
+
+_NINES = Decimal(10**38 - 1)
+"""The largest decimal of 38 digits, one below the least integer of 39."""
+
+_MINUS_NINES = Decimal(1 - 10**38)
+"""The least decimal of 38 digits. Negating `_NINES` would round it to 28 digits."""
+
+_LONG_SCALE = Decimal("9999999999999999999999999999.9999999999")
+"""The largest decimal of 38 digits with ten after the point."""
+
+
+def _fits(number: int, dtype: type[pl.DataType]) -> bool:
+    """Say whether an integer type holds a number."""
+    bits = int(str(dtype).removeprefix("U").removeprefix("Int"))
+    if str(dtype).startswith("U"):
+        return 0 <= number < 2**bits
+    return -(2 ** (bits - 1)) <= number < 2 ** (bits - 1)
+
+
 class TestExactNumbers:
     """Two numeric types compare by value, and a float never stands in for a wider number."""
 
@@ -923,7 +972,7 @@ class TestExactNumbers:
     def test_an_integer_of_39_digits_differs_from_every_decimal(
         self, wide: type[pl.DataType], scale: int, tolerance: float
     ) -> None:
-        """Ensure a 128-bit integer no decimal holds is a difference, with a tolerance or none.
+        """Ensure a 128-bit integer no decimal holds is a difference a small tolerance leaves.
 
         Polars 2 compares the two as decimals and stopped the run on the
         integer, which a CSV file's whole number past 64 bits is read as.
@@ -932,6 +981,86 @@ class TestExactNumbers:
         decimals = pl.Series([Decimal(7), Decimal(5), None], dtype=pl.Decimal(38, scale))
 
         assert _both_ways(integers, decimals, default_absolute_tolerance=tolerance) == (1, 1)
+
+    @pytest.mark.parametrize("source", _WIDTHS, ids=str)
+    @pytest.mark.parametrize("target", _WIDTHS, ids=str)
+    def test_a_tolerance_measures_two_integers_by_their_exact_difference(
+        self, source: type[pl.DataType], target: type[pl.DataType]
+    ) -> None:
+        """Ensure no integer subtraction wraps, whatever the two types and however far apart.
+
+        Polars wraps a difference past its type, so `0` was within any
+        tolerance of `-2**127`, and a UInt128 past `2**127` stopped the run.
+        Each pair is held to Python's own integers. The limit is a float, as
+        the tolerance is, and the exact difference is rounded to one once.
+        """
+        pairs = [
+            (ours, theirs)
+            for ours in _WHOLE_NUMBERS
+            for theirs in _WHOLE_NUMBERS
+            if _fits(ours, source) and _fits(theirs, target)
+        ]
+        ids = pl.Series("id", range(len(pairs)))
+        ours = pl.DataFrame([ids, pl.Series("value", [pair[0] for pair in pairs], dtype=source)])
+        theirs = pl.DataFrame([ids, pl.Series("value", [pair[1] for pair in pairs], dtype=target)])
+
+        for absolute, relative in _TOLERANCES:
+            config = DiffConfig(
+                primary_keys=["id"],
+                default_absolute_tolerance=absolute,
+                default_relative_tolerance=relative,
+            )
+            reported = DiffEngine(config, ours.lazy(), theirs.lazy()).run().changed["id"].to_list()
+
+            assert reported == [
+                row
+                for row, (left, right) in enumerate(pairs)
+                if float(abs(left - right)) > absolute + relative * float(abs(left))
+            ]
+
+    @pytest.mark.parametrize(
+        ("integer", "decimal", "absolute", "relative", "changed"),
+        [
+            pytest.param(10**38, _NINES, 1.0, 0.0, (0, 0), id="one-apart-within-one"),
+            pytest.param(10**38, _NINES, 0.5, 0.0, (1, 1), id="one-apart-past-a-half"),
+            pytest.param(2**127 - 1, _NINES, 0.0, 0.5, (0, 1), id="within-half-the-larger"),
+            pytest.param(2**127 - 1, _NINES, 0.0, 0.01, (1, 1), id="past-a-hundredth"),
+            pytest.param(-(2**127), _MINUS_NINES, 0.0, 0.5, (0, 1), id="both-below-zero"),
+            pytest.param(-(2**127), _NINES, 0.0, 2.0, (0, 1), id="either-side-of-zero"),
+            pytest.param(-(2**127), _NINES, 0.0, 1.0, (1, 1), id="either-side-of-zero-too-far"),
+            pytest.param(2**128 - 1, _NINES, 0.0, 0.8, (0, 1), id="past-the-signed-integers"),
+            pytest.param(2**128 - 1, _NINES, 0.0, 0.5, (1, 1), id="past-them-and-too-far"),
+            pytest.param(10**38, _LONG_SCALE, 0.0, 1.0, (0, 1), id="a-decimal-with-a-fraction"),
+            pytest.param(10**38, _LONG_SCALE, 0.0, 0.5, (1, 1), id="a-fraction-and-too-far"),
+        ],
+    )
+    def test_a_tolerance_reaches_an_integer_of_39_digits_beside_a_decimal(
+        self,
+        integer: int,
+        decimal: Decimal,
+        absolute: float,
+        relative: float,
+        changed: tuple[int, int],
+    ) -> None:
+        """Ensure such an integer is within a tolerance that covers its distance from a decimal.
+
+        No decimal holds the integer, so it once differed under every
+        tolerance. `changed` counts the rows with the integer as the source,
+        then with the decimal, since a relative tolerance follows the source.
+        Each count is the one exact arithmetic gives.
+        """
+        wide = pl.UInt128 if integer > 2**127 - 1 else pl.Int128
+        scale = -int(decimal.as_tuple().exponent)
+        integers = pl.Series([integer, 5, None], dtype=wide)
+        decimals = pl.Series([decimal, Decimal(5), None], dtype=pl.Decimal(38, scale))
+        settings = {"default_absolute_tolerance": absolute, "default_relative_tolerance": relative}
+        apart = abs(integer - Fraction(decimal))
+        exact = tuple(
+            int(apart > Fraction(absolute) + Fraction(relative) * abs(Fraction(size)))
+            for size in (integer, decimal)
+        )
+
+        assert _both_ways(integers, decimals, **settings) == changed == exact
 
     def test_a_declared_tolerance_governs_instead(self) -> None:
         """Ensure a tolerance still forgives a gap between an integer and a float."""

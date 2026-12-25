@@ -51,6 +51,8 @@ Every setting except `primary_keys` is optional:
 
 A `default_*` setting fills in for every column whose rule leaves that field unset. The tolerances loosen only columns that are numeric after normalization; every other column is compared exactly.
 
+A tolerance is measured on the exact difference of two values, against a limit that is a 64-bit float. Two integers are measured at any width, and no difference wraps. A 128-bit integer of 39 digits beside a decimal is measured against the decimal's whole number. Two decimals, or a decimal and any other integer, are subtracted as a decimal of 38 digits at the longer of their two scales. A value that does not fit there, such as a whole number of 20 digits beside a `decimal(38, 20)`, stops the run with an unexpected error that names `overflow in decimal subtraction`. Polars before 2.0 reports such a pair as a difference, or stops too. Give the column a `cast_to: Float64`, as [Troubleshooting](how-to/troubleshooting.md#a-tolerance-stops-the-run-on-a-long-decimal) shows.
+
 This file passes when at most 1% of rows differ, forgives numeric differences up to 0.01, and writes the differing rows to `./artifacts`:
 
 ```yaml

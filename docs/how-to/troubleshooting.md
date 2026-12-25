@@ -183,6 +183,24 @@ source:
 
 The `ignore_errors` reader option is refused. It reads every value that does not parse as missing, on both sides, and two missing values match.
 
+## A tolerance stops the run on a long decimal
+
+```text
+Unexpected System Error
+ComputeError: overflow in decimal subtraction: result doesn't fit Decimal(38, 20)
+```
+
+A tolerance subtracts the two values. Two decimals, or a decimal and an integer, are subtracted as a decimal of 38 digits at the longer of their two scales. A value with more digits before the point than that leaves room for does not fit: a whole number of 20 digits beside a `decimal(38, 20)` is such a pair. Polars 2 stops the run with this error, or with `division by zero Decimal`. Polars before 2.0 reports the pair as a difference, or stops too. Give the column a `cast_to: Float64`, which measures both sides as floats, to about 16 digits:
+
+```yaml
+rules:
+  - column_names: [amount]
+    cast_to: Float64
+    absolute_tolerance: 0.01
+```
+
+Two integers never stop a run this way: their difference is measured at any width. Without a tolerance, the two columns compare by exact value, and nothing is subtracted.
+
 ## A column is on one side only
 
 ```text
