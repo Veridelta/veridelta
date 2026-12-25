@@ -31,6 +31,15 @@ Veridelta compares two datasets, such as two files or two warehouse tables, unde
 
 3. Read the exit code before the output. `0` is a match within `threshold`, and `1` is drift: both print the summary on stdout. `3` is a run that could not finish: stdout holds one object, `{"error": {"type": ..., "message": ...}}`, and stderr explains it too. A `ConfigError` means the configuration needs a fix. `2` is an invalid command line.
 
+    Some stops ask for a choice about the data, and the message names the choices. Ask the user before making one, and never remove a rule to get a verdict:
+
+    - A `DataIntegrityError` that counts the values a `datetime_format` does not fit. The format is wrong, or the column holds a placeholder such as `N/A`, which the rule's `null_values` declares.
+    - A `ConfigError` that refuses a reader option, such as `ignore_errors`, or one the reader does not take. Remove it, or use the name the message gives.
+    - A `ConfigError` for a key written twice in the file. Merge the two blocks, and ask which one was meant where they disagree.
+    - In a pushdown run, a `ConfigError` for a `regex_replace` pattern that holds `\d`, `\w`, `\s`, `\b`, or a class by name. Write the characters out, as the message shows.
+
+    A run also writes lines that start with `WARNING veridelta.engine:` to stderr when a rule, or a setting of a rule, does nothing. Pass them on, since such a rule forgives nothing.
+
 4. Report the counts, and the columns in `column_mismatches`, which is all the summary holds. Report the columns the run did not compare too, from `ignored_columns`, `source_only_columns`, and `target_only_columns`. Call a match complete only when `is_complete_match` is true. Leave row values out of a reply unless the user asks for them. The discrepancy files, the HTML report, a Markdown summary that lists values, the proposals of `veridelta crosswalk`, and the example keys of `veridelta suggest` all hold row values.
 
 5. When two columns hold the same values in different encodings, such as `Y` and `true`, propose a `value_map` from the data:

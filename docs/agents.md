@@ -29,6 +29,15 @@ An AI agent, such as a coding assistant, runs Veridelta through its command line
 
     Read `type` before acting on `message`. A `ConfigError` means the configuration file needs a fix, and [Exit codes](cli.md#exit-codes) says what the other types mean. Any type that is not a Veridelta error, such as one from a driver, is worth reporting to the user as a possible bug.
 
+    Some stops ask for a choice about the data, and the message names the choices. Ask the user before making one, and never remove a rule to get a verdict:
+
+    - A `DataIntegrityError` that counts the values a [`datetime_format`](rules.md#dates-and-timezones) does not fit. The format is wrong, or the column holds a placeholder such as `N/A`, which the rule's `null_values` declares.
+    - A `ConfigError` that refuses a [reader option](sources.md#reader-options), such as `ignore_errors`, or one the reader does not take. Remove it, or use the name the message gives.
+    - A `ConfigError` for a key written twice in the file. Merge the two blocks, and ask which one was meant where they disagree.
+    - In a [pushdown](pushdown.md#text-in-sql) run, a `ConfigError` for a `regex_replace` pattern that holds `\d`, `\w`, `\s`, `\b`, or a class by name. Write the characters out, as the message shows.
+
+    A run also writes lines that start with `WARNING veridelta.engine:` to stderr when a rule, or a setting of a rule, does nothing. Pass them on, since such a rule forgives nothing.
+
 4. Report counts and column names, which is all the summary holds. Say which columns the run did not compare: `ignored_columns`, `source_only_columns`, and `target_only_columns` name them, and `is_complete_match` is true only when a match left none out. Leave row values out of a reply unless the user asks for them.
 
 5. When two columns hold the same values in different encodings, such as `Y` and `true`, propose a `value_map` from the data:
