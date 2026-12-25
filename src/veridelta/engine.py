@@ -8,6 +8,7 @@ Polars. Its helpers live in private modules beside it, and `__all__` lists the
 public names, the file loaders from `_reading.py` among them.
 """
 
+import logging
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -25,7 +26,9 @@ from veridelta._checks import (
     pushdown_findings,
     pushdown_schema_findings,
     regex_findings,
+    shadowed_rule_findings,
     shown_message,
+    skipped_findings,
     unknown_column_findings,
     unset_variable_findings,
     warning_finding,
@@ -60,6 +63,7 @@ from veridelta._resolution import (
     CAST_TARGETS,
     UNCASTABLE,
     EffectiveRule,
+    RuleNote,
     cast_expr,
     check_schema,
     drop_and_rename,
@@ -74,6 +78,8 @@ from veridelta._resolution import (
     reject_zone_guess,
     rewrites_values,
     rules_applied,
+    shadowed_rules,
+    skipped_settings,
     unconverted_values_error,
     unparsed_values_error,
     unusable_sentinel_error,
@@ -131,6 +137,8 @@ from veridelta.models import (
     ValueMapProposal,
 )
 from veridelta.sentinels import usable_sentinels
+
+logger = logging.getLogger("veridelta.engine")
 
 __all__ = [
     "DEFAULT_MAX_SHARE",
@@ -259,6 +267,7 @@ class DiffEngine:
         # the values each one cannot read. It runs only once a collect fails.
         self._parse_checks: dict[str, pl.LazyFrame] = {}
         self._cast_checks: dict[str, pl.LazyFrame] = {}
+        self._skipped_settings: list[RuleNote] = []
 
     @classmethod
     def _on_sources(cls, diff: DiffConfig, source: SourceRef, target: SourceRef) -> "DiffEngine":
@@ -395,6 +404,8 @@ class DiffEngine:
           installed;
         - a database `table` uses a URI scheme Veridelta can quote for;
         - each `regex_replace` pattern compiles in Polars;
+        - a rule that names a column another rule governs, reported as a
+          warning, since its settings do nothing for that column;
         - on a warehouse pair, settings the warehouse refuses for some stored
           names or types, reported as warnings.
 
@@ -405,7 +416,8 @@ class DiffEngine:
         then compiles every comparison statement without executing it, which
         settles the warnings above one way or the other. Either way, a name in a
         rule's `column_names` that neither side has is a warning, since that rule
-        does nothing.
+        does nothing, and so is a setting the column's types skip, such as a
+        tolerance on dates, where the rule names the column.
 
         Args:
             diff (DiffConfig): Comparison settings and rules.
@@ -432,6 +444,7 @@ class DiffEngine:
         findings += missing_extra_findings(source, target)
         findings += database_findings(source, target)
         findings += regex_findings(diff, pushdown=pair is not None)
+        findings += shadowed_rule_findings(diff)
         if pair is None:
             findings += fuzzy_extra_findings(diff)
         if not schemas:
@@ -546,9 +559,12 @@ class DiffEngine:
             engine._plan()
         except ConfigError as exc:
             return [error_from_exception(exc)]
-        return unknown_column_findings(
-            diff, source_frame.collect_schema().names(), target_frame.collect_schema().names()
-        )
+        return [
+            *skipped_findings(engine._skipped_settings),
+            *unknown_column_findings(
+                diff, source_frame.collect_schema().names(), target_frame.collect_schema().names()
+            ),
+        ]
 
     @classmethod
     def propose_value_maps_from_configs(
@@ -1174,6 +1190,11 @@ class DiffEngine:
            `baseline` accepts, and count the mismatches.
         6. Write the artifacts, when `output_path` is set.
 
+        A rule that names a column another rule governs, and a setting the
+        column's types skip, such as a tolerance on dates, do nothing. The run
+        says so in a warning on the `veridelta.engine` logger, as
+        `check_configs` does in a finding.
+
         Args:
             baseline (Baseline | None): Drift to accept: rows by kind and key, and
                 changed columns by row. The counts, the verdict, the artifacts,
@@ -1202,6 +1223,9 @@ class DiffEngine:
             {'amount': 1}
         """
         compared_columns, match_expressions = self._plan()
+        # A run returns no findings, so a rule or a setting it skips goes to the log.
+        for _path, message in (*shadowed_rules(self.config.rules), *self._skipped_settings):
+            logger.warning("%s", message)
 
         with self._unconverted_values():
             # Runs after normalization: case folding or sentinel coercion on a key
@@ -1234,6 +1258,15 @@ class DiffEngine:
         """Align, validate, and normalize both frames, then build the comparisons."""
         self._align_structure()
         self._validate_schema()
+        source, target = self.source.collect_schema(), self.target.collect_schema()
+        self._skipped_settings = skipped_settings(
+            self.config,
+            (
+                (column, dtype, target[column])
+                for column, dtype in source.items()
+                if column in target
+            ),
+        )
         self._counted_columns = self._keep_original_values()
         self._normalize_sides()
         return self._match_expressions()

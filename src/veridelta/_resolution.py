@@ -9,7 +9,7 @@ this module sits below the other private modules and imports none of them.
 
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Final, TypedDict, TypeGuard
 
 import polars as pl
@@ -192,16 +192,132 @@ def _rule_spellings(pairs: Mapping[str, str], column: str) -> tuple[str, ...]:
     return (column, source)
 
 
+def named_rule(rules: Sequence[DiffRule], column: str) -> tuple[int, DiffRule] | None:
+    """Resolve the rule that governs a column by naming it, with its place in the list."""
+    for name in _rule_spellings(rename_pairs(rules), column):
+        for index, rule in enumerate(rules):
+            if name in rule.column_names:
+                return index, rule
+    return None
+
+
 def match_rule(rules: Sequence[DiffRule], column: str) -> DiffRule | None:
     """Resolve the single rule governing a column, exact names before patterns."""
-    for name in _rule_spellings(rename_pairs(rules), column):
-        for rule in rules:
-            if name in rule.column_names:
-                return rule
+    named = named_rule(rules, column)
+    if named is not None:
+        return named[1]
     for rule in rules:
         if rule.pattern and re.match(rule.pattern, column):
             return rule
     return None
+
+
+RuleNote = tuple[tuple[str | int, ...], str]
+"""Where a rule, or a setting of one, sits in the configuration, and why a run skips it."""
+
+_NAMING_FIELDS: Final = frozenset({"column_names", "pattern", "rename_to"})
+"""The fields that say which column a rule is for, and set nothing on it."""
+
+
+def shadowed_rules(rules: Sequence[DiffRule]) -> list[RuleNote]:
+    """Describe each rule that names a column another rule governs.
+
+    One rule governs each column, so the settings of the other are skipped. A
+    rule that only renames sets nothing, and a pattern behind a rule that names
+    the column is the documented order, so neither is described.
+    """
+    pairs = rename_pairs(rules)
+    notes: list[RuleNote] = []
+    for index, rule in enumerate(rules):
+        if not rule.model_fields_set - _NAMING_FIELDS:
+            continue
+        for name in rule.column_names:
+            governing = named_rule(rules, pairs.get(name, name))
+            if governing is not None and governing[0] != index:
+                notes.append(
+                    (
+                        ("rules", index),
+                        f"rules[{index}] names '{name}', which rules[{governing[0]}] governs, "
+                        "so its settings do nothing for that column. One rule governs each "
+                        "column: merge the two.",
+                    )
+                )
+    return notes
+
+
+_CHANGES_TEXT: Final = "It changes text alone."
+_LOOSENS_NUMBERS: Final = (
+    "It loosens only a column whose source holds numbers, or one that cast_to turns into numbers."
+)
+_SCORES_TEXT: Final = (
+    "It scores only a column whose source holds text, or one that cast_to turns into text."
+)
+
+
+def skipped_settings(
+    diff: DiffConfig, columns: Iterable[tuple[str, pl.DataType, pl.DataType]]
+) -> list[RuleNote]:
+    """Describe each setting that a rule writes for a column whose types skip it.
+
+    Each column comes under the name both sides share once renamed, with the
+    type the source stores and the type the target stores. Only a rule that
+    names the column is read: a pattern, like a global default, is written for
+    columns of several types.
+    """
+    notes: list[RuleNote] = []
+    for column, source, target in columns:
+        named = named_rule(diff.rules, column)
+        if named is None or named[1].ignore:
+            continue
+        index, rule = named
+        text = isinstance(source, pl.String) or isinstance(target, pl.String)
+        # As `_build_match_expr` does, a tolerance and a similarity limit read the
+        # type the source holds after normalization.
+        compared = normalized_dtype(fold_rule_defaults(rule, diff), source) or source
+        loosened = compared.is_numeric()
+        scored = isinstance(compared, pl.String)
+        skipped = {
+            "regex_replace": (bool(rule.regex_replace) and not text, _CHANGES_TEXT),
+            "whitespace_mode": (
+                rule.whitespace_mode not in (None, "none") and not text,
+                _CHANGES_TEXT,
+            ),
+            "case_insensitive": (bool(rule.case_insensitive) and not text, _CHANGES_TEXT),
+            "value_map": (
+                bool(rule.value_map) and not isinstance(source, pl.String),
+                "It translates text in the source alone.",
+            ),
+            "datetime_format": (
+                bool(rule.datetime_format) and not text and rule.pad_zeros is None,
+                "It parses text alone.",
+            ),
+            "absolute_tolerance": (
+                bool(rule.absolute_tolerance) and not loosened,
+                _LOOSENS_NUMBERS,
+            ),
+            "relative_tolerance": (
+                bool(rule.relative_tolerance) and not loosened,
+                _LOOSENS_NUMBERS,
+            ),
+            "max_levenshtein_distance": (
+                rule.max_levenshtein_distance is not None and not scored,
+                _SCORES_TEXT,
+            ),
+            "min_jaro_winkler_similarity": (
+                rule.min_jaro_winkler_similarity is not None and not scored,
+                _SCORES_TEXT,
+            ),
+        }
+        notes.extend(
+            (
+                ("rules", index, setting),
+                f"rules[{index}] sets {setting} on '{column}', which holds {source} in the "
+                f"source and {target} in the target, so the setting does nothing there. {reason}",
+            )
+            for setting, (is_skipped, reason) in skipped.items()
+            if is_skipped
+        )
+    return notes
 
 
 def alignment_maps(

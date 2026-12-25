@@ -127,6 +127,8 @@ By default, `validate` connects to nothing. It checks that:
 - a database `table` uses a URI scheme Veridelta can quote;
 - each `regex_replace` pattern compiles in Polars, whose regular expressions have no look-around and no backreferences, unlike Python's `re`.
 
+It warns about a rule that names a column another rule governs. [One rule governs each column](rules.md#selecting-columns), so the settings of the other do nothing for that column. A rule that only renames the column draws no warning.
+
 On a pair compared in place, such as two warehouse tables, it also warns about settings the backend refuses only for some stored names or types:
 
 - `normalize_column_names`;
@@ -143,6 +145,9 @@ With `--schemas`, `validate` also connects and checks the rules against each sid
 - A database `table` is read as a run reads it, with `WHERE 1 = 0` added, so no row is fetched. SQLite reports a `NUMERIC` column as text in that probe, although a full read returns numbers. A `query` is not run. If either side reads one, the rules are checked against neither side, and a warning names each `query` side.
 - A pair compared in place runs the column probes a run starts with, then compiles every comparison statement without running it. That settles each warning above one way or the other.
 - A name in a rule's `column_names` that neither side has, after `normalize_column_names` when it is on, is a warning. Such a rule does nothing. That is safe, since it only fails to forgive, but a misspelled name would otherwise go unnoticed.
+- A setting that the column's types skip is a warning, where the rule names the column. A tolerance on a column of dates or of text, `case_insensitive` on a column of numbers, and a `datetime_format` on a column both sides store as dates are such settings. A rule with a `pattern` draws none, since it is written for columns of several types, as a global default is.
+
+A run returns no findings, so it writes these two warnings, about a rule and about a setting it skips, to its log, which `--verbose` prints.
 
 Errors print to stdout as `error:` lines and warnings as `warning:` lines. With `--json`, they print as one object with `config`, `valid`, `errors`, `warnings`, and `findings`. Each finding carries its `severity`, its `message`, and its `locations` in the file. A location is a `path` of keys and indexes from the root, such as `["rules", 0, "regex_replace"]`, or the `line` and `column` of a parse error, both counted from 1. Each location has the message for that place. A problem the text does not place, such as a missing block, has no location. The verdict goes to stderr.
 

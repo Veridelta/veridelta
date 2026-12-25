@@ -358,7 +358,7 @@ class TestConfigChecks:
         target = DatabaseConfig(uri=uri, table="public.tgt", pushdown=True)
         rules = [
             DiffRule(column_names=["code"], regex_replace={"(a)": "$1"}),
-            DiffRule(column_names=["code"], regex_replace={"-": ""}),
+            DiffRule(column_names=["sku"], regex_replace={"-": ""}),
             DiffRule(column_names=["ratio"], cast_to="String"),
         ]
 
@@ -435,7 +435,7 @@ class TestConfigChecks:
         mocker.patch("veridelta._matching.rapidfuzz_distance", None)
         rules = [
             DiffRule(column_names=["name"], regex_replace={"(?<=Mr)\\.": ""}),
-            DiffRule(column_names=["name"], max_levenshtein_distance=1),
+            DiffRule(column_names=["city"], max_levenshtein_distance=1),
         ]
         local = DiffEngine.check_configs(
             DiffConfig(primary_keys=["id"], rules=rules), _CSV, _PARQUET
@@ -535,7 +535,7 @@ class TestLiveSchemaChecks:
         """Ensure a misspelled rule name is reported, since that rule would forgive nothing."""
         source, target = _parquet_pair(tmp_path)
         rules = [
-            DiffRule(column_names=["amout", "name"], absolute_tolerance=1),
+            DiffRule(column_names=["amout", "amount"], absolute_tolerance=1),
             DiffRule(column_names=["nmae"], ignore=True),
         ]
 

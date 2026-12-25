@@ -45,6 +45,8 @@ One rule governs each column. When several rules could select it, the first rule
 
 A renamed column answers to both of its names. A rule that lists its target name wins, then a rule that lists its source name. Local runs and pushdown resolve rules the same way.
 
+The settings of a rule that names a column another rule governs do nothing for that column. `veridelta validate` warns about such a rule, and a run writes the same warning to its log.
+
 ## Excluding columns
 
 `ignore: true` leaves the columns a rule governs out of the comparison. Use it for volatile columns, such as load timestamps:
@@ -93,6 +95,8 @@ Rules apply in a fixed order, not the order they are written in. Each column pas
 Stages 1 to 7 normalize each side on its own, before rows are paired. They apply to primary keys too: a `case_insensitive` rule on a key column changes which rows pair, not only how they compare. If normalized keys make two rows on one side share a key, `DataIntegrityError` is raised instead of a join that multiplies rows.
 
 Stages 2, 3, and 4 apply to text columns and skip every other type: a global `default_whitespace_mode` is safe on a mixed schema. Stage 1 checks each sentinel against each column's type; see [Null sentinels](#null-sentinels).
+
+A tolerance loosens only a column whose source holds numbers once stages 1 to 7 apply, and a similarity limit scores only one whose source holds text. A rule that names a column and sets something its types skip, such as a tolerance on dates, does nothing there. `veridelta validate --schemas` warns about it, and a run writes the same warning to its log.
 
 ## What rules cannot do
 

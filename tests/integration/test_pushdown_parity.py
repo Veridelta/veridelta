@@ -3,6 +3,7 @@
 
 """Differential parity tests between the local engine and compiled pushdown SQL."""
 
+import logging
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -544,6 +545,39 @@ class TestDatetimeFormatParity:
         assert local.changed_count == 0
         with pytest.raises(DataIntegrityError, match="1 value does not fit it in the source"):
             run_pushdown(config, src, tgt)
+
+
+class TestSkippedRuleParity:
+    """Validate that both paths log the same rule, and the same setting, that a run skips."""
+
+    def test_both_paths_log_a_second_rule_and_a_setting_the_types_skip(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Ensure a tolerance on dates and a second rule for one column reach the log once each."""
+        frame = pl.DataFrame(
+            {"id": [1, 2], "day": [date(2026, 1, 5), date(2026, 1, 6)], "amount": [1.0, 2.0]}
+        )
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[
+                DiffRule(column_names=["day"], absolute_tolerance=1),
+                DiffRule(column_names=["amount"], absolute_tolerance=0.5),
+                DiffRule(column_names=["amount"], relative_tolerance=0.5),
+            ],
+        )
+        logged: list[list[str]] = []
+
+        for run in (run_local, run_pushdown):
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="veridelta.engine"):
+                run(config, frame, frame)
+            logged.append([message for message in caplog.messages if "rules[" in message])
+
+        assert logged[0] == logged[1]
+        assert [message.split(",")[0] for message in logged[0]] == [
+            "rules[2] names 'amount'",
+            "rules[0] sets absolute_tolerance on 'day'",
+        ]
 
 
 class TestStrictTypesParity:

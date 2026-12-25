@@ -8,6 +8,7 @@ cannot compare as a local run does, and leaves every statement to the compiler
 in `veridelta.connectors.sql`.
 """
 
+import logging
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Final, NamedTuple
 
@@ -16,6 +17,7 @@ import polars as pl
 from veridelta._matching import pairable
 from veridelta._resolution import (
     EffectiveRule,
+    RuleNote,
     duplicate_keys_error,
     fold_rule_defaults,
     match_rule,
@@ -26,6 +28,8 @@ from veridelta._resolution import (
     reject_zone_guess,
     rename_pairs,
     rules_applied,
+    shadowed_rules,
+    skipped_settings,
     unparsed_values_error,
     unusable_sentinel_error,
     validate_probe_schemas,
@@ -55,6 +59,8 @@ from veridelta.models import (
     normalize_column_name,
 )
 from veridelta.sentinels import usable_sentinels
+
+logger = logging.getLogger("veridelta.engine")
 
 
 def _enforce_pushdown_preconditions(
@@ -528,6 +534,20 @@ class _PushdownPlan(NamedTuple):
     rules: list[DiffRule]
 
 
+def skipped_pushdown_settings(diff: DiffConfig, plan: _PushdownPlan) -> list[RuleNote]:
+    """Describe each setting a rule writes for a column whose probed types skip it."""
+    source, target = plan.source_schema, plan.target_schema
+    pairs = rename_pairs(diff.rules)
+    return skipped_settings(
+        diff,
+        (
+            (aligned, dtype, target[aligned])
+            for column, dtype in source.items()
+            if (aligned := pairs.get(column, column)) in target
+        ),
+    )
+
+
 def plan_pushdown(
     connector: PushdownSession, source_table: str, target_table: str, diff: DiffConfig
 ) -> _PushdownPlan:
@@ -758,6 +778,9 @@ def collect_pushdown_summary(
     if baseline is not None:
         check_baseline_keys(baseline, list(diff.primary_keys))
     plan = plan_pushdown(connector, source_table, target_table, diff)
+    # A run returns no findings, so a rule or a setting it skips goes to the log.
+    for _path, message in (*shadowed_rules(diff.rules), *skipped_pushdown_settings(diff, plan)):
+        logger.warning("%s", message)
     # As in a local run, a ConfigError from rule resolution or compiling wins
     # over a value no format fits and over repeated keys, and either of those
     # stops the run before any count or join executes. The formats come first:

@@ -16,8 +16,8 @@ from urllib.parse import urlsplit
 import polars as pl
 
 from veridelta import _matching, _reading
-from veridelta._pushdown import compile_pushdown, plan_pushdown
-from veridelta._resolution import quoted_list
+from veridelta._pushdown import compile_pushdown, plan_pushdown, skipped_pushdown_settings
+from veridelta._resolution import RuleNote, quoted_list, shadowed_rules
 from veridelta._warehouses import WarehousePair
 from veridelta.connectors import database as database_connectors
 from veridelta.connectors import duckdb as duckdb_connectors
@@ -231,6 +231,20 @@ def unknown_column_findings(
     ]
 
 
+def skipped_findings(notes: Iterable[RuleNote]) -> list[ConfigFinding]:
+    """Warn about each rule, or setting of a rule, that a run skips.
+
+    Such a rule only fails to forgive, so a run stays safe, but its author
+    expects it to apply.
+    """
+    return [warning_finding(message, path=path) for path, message in notes]
+
+
+def shadowed_rule_findings(diff: DiffConfig) -> list[ConfigFinding]:
+    """Warn about a rule that names a column another rule governs."""
+    return skipped_findings(shadowed_rules(diff.rules))
+
+
 def fuzzy_extra_findings(diff: DiffConfig) -> list[ConfigFinding]:
     """Report similarity rules a local run cannot score without the `fuzzy` extra."""
     if _matching.rapidfuzz_distance is not None:
@@ -250,11 +264,15 @@ def _check_pushdown_plan(
 ) -> list[ConfigFinding]:
     """Do what a warehouse run does before reading a row, and compile the rest.
 
-    Returns the warning for a rule's column name that neither table holds, if any.
+    Returns the warnings for a setting the probed types skip, and for a rule's
+    column name that neither table holds, if any.
     """
     plan = plan_pushdown(connector, source_table, target_table, diff)
     compile_pushdown(connector.compiler, (source_table, target_table), diff, plan)
-    return unknown_column_findings(diff, plan.source_schema, plan.target_schema)
+    return [
+        *skipped_findings(skipped_pushdown_settings(diff, plan)),
+        *unknown_column_findings(diff, plan.source_schema, plan.target_schema),
+    ]
 
 
 def pushdown_findings(diff: DiffConfig, pair: WarehousePair) -> list[ConfigFinding]:

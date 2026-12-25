@@ -108,6 +108,20 @@ warning: Neither side has a column named 'vv', so the rules that name it do noth
 
 `veridelta validate --schemas` warns about a rule that names a column neither side has. Without `--schemas`, it reads no columns, so it cannot tell. With `normalize_column_names`, write the names in lower case.
 
+```text
+warning: rules[0] sets absolute_tolerance on 'placed_at', which holds Date in the source and Date in the target, so the setting does nothing there. It loosens only a column whose source holds numbers, or one that cast_to turns into numbers.
+```
+
+`validate --schemas` also warns about a setting the column's types skip, where the rule names the column. A tolerance applies to numbers, and `case_insensitive`, `whitespace_mode`, `regex_replace`, and `value_map` to text. Remove the setting, or give the column the `cast_to` the warning names.
+
+```text
+warning: rules[2] names 'amount', which rules[0] governs, so its settings do nothing for that column. One rule governs each column: merge the two.
+```
+
+`validate` warns about a second rule for one column, with or without `--schemas`. The first rule that names the column governs it, so move the settings of the other into it.
+
+A run writes both warnings to its log, which `veridelta run --verbose` prints.
+
 ## Pushdown refuses a column of two types
 
 A comparison inside a database refuses a column whose two sides hold two types, unless both are numeric, since the database would convert one side by its own rules. Give the column a `cast_to`, or set `strict_types`; [Upgrading](../upgrading.md#0330) shows both. It refuses a decimal against a float too, unless the column has a tolerance; see [Differences from a local run](../pushdown.md#differences-from-a-local-run).
