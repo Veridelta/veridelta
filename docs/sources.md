@@ -392,6 +392,8 @@ Connecting downloads MotherDuck's DuckDB extension, so the machine needs network
 
 Column types come from DuckDB: `INTEGER` arrives as `Int32`, `DECIMAL(10, 2)` as `Decimal(10, 2)`, and `TIMESTAMPTZ` as a `Datetime` in UTC. The session reads time in UTC, so a timestamp with a time zone, or a date cast in a `query`, does not depend on the machine.
 
+DuckDB hands a `HUGEINT` or a `UHUGEINT` column to Polars as a decimal of 38 digits, so a value of 39 digits stops the read. A `UHUGEINT` of 2**127 or more wraps first: it arrives as the value less 2**128, and stops the read only where that has 39 digits too. So `340282366920938463463374607431768211455`, the largest `UHUGEINT`, is read as `-1`, and matches a `-1` on the other side. Cast such a column in a `query`, as in `CAST(total AS VARCHAR)`, to compare its digits as text.
+
 Polars has no type for `INTERVAL` or `UNION`, alone or inside a `STRUCT`, list, or map. A column holding one fails the read with its name. Cast it in a `query`, as in `CAST(span AS VARCHAR)`, or in a view when the source sets `pushdown`.
 
 ## Warehouses

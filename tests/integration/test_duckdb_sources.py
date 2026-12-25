@@ -878,6 +878,7 @@ class TestDuckDBPushdown:
             pytest.param(
                 f"{2**127}::UHUGEINT", f"{2**127 + 1}::UHUGEINT", 1.0, id="a-uhugeint-past-it"
             ),
+            pytest.param("11::UHUGEINT", "10::UHUGEINT", 1.0, id="a-uhugeint-below-zero"),
             pytest.param(
                 f"{10**38}::HUGEINT", f"{10**38 - 1}::DECIMAL(38, 0)", 1.0, id="beside-a-decimal"
             ),
@@ -898,6 +899,8 @@ class TestDuckDBPushdown:
         Polars wraps the same subtraction, so the first pair once passed any
         tolerance there. DuckDB stops the statement, and passes none of them.
         It converts a `HUGEINT` beside a decimal to one, which holds 38 digits.
+        It subtracts no unsigned integer below zero either, so two `UHUGEINT`
+        columns stop wherever the target holds the smaller value.
         """
         database = _duckdb(
             tmp_path / "warehouse.duckdb",
@@ -910,6 +913,63 @@ class TestDuckDBPushdown:
             DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
 
         assert str(stopped.value).startswith("DuckDB mismatch statement on ")
+
+    @pytest.mark.parametrize("tolerance", [0.0, 0.5])
+    @pytest.mark.parametrize(
+        ("legacy", "modern"),
+        [
+            pytest.param("HUGEINT", "UHUGEINT", id="hugeint-in-the-source"),
+            pytest.param("UHUGEINT", "HUGEINT", id="uhugeint-in-the-source"),
+        ],
+    )
+    def test_pushdown_compares_a_hugeint_beside_a_uhugeint_as_floats(
+        self, tmp_path: Path, legacy: str, modern: str, tolerance: float
+    ) -> None:
+        """Pin the documented difference: DuckDB compares the two 128-bit types as `DOUBLE`.
+
+        Two identifiers past 2**53 that differ by one are then one float, so
+        pushdown passes them, with or without a tolerance, and a local run
+        reports the row. The pushdown guide names the view that avoids it.
+        """
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            f"CREATE TABLE legacy AS SELECT 1 AS id, {2**53 + 1}::{legacy} AS account",
+            f"CREATE TABLE modern AS SELECT 1 AS id, {2**53}::{modern} AS account",
+        )
+        config = DiffConfig(primary_keys=["id"], default_absolute_tolerance=tolerance)
+
+        pushdown = DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+        local = DiffEngine.run_from_configs(config, *_sides(database, pushdown=False))
+
+        assert pushdown.summary.is_match is True
+        assert local.summary.column_mismatches == {"account": 1}
+
+    def test_a_local_read_wraps_a_uhugeint_past_a_hugeint(self, tmp_path: Path) -> None:
+        """Pin the documented limit: a `UHUGEINT` of 2**127 or more arrives less 2**128.
+
+        DuckDB hands the column to Polars as a decimal of 38 digits, so the
+        largest `UHUGEINT` is read as -1 and matches a -1 on the other side.
+        Read as text in a `query`, as the sources guide says, the two differ.
+        """
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            "CREATE TABLE legacy AS SELECT 1 AS id, (-1)::BIGINT AS total",
+            f"CREATE TABLE modern AS SELECT 1 AS id, {2**128 - 1}::UHUGEINT AS total",
+        )
+        config = DiffConfig(primary_keys=["id"])
+
+        local = DiffEngine.run_from_configs(config, *_sides(database, pushdown=False))
+
+        assert local.summary.is_match is True
+        as_text = [
+            DuckDBConfig(
+                database=database, query=f"SELECT id, CAST(total AS VARCHAR) AS total FROM {table}"
+            )
+            for table in ("legacy", "modern")
+        ]
+        assert DiffEngine.run_from_configs(config, *as_text).summary.column_mismatches == {
+            "total": 1
+        }
 
     def test_a_failed_statement_quotes_no_cell_and_no_sql(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
