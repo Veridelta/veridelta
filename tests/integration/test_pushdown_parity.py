@@ -1093,6 +1093,9 @@ class TestMixedTypesParity:
         with pytest.raises(ConfigError, match=r"'val' \(.* in the source, .* in the target\)"):
             run_pushdown(DiffConfig(primary_keys=["id"]), src, tgt)
 
+    @pytest.mark.only_on(
+        "duckdb", "motherduck", reason="Only DuckDB's harness stores a list column."
+    )
     def test_it_refuses_a_list_whose_values_hold_two_types(self) -> None:
         """Ensure a list of integers against a list of floats stops, where DuckDB compared it whole.
 
@@ -1107,6 +1110,9 @@ class TestMixedTypesParity:
         with pytest.raises(ConfigError, match=r"takes no cast_to.*pushdown: false"):
             run_pushdown(config, src, tgt)
 
+    @pytest.mark.only_on(
+        "duckdb", "motherduck", reason="Only DuckDB's harness stores a list column."
+    )
     def test_a_list_against_an_array_of_one_type_compares_by_value(self) -> None:
         """Ensure two sequences of one plain type reach one verdict on both paths."""
         src = pl.DataFrame({"id": [1, 2, 3], "val": [[1, 2], [3, 4], [5, 6]]})
