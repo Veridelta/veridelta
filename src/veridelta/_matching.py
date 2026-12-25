@@ -48,14 +48,27 @@ def _sample(dtype: pl.DataType) -> object:
     return _SAMPLES.get(dtype.base_type())
 
 
+def _same_shape(dtype: pl.DataType, target: pl.DataType) -> bool:
+    """Whether two types are both sequences, a list or an array each, or both structs."""
+    sequences = (pl.List, pl.Array)
+    if isinstance(dtype, sequences) and isinstance(target, sequences):
+        return True
+    return dtype.base_type() == target.base_type()
+
+
 def _converts(dtype: pl.DataType, target: pl.DataType) -> bool:
     """Whether Polars has a conversion from `dtype` to `target`, whatever the values.
 
     Polars refuses a pair it cannot convert, such as a time into a timestamp,
     only once a value reaches the cast, which in a run is mid-comparison. So
-    one value of `dtype` is converted here, before any row is read. A type
-    with no value to try, such as a list, is left for the run to find out.
+    one value of `dtype` is converted here, before any row is read. A list,
+    an array, or a struct converts only to its own shape, which the run then
+    tries: before 2.0, Polars refuses a list against text or a number even
+    in a cast that is not strict. A type with no value to try, such as an
+    object, is left for the run to find out.
     """
+    if dtype.is_nested() or target.is_nested():
+        return _same_shape(dtype, target)
     value = _sample(dtype)
     if value is None:
         return True
@@ -106,9 +119,16 @@ _WRITTEN_TIMESTAMPS: Final = ("%Y-%m-%dT%H:%M:%S%.9f", "%Y-%m-%d %H:%M:%S%.9f")
 """A timestamp as ISO 8601 text, with a `T` or a space between the date and the time, and
 every digit a Polars timestamp can hold."""
 
-_FRACTION_ZEROS: Final = r"\.0+$|(\.[0-9]*?[1-9])0+$"
+_WRITTEN_TIMES: Final = ("%H:%M:%S%.9f",)
+"""A time of day as ISO 8601 text, with every digit a Polars time can hold."""
+
+_FRACTION_ZEROS: Final = r"(:[0-9]{2})\.0+$|(:[0-9]{2}\.[0-9]*?[1-9])0+$"
 """The zeros that end a fraction of a second, and the point of a fraction that holds no other
-digit. The group keeps the digits before them."""
+digit. The fraction is the one that follows the seconds, so a second point, as in
+`10:30:00.5.0`, is no fraction. The groups keep the seconds and the digits before the zeros."""
+
+_KEPT_DIGITS: Final = "${1}${2}"
+"""What `_FRACTION_ZEROS` is replaced with: the group that matched."""
 
 
 def _unzoned(dtype: pl.DataType) -> bool:
@@ -116,40 +136,50 @@ def _unzoned(dtype: pl.DataType) -> bool:
     return isinstance(dtype, pl.Datetime) and dtype.time_zone is None
 
 
+def _written_forms(dtype: pl.DataType) -> tuple[str, ...]:
+    """Return the ISO 8601 forms text may write a type's values in, which is none for most types."""
+    if _unzoned(dtype):
+        return _WRITTEN_TIMESTAMPS
+    if isinstance(dtype, pl.Time):
+        return _WRITTEN_TIMES
+    return ()
+
+
 def written_match(
     src: pl.Expr, tgt: pl.Expr, dtype: pl.DataType, tgt_dtype: pl.DataType
 ) -> pl.Expr:
-    """Match text against a timestamp with no timezone, as the text that writes it.
+    """Match text against a timestamp with no timezone, or a time of day, as the text that writes it.
 
     Text matches a timestamp when it is the timestamp in ISO 8601 form,
     `2026-01-05T10:30:00` with an optional fraction of a second. Polars writes
     one to a CSV file that way, and with a space for the `T` when it casts one
-    to text, as pandas and a database do, so either separator counts. The
-    zeros that end a fraction say nothing, so `.5`, `.500`, and `.500000` are
-    one fraction. Any other spelling differs, as `0010` differs from the
-    integer `10`: a digit the timestamp does not hold, a month with no
-    padding, or a time with no seconds.
+    to text, as pandas and a database do, so either separator counts. Text
+    matches a time of day the same way, as `10:30:00` with an optional
+    fraction. The zeros that end a fraction say nothing, so `.5`, `.500`, and
+    `.500000` are one fraction. Any other spelling differs, as `0010` differs
+    from the integer `10`: a digit the timestamp does not hold, a month with
+    no padding, or a time with no seconds.
 
     The round trip of `soft_cast` matches no text at all, since Polars casts a
-    timestamp to text with a space and reads one from text with a `T`, so a
-    file once failed against its own CSV export. Text names no zone, so a
-    timestamp that carries one is left to `soft_cast`, where it matches
-    nothing.
+    timestamp to text with a space and reads one from text with a `T`, and
+    since 2.0 reads no time of day from text, so a file once failed against
+    its own CSV export. Text names no zone, so a timestamp that carries one
+    is left to `soft_cast`, where it matches nothing.
 
     Returns:
         pl.Expr: Whether each pair matches, which is never for any other pair
             of types.
     """
-    if isinstance(dtype, pl.String) and _unzoned(tgt_dtype):
+    if isinstance(dtype, pl.String) and (forms := _written_forms(tgt_dtype)):
         text, stamps = src, tgt
-    elif _unzoned(dtype) and isinstance(tgt_dtype, pl.String):
+    elif isinstance(tgt_dtype, pl.String) and (forms := _written_forms(dtype)):
         text, stamps = tgt, src
     else:
         return pl.lit(False)
-    text = text.str.replace(_FRACTION_ZEROS, "${1}")
+    text = text.str.replace(_FRACTION_ZEROS, _KEPT_DIGITS)
     return pl.any_horizontal(
-        text == stamps.dt.to_string(form).str.replace(_FRACTION_ZEROS, "${1}")
-        for form in _WRITTEN_TIMESTAMPS
+        text == stamps.dt.to_string(form).str.replace(_FRACTION_ZEROS, _KEPT_DIGITS)
+        for form in forms
     )
 
 

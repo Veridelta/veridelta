@@ -214,6 +214,9 @@ class TestLosslessSoftCasts:
             pytest.param("2026-01-05T10:30:00.1234567", id="a-digit-the-timestamp-does-not-hold"),
             pytest.param("2026-1-5T10:30:00.123456", id="no-padding"),
             pytest.param("2026-01-05T10:30:00.", id="a-point-and-no-fraction"),
+            pytest.param("2026-01-05T10:30:00.123456.0", id="a-second-fraction"),
+            pytest.param("2026-01-05T10:30:00.123456.000", id="a-second-fraction-of-zeros"),
+            pytest.param("2026-01-05T10:30.0:00.123456", id="a-fraction-of-the-minutes"),
             pytest.param("2026-01-05T10:30:01.123456", id="another-second"),
             pytest.param("2026-01-05T10:30", id="no-seconds"),
             pytest.param("yesterday", id="no-timestamp"),
@@ -224,6 +227,96 @@ class TestLosslessSoftCasts:
         stamps = pl.Series([datetime(2026, 1, 5, 10, 30, 0, 123456)])
 
         assert _both_ways(stamps, pl.Series([text])) == (1, 1)
+
+    @pytest.mark.parametrize("text", ["2026-01-05 10:30:00.0.0", "2026-01-05 10:30:00.5.0"])
+    def test_a_second_point_is_no_fraction_of_a_whole_second(self, text: str) -> None:
+        """Ensure `.0` after a fraction is not dropped as the zeros of the fraction are.
+
+        `10:30:00.5.0` once matched the timestamp `10:30:00.5`.
+        """
+        stamps = pl.Series([datetime(2026, 1, 5, 10, 30, 0, 500000 if ".5." in text else 0)])
+
+        assert _both_ways(stamps, pl.Series([text])) == (1, 1)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param(["10:30:00", "23:59:59.5", None], id="to-the-second"),
+            pytest.param(
+                ["10:30:00.000000000", "23:59:59.500000000", None], id="as-polars-writes-a-csv"
+            ),
+            pytest.param(["10:30:00.0", "23:59:59.50", None], id="with-a-fraction-of-any-width"),
+        ],
+    )
+    def test_text_matches_the_time_of_day_it_writes_out(self, text: list[str | None]) -> None:
+        """Ensure ISO 8601 text matches a stored time of day, whichever side holds the text.
+
+        Polars reads no time of day from text since 2.0, so a Parquet file
+        failed against its own CSV export on every row, and no rule helped.
+        """
+        times = pl.Series([time(10, 30), time(23, 59, 59, 500000), None])
+
+        assert _both_ways(times, pl.Series(text, dtype=pl.String)) == (0, 0)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param("10:30", id="no-seconds"),
+            pytest.param("10:30:00.5.0", id="a-second-fraction"),
+            pytest.param("10:30:01", id="another-second"),
+            pytest.param("10:30:00.5000000001", id="a-digit-the-time-does-not-hold"),
+            pytest.param("1970-01-01T10:30:00.5", id="a-timestamp"),
+            pytest.param("T10:30:00.5", id="a-t"),
+            pytest.param("half past ten", id="no-time"),
+        ],
+    )
+    def test_text_that_writes_a_time_of_day_another_way_differs(self, text: str) -> None:
+        """Ensure text that is not the time's own ISO 8601 form differs, in both directions."""
+        times = pl.Series([time(10, 30, 0, 500000)])
+
+        assert _both_ways(times, pl.Series([text])) == (1, 1)
+
+    @pytest.mark.parametrize(
+        ("nested", "other"),
+        [
+            pytest.param(pl.Series([[1, 2]]), pl.Series(["[1, 2]"]), id="list-against-text"),
+            pytest.param(pl.Series([[1, 2]]), pl.Series([1]), id="list-against-integer"),
+            pytest.param(
+                pl.Series([[1, 2]], dtype=pl.Array(pl.Int64, 2)),
+                pl.Series(["[1, 2]"]),
+                id="array-against-text",
+            ),
+            pytest.param(pl.Series([{"a": 1}]), pl.Series(["{1}"]), id="struct-against-text"),
+            pytest.param(pl.Series([[1, 2]]), pl.Series([{"a": 1}]), id="list-against-struct"),
+        ],
+    )
+    def test_a_list_or_a_struct_against_another_shape_differs_instead_of_failing(
+        self, nested: pl.Series, other: pl.Series
+    ) -> None:
+        """Ensure a nested value against a flat one reports its row, on every Polars.
+
+        Before 2.0, Polars refuses a list against text or a number even in a
+        cast that is not strict, so the run ended in an unexpected error.
+        """
+        assert _both_ways(nested, other) == (1, 1)
+
+    def test_a_list_still_matches_an_array_of_the_same_values(self) -> None:
+        """Ensure the two sequence types still convert, so equal values match."""
+        lists = pl.Series([[1, 2], [3, 4]])
+        arrays = pl.Series([[1, 2], [3, 5]], dtype=pl.Array(pl.Int64, 2))
+
+        assert _both_ways(lists, arrays) == (1, 1)
+
+    @pytest.mark.parametrize("text", ["20", "20.00", "2e1"])
+    def test_text_that_writes_a_float_another_way_differs(self, text: str) -> None:
+        """Ensure text matches a float only as the float writes itself: `20.0`, and not `20`.
+
+        The float read from `20` is written `20.0`, which is other text, as
+        `0010` is other text than the integer `10`. A CSV file is spared this
+        against a column of text, where its own column is read as text.
+        """
+        assert _both_ways(pl.Series([20.0]), pl.Series(["20.0"])) == (0, 0)
+        assert _both_ways(pl.Series([20.0]), pl.Series([text])) == (1, 1)
 
     def test_text_never_matches_a_timestamp_with_a_zone(self) -> None:
         """Ensure text, which names no zone, is not read in the zone the other side carries."""

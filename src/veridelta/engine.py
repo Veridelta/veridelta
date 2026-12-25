@@ -1142,8 +1142,8 @@ class DiffEngine:
         other pair through a soft cast: the target converts to the source's
         type, and a value counts only when it converts back to itself, so no
         conversion hides a difference. Text also matches a timestamp with no
-        zone as the text that writes it, which `written_match` defines, and
-        bytes as its own bytes.
+        zone, or a time of day, as the text that writes it, which
+        `written_match` defines, and bytes as its own bytes.
 
         Raises:
             ConfigError: If one side's timestamps carry a timezone and the other
@@ -1169,7 +1169,9 @@ class DiffEngine:
                 fixed = bytes_match(src, tgt, dtype, tgt_dtype) if similar is None else None
                 cast = soft_cast(tgt, tgt_dtype, dtype)
                 if fixed is not None or cast is None:
-                    return null_equality(pl.lit(False) if fixed is None else fixed, src, tgt, rule)
+                    # With no conversion, only text that writes the other side's value matches.
+                    written = written_match(src, tgt, dtype, tgt_dtype)
+                    return null_equality(written if fixed is None else fixed, src, tgt, rule)
                 compared, lossless = cast
                 compared_dtype = dtype
 
