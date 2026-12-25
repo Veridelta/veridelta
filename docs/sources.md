@@ -101,7 +101,7 @@ A decimal is a number when the float it parses to is written back with the same 
 
 Deciding the types reads the file once before the comparison, which then scans it with every type named. A run takes about a third longer than under Polars' own inference from 100 rows. Measured on pairs of files, each as the median of three runs: 2.2 s became 2.6 s on 1,000,000 rows of 8 mixed columns, 2.2 s became 2.7 s on 1,000,000 rows of 7 amounts written with two decimals, and 3.1 s became 4.1 s on 50,000 rows of 400 whole-number columns.
 
-`run --verbose` logs each column whose values all read as numbers and that was read as text, and each column read as text because the other side holds text there. A numeric rule setting, such as `absolute_tolerance`, has no effect on a text column. Give such a column a type with [`cast_to`](rules.md#casts) in a rule, or with `schema_overrides` in the file's options, when the lost text does not matter.
+`run --verbose` logs each column whose values all read as numbers and that was read as text, and each column read as text because the other side holds text there. A numeric rule setting, such as `absolute_tolerance`, has no effect on a text column. A run and `validate --schemas` warn about a tolerance there, and the warning says why each CSV file reads the column as text. Give such a column a type with [`cast_to`](rules.md#casts) in a rule, or with `schema_overrides` in the file's options, when the lost text does not matter.
 
 ### How JSON, JSON Lines, and Excel types are read
 

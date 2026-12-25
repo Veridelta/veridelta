@@ -9,9 +9,10 @@ public names, the file loaders from `_reading.py` among them.
 """
 
 import logging
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Final
 
@@ -59,6 +60,7 @@ from veridelta._reading import (
     LoaderFactory,
     NDJSONLoader,
     ParquetLoader,
+    csv_text_reason,
     describe_sides,
     schema_frame,
     settle_csv_types,
@@ -280,13 +282,18 @@ class DiffEngine:
         # The columns alignment leaves out, which the summary names.
         self._scope = ColumnScope([], [], [])
         self._skipped_settings: list[RuleNote] = []
+        # Why a file reader made a column text, set by the entry points that load a
+        # `SourceRef`, for the warning about a tolerance the text skips.
+        self._why_text: Callable[[str], str] | None = None
 
     @classmethod
     def _on_sources(cls, diff: DiffConfig, source: SourceRef, target: SourceRef) -> "DiffEngine":
         """Load both sides and build an engine whose errors name them."""
         frames = LoaderFactory.load(source), LoaderFactory.load(target)
-        engine = cls(diff, *settle_csv_types(diff, source, target, frames))
+        settled = settle_csv_types(diff, source, target, frames)
+        engine = cls(diff, *settled)
         engine._sides = describe_sides(source, target)
+        engine._why_text = partial(csv_text_reason, diff, (source, target), settled)
         return engine
 
     @classmethod
@@ -570,6 +577,9 @@ class DiffEngine:
             return [error_finding(f"Could not read the schemas: {message}")]
         engine = cls(diff, source_frame, target_frame)
         engine._sides = describe_sides(source, target)
+        engine._why_text = partial(
+            csv_text_reason, diff, (source, target), (source_frame, target_frame)
+        )
         try:
             engine._plan()
         except ConfigError as exc:
@@ -1289,6 +1299,7 @@ class DiffEngine:
                 for column, dtype in source.items()
                 if column in target
             ),
+            why_text=self._why_text,
         )
         self._counted_columns = self._keep_original_values()
         self._normalize_sides()

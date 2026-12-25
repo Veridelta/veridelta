@@ -140,7 +140,7 @@ rules:
 
 ## A numeric column holds text on some rows
 
-A CSV column of numbers with one `N/A` far down the file is read as text, whole. Each value is then compared as text, and a tolerance on the column has no effect.
+A CSV column of numbers with one `N/A` far down the file is read as text, whole. Each value is then compared as text, and a tolerance on the column has no effect. `veridelta run` and `validate --schemas` warn about such a tolerance, and the warning says why the file reads the column as text: a value that is no number, or one that would lose a leading zero, a plus sign, or digits as a number.
 
 Declare the text that stands for a missing value, and the column is a number again:
 

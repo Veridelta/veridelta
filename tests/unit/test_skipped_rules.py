@@ -375,3 +375,190 @@ class TestWhereTheWarningsShow:
             engine.run()
 
         assert caplog.messages == []
+
+
+_KEPT = (
+    "every value in it reads as a number, and one would lose a leading zero, a plus sign, or "
+    "digits as a number"
+)
+_NO_NUMBER = "it holds a value that is no number, or no value at all"
+_OTHER_SIDE = (
+    "the other csv file holds text in that column, and two CSV files read a column as text on "
+    "both sides where either holds text"
+)
+_AS_NUMBERS = (
+    " To compare the column as numbers, name its type in the options of each csv file named "
+    "here, as schema_overrides does with Float64. A value that is no number then stops the "
+    "run, unless the reader option null_values names it."
+)
+
+
+def _tolerance_note(column: str, source: str, target: str) -> str:
+    """Return the warning about a tolerance on a column of the two types, before any reason."""
+    return (
+        f"rules[0] sets absolute_tolerance on '{column}', which holds {source} in the source "
+        f"and {target} in the target, so the setting does nothing there. It loosens only a "
+        "column whose source holds numbers, or one that cast_to turns into numbers."
+    )
+
+
+class TestATextColumnOfACsvFile:
+    """Validate that a tolerance on a CSV column read as text says why the column is text.
+
+    The file shows numbers there, so its author expects the tolerance to
+    apply, and the types alone do not say what made the column text.
+    """
+
+    @staticmethod
+    def _pair(folder: Path, source: str, target: str) -> tuple[SourceConfig, SourceConfig]:
+        (folder / "legacy.csv").write_text(source, encoding="utf-8")
+        (folder / "modern.csv").write_text(target, encoding="utf-8")
+        return (
+            SourceConfig(path=str(folder / "legacy.csv")),
+            SourceConfig(path=str(folder / "modern.csv")),
+        )
+
+    @staticmethod
+    def _config(**settings: Any) -> DiffConfig:
+        rules = [DiffRule(column_names=["amount"], absolute_tolerance=0.05)]
+        return DiffConfig(primary_keys=["id"], rules=rules, **settings)
+
+    @pytest.mark.parametrize(
+        ("odd", "reason"),
+        [
+            pytest.param("010.50", _KEPT, id="leading-zero"),
+            pytest.param("+10.50", _KEPT, id="plus-sign"),
+            pytest.param("N/A", _NO_NUMBER, id="one-odd-value"),
+        ],
+    )
+    @pytest.mark.parametrize("odd_side", ["source", "target"])
+    def test_validate_with_schemas_says_why_each_side_is_text(
+        self, tmp_path: Path, odd: str, reason: str, odd_side: str
+    ) -> None:
+        """Ensure the warning names what made the column text in each file, and what to set."""
+        plain = "id,amount\n1,10.51\n2,3.10\n"
+        held = f"id,amount\n1,{odd}\n2,3.10\n"
+        sides = self._pair(tmp_path, *((held, plain) if odd_side == "source" else (plain, held)))
+        other = "target" if odd_side == "source" else "source"
+        reasons = {odd_side: reason, other: _OTHER_SIDE}
+
+        findings = DiffEngine.check_configs(self._config(), *sides, schemas=True)
+
+        assert [(finding.severity, finding.message) for finding in findings] == [
+            (
+                "warning",
+                _tolerance_note("amount", "String", "String")
+                + f" The source's csv file reads 'amount' as text because {reasons['source']}."
+                + f" The target's csv file reads 'amount' as text because {reasons['target']}."
+                + _AS_NUMBERS,
+            )
+        ]
+
+    def test_a_run_says_why_too(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        """Ensure a run, where the tolerance is skipped, logs the same warning."""
+        sides = self._pair(tmp_path, "id,amount\n1,010.50\n", "id,amount\n1,010.51\n")
+
+        with caplog.at_level(logging.WARNING, logger="veridelta.engine"):
+            result = DiffEngine.run_from_configs(self._config(), *sides)
+
+        assert result.summary.changed_count == 1
+        assert caplog.messages == [
+            _tolerance_note("amount", "String", "String")
+            + f" The source's csv file reads 'amount' as text because {_KEPT}."
+            + f" The target's csv file reads 'amount' as text because {_KEPT}."
+            + _AS_NUMBERS
+        ]
+
+    def test_a_side_that_is_no_csv_file_adds_no_reason(self, tmp_path: Path) -> None:
+        """Ensure a CSV file against a Parquet file explains the CSV side alone."""
+        (tmp_path / "legacy.csv").write_text("id,amount\n1,010.50\n", encoding="utf-8")
+        pl.DataFrame({"id": [1], "amount": [10.5]}).write_parquet(tmp_path / "modern.parquet")
+
+        findings = DiffEngine.check_configs(
+            self._config(),
+            SourceConfig(path=str(tmp_path / "legacy.csv")),
+            SourceConfig(path=str(tmp_path / "modern.parquet")),
+            schemas=True,
+        )
+
+        assert [finding.message for finding in findings] == [
+            _tolerance_note("amount", "String", "Float64")
+            + f" The source's csv file reads 'amount' as text because {_KEPT}."
+            + _AS_NUMBERS
+        ]
+
+    def test_a_type_the_options_gave_adds_no_reason(self, tmp_path: Path) -> None:
+        """Ensure text that `schema_overrides` asked for is not explained to its author."""
+        source, target = self._pair(tmp_path, "id,amount\n1,10.50\n", "id,amount\n1,10.51\n")
+        as_text = {"options": {"schema_overrides": {"amount": "String"}}}
+
+        findings = DiffEngine.check_configs(
+            self._config(),
+            source.model_copy(update=as_text),
+            target.model_copy(update=as_text),
+            schemas=True,
+        )
+
+        assert [finding.message for finding in findings] == [
+            _tolerance_note("amount", "String", "String")
+        ]
+
+    def test_a_renamed_column_is_explained_under_the_name_its_file_gives_it(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure the reason follows a `rename_to` and a normalized header to the stored name."""
+        sides = self._pair(tmp_path, "id,Amt\n1,010.50\n", "id,AMOUNT \n1,10.51\n")
+        rules = [DiffRule(column_names=["amt"], rename_to="amount", absolute_tolerance=0.05)]
+        config = DiffConfig(primary_keys=["id"], rules=rules, normalize_column_names=True)
+
+        findings = DiffEngine.check_configs(config, *sides, schemas=True)
+
+        assert [finding.message for finding in findings] == [
+            _tolerance_note("amount", "String", "String")
+            + f" The source's csv file reads 'Amt' as text because {_KEPT}."
+            + f" The target's csv file reads 'AMOUNT ' as text because {_OTHER_SIDE}."
+            + _AS_NUMBERS
+        ]
+
+    def test_only_a_tolerance_on_text_asks_why(self) -> None:
+        """Ensure the reason ends a tolerance's note alone, and is asked for once a column."""
+        asked: list[str] = []
+
+        def why(column: str) -> str:
+            asked.append(column)
+            return " Because."
+
+        config = DiffConfig.model_validate(
+            {
+                "primary_keys": ["id"],
+                "rules": [
+                    {
+                        "column_names": ["x"],
+                        "absolute_tolerance": 1,
+                        "relative_tolerance": 0.1,
+                        "value_map": {"a": "b"},
+                    },
+                    {"column_names": ["day"], "absolute_tolerance": 1},
+                    {"column_names": ["n"], "case_insensitive": True},
+                ],
+            }
+        )
+        columns = [
+            ("x", pl.Float64(), pl.String()),
+            ("day", pl.Date(), pl.Date()),
+            ("n", pl.Int64(), pl.Int64()),
+        ]
+
+        notes = skipped_settings(config, columns, why_text=why)
+
+        assert asked == []
+        assert [message.endswith(" Because.") for _, message in notes] == [False, False, False]
+        text = [("x", pl.String(), pl.Float64()), *columns[1:]]
+        notes = skipped_settings(config, text, why_text=why)
+        assert asked == ["x"]
+        assert [(path[-1], message.endswith(" Because.")) for path, message in notes] == [
+            ("absolute_tolerance", True),
+            ("relative_tolerance", True),
+            ("absolute_tolerance", False),
+            ("case_insensitive", False),
+        ]

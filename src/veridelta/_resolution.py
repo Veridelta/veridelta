@@ -9,7 +9,7 @@ this module sits below the other private modules and imports none of them.
 
 import re
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Final, NamedTuple, TypedDict, TypeGuard
 
 import polars as pl
@@ -286,10 +286,15 @@ _LOOSENS_NUMBERS: Final = (
 _SCORES_TEXT: Final = (
     "It scores only a column whose source holds text, or one that cast_to turns into text."
 )
+_TOLERANCES: Final = frozenset({"absolute_tolerance", "relative_tolerance"})
+"""The settings that loosen numbers, which a file's author sets on a column of amounts."""
 
 
 def skipped_settings(
-    diff: DiffConfig, columns: Iterable[tuple[str, pl.DataType, pl.DataType]]
+    diff: DiffConfig,
+    columns: Iterable[tuple[str, pl.DataType, pl.DataType]],
+    *,
+    why_text: Callable[[str], str] | None = None,
 ) -> list[RuleNote]:
     """Describe each setting that a rule writes for a column whose types skip it.
 
@@ -297,6 +302,11 @@ def skipped_settings(
     type the source stores and the type the target stores. Only a rule that
     names the column is read: a pattern, like a global default, is written for
     columns of several types.
+
+    A tolerance on a column that a file reader made text is the case its
+    author least expects, since the file holds numbers there. So `why_text`,
+    when the caller knows how each side was read, is asked why the column is
+    text, and its answer ends the note.
     """
     notes: list[RuleNote] = []
     for column, source, target in columns:
@@ -342,14 +352,18 @@ def skipped_settings(
                 _SCORES_TEXT,
             ),
         }
+        found = [setting for setting, (is_skipped, _) in skipped.items() if is_skipped]
+        explained = ""
+        if why_text is not None and text and _TOLERANCES.intersection(found):
+            explained = why_text(column)
         notes.extend(
             (
                 ("rules", index, setting),
                 f"rules[{index}] sets {setting} on '{column}', which holds {source} in the "
-                f"source and {target} in the target, so the setting does nothing there. {reason}",
+                f"source and {target} in the target, so the setting does nothing there. "
+                f"{skipped[setting][1]}{explained if setting in _TOLERANCES else ''}",
             )
-            for setting, (is_skipped, reason) in skipped.items()
-            if is_skipped
+            for setting in found
         )
     return notes
 

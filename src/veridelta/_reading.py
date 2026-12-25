@@ -441,6 +441,41 @@ class CSVLoader(BaseLoader):
             _read_through(config, frame)
         return frame
 
+    def why_text(self, config: SourceConfig, column: str) -> str:
+        """Say why the loader's rule read one column of a CSV file as text.
+
+        The column's values are typed once more, alone, so this reads the
+        file again. A warning about a setting the text skips calls it.
+
+        Args:
+            config (SourceConfig): The file side, as `load` took it.
+            column (str): A column `load` read as text, by the name the file gives it.
+
+        Returns:
+            str: The reason, as the end of a sentence, which names no value.
+        """
+        options = _reader_options(config)
+        source = _csv_source(config, options)
+        plain = {name: value for name, value in options.items() if name not in _CSV_TYPING}
+        text = pl.scan_csv(source, **plain, infer_schema=False)
+        length = options.get("infer_schema_length")
+        decided = column_types(
+            text if length is None else text.head(length),
+            [column],
+            comma=bool(options.get("decimal_comma")),
+        )
+        if column in decided.kept_as_text:
+            return (
+                "every value in it reads as a number, and one would lose a leading zero, a "
+                "plus sign, or digits as a number"
+            )
+        if decided.types[column] != pl.String:
+            return (
+                "the other csv file holds text in that column, and two CSV files read a column "
+                "as text on both sides where either holds text"
+            )
+        return "it holds a value that is no number, or no value at all"
+
     def with_text(
         self, config: SourceConfig, frame: pl.LazyFrame, columns: Collection[str]
     ) -> pl.LazyFrame:
@@ -1270,6 +1305,51 @@ def settle_csv_types(
         )
         settled.append(CSVLoader().with_text(side.config, side.frame, columns))
     return settled[0], settled[1]
+
+
+def csv_text_reason(
+    diff: DiffConfig,
+    sources: tuple[SourceRef, SourceRef],
+    frames: tuple[pl.LazyFrame, pl.LazyFrame],
+    column: str,
+) -> str:
+    """Say why a CSV side reads a compared column as text, and how to read it as numbers.
+
+    A tolerance set on such a column does nothing, and the file shows
+    numbers there, so the warning about the tolerance ends with this. A side
+    that is no CSV file, or whose options gave the column its type, adds
+    nothing: its type is the file's or the user's own.
+
+    Args:
+        diff (DiffConfig): The comparison's settings, for how names pair.
+        sources (tuple[SourceRef, SourceRef]): The source side and the target side.
+        frames (tuple[pl.LazyFrame, pl.LazyFrame]): What `settle_csv_types`
+            returned for them, or frames with those schemas.
+        column (str): The column, under the name the comparison pairs it by.
+
+    Returns:
+        str: Sentences that follow a warning, each opening with a space, or
+            no text when no CSV side's own rule made the column text.
+    """
+    reasons: list[str] = []
+    for label, config, frame in zip(("source", "target"), sources, frames, strict=True):
+        if not (isinstance(config, SourceConfig) and config.format == "csv"):
+            continue
+        side = _csv_side(diff, config, frame, renames=label == "source")
+        stored = side.stored.get(column)
+        if stored is None or stored not in side.by_rule or side.schema[stored] != pl.String:
+            continue
+        reasons.append(
+            f" The {label}'s csv file reads '{stored}' as text because "
+            f"{CSVLoader().why_text(config, stored)}."
+        )
+    if not reasons:
+        return ""
+    return "".join(reasons) + (
+        " To compare the column as numbers, name its type in the options of each csv file "
+        "named here, as schema_overrides does with Float64. A value that is no number then "
+        "stops the run, unless the reader option null_values names it."
+    )
 
 
 def schema_frame(config: SourceRef) -> pl.LazyFrame:
