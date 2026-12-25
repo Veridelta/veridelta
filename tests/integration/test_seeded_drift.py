@@ -12,7 +12,7 @@ rule meant to forgive it, where it must not be.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 import polars as pl
 import pytest
@@ -35,10 +35,12 @@ from tests.integration.seeded_drift import (
     sentinel,
 )
 from veridelta.cli import EXIT_ERROR, EXIT_MATCH, EXIT_MISMATCH, build_parser, run
+from veridelta.engine import DiffEngine
 from veridelta.exceptions import ConfigError, DataIntegrityError
-from veridelta.models import DiffConfig, DiffRule
+from veridelta.models import DiffConfig, DiffRule, SourceConfig, SourceType
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
@@ -279,6 +281,114 @@ def test_pushdown_reports_exactly_the_seeded_drift(case: Case) -> None:
     result, statements = run_pushdown(case.config, pair.source, pair.target)
 
     assert grade(pair.ledger, result, every_row=False) == [], "\n".join(statements)
+
+
+_WRITERS: dict[str, Callable[[pl.DataFrame, Path], object]] = {
+    "csv": lambda frame, path: frame.write_csv(path),
+    "parquet": lambda frame, path: frame.write_parquet(path),
+    "json": lambda frame, path: frame.write_json(path),
+    "ndjson": lambda frame, path: frame.write_ndjson(path),
+    "arrow": lambda frame, path: frame.write_ipc(path),
+    "avro": lambda frame, path: frame.write_avro(path),
+    "excel": lambda frame, path: frame.write_excel(path),
+}
+"""How Polars writes a frame in each format a file side reads."""
+
+_SUFFIXES = {"excel": "xlsx"}
+"""The suffix of a format whose files are not named after it."""
+
+_TEXT_FORMATS = frozenset({"csv", "json", "ndjson"})
+"""The formats that write a timestamp as text, so the side declares the column's type."""
+
+
+def _file_side(frame: pl.DataFrame, kind: SourceType, path: Path) -> SourceConfig:
+    """Write a frame in a format and return the side that reads it back.
+
+    A text format holds no type for a timestamp, so the side names it under
+    `schema_overrides`, as a configuration file would.
+    """
+    _WRITERS[kind](frame, path)
+    stamps = [name for name, dtype in frame.schema.items() if dtype == pl.Datetime]
+    if kind in _TEXT_FORMATS and stamps:
+        return SourceConfig(
+            path=str(path), options={"schema_overrides": dict.fromkeys(stamps, "Datetime")}
+        )
+    return SourceConfig(path=str(path))
+
+
+def test_every_format_a_file_side_reads_has_a_writer_here() -> None:
+    """Ensure a format added to the loaders joins the cases below."""
+    assert set(_WRITERS) == set(get_args(SourceType))
+
+
+@pytest.mark.only_on("duckdb", reason="A file is read by the local engine, on any backend.")
+@pytest.mark.parametrize("kind", sorted(get_args(SourceType)))
+@pytest.mark.parametrize("case", CASES, ids=_case_id)
+def test_a_run_of_two_files_reports_exactly_the_seeded_drift(
+    tmp_path: Path, case: Case, kind: SourceType
+) -> None:
+    """Ensure each file loader hands the engine what the file holds, so no seed is lost.
+
+    A loader that drops a field, reads a value as empty, or types a column
+    from its first rows alone would pass the cases that go through frames.
+    """
+    if kind == "excel":
+        pytest.importorskip("fastexcel")
+        pytest.importorskip("xlsxwriter")
+    pair = case.build()
+    suffix = _SUFFIXES.get(kind, kind)
+    source = _file_side(pair.source, kind, tmp_path / f"source.{suffix}")
+    target = _file_side(pair.target, kind, tmp_path / f"target.{suffix}")
+
+    result = DiffEngine.run_from_configs(case.config, source, target)
+
+    assert grade(pair.ledger, result, every_row=True) == []
+
+
+@pytest.mark.only_on("duckdb", reason="A file is read by the local engine, on any backend.")
+@pytest.mark.parametrize("kind", sorted(get_args(SourceType)))
+def test_drift_past_the_rows_a_reader_infers_from_is_reported(
+    tmp_path: Path, kind: SourceType
+) -> None:
+    """Ensure drift seeded only past row 200 of 300 is reported from each format.
+
+    Polars reads a text format's types and fields from its first 100 rows
+    unless told otherwise. The seeds are the three ways that hid drift: a
+    code that lost its leading zeros, a field that first holds a value late,
+    and a number that became text.
+    """
+    if kind == "excel":
+        pytest.importorskip("fastexcel")
+        pytest.importorskip("xlsxwriter")
+    rows = 300
+    clean = pl.DataFrame(
+        {
+            "id": list(range(rows)),
+            "code": [str(1000 + row) for row in range(rows)],
+            "late": [None if row < 200 else "A" for row in range(rows)],
+            "quantity": [str(row % 50) for row in range(rows)],
+        },
+        schema={"id": pl.Int64, "code": pl.String, "late": pl.String, "quantity": pl.String},
+    )
+    source = clean.with_columns(
+        pl.when(pl.col("id") == 250).then(pl.lit("001250")).otherwise("code").alias("code")
+    )
+    target = clean.with_columns(
+        pl.when(pl.col("id") == 220).then(pl.lit("B")).otherwise("late").alias("late"),
+        pl.when(pl.col("id") == 260).then(pl.lit("N/A")).otherwise("quantity").alias("quantity"),
+    )
+    suffix = _SUFFIXES.get(kind, kind)
+
+    result = DiffEngine.run_from_configs(
+        _config(),
+        _file_side(source, kind, tmp_path / f"source.{suffix}"),
+        _file_side(target, kind, tmp_path / f"target.{suffix}"),
+    )
+
+    summary = result.summary
+    assert (summary.added_count, summary.removed_count) == (0, 0)
+    assert summary.column_mismatches == {"code": 1, "late": 1, "quantity": 1}
+    assert sorted(result.changed["id"].to_list()) == [220, 250, 260]
 
 
 class TestRefusals:
