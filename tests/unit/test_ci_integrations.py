@@ -1502,6 +1502,28 @@ class TestCIWorkflow:
             "Execute Core Tests on the Floors"
         )
 
+    def test_the_floor_job_runs_the_oldest_fastexcel_the_package_allows(self) -> None:
+        """Ensure the suite runs on the fastexcel floor too, so an Excel read holds on it.
+
+        The Excel loader passes fastexcel options that an older release
+        lacks, and the lock pins the newest. So the floor job installs the
+        oldest fastexcel the `excel` extra allows before the suite runs.
+        """
+        job = _workflow(_CI)["jobs"]["test-floor"]
+        with (_ROOT / "pyproject.toml").open("rb") as file:
+            [fastexcel] = tomllib.load(file)["project"]["optional-dependencies"]["excel"]
+        floor = re.fullmatch(r"fastexcel>=([\d.]+)", fastexcel)
+        steps = {step["name"]: step for step in job["steps"]}
+        step_names = [step["name"] for step in job["steps"]]
+
+        assert floor is not None, fastexcel
+        assert (
+            steps["Install the fastexcel Floor"]["run"] == f'uv pip install "fastexcel=={floor[1]}"'
+        )
+        assert step_names.index("Install the fastexcel Floor") < step_names.index(
+            "Execute Core Tests on the Floors"
+        )
+
     def test_the_duckdb_extra_stays_below_2_until_motherduck_supports_it(self) -> None:
         """Ensure a fresh install can reach MotherDuck, whose extension refuses DuckDB 2.0.
 

@@ -232,6 +232,12 @@ jobs:
       - name: Install the DuckDB Floor
         run: uv pip install "duckdb==1.5.0"
 
+      # The Excel reader gives each cell a type through fastexcel, and reads a
+      # sheet once more as text, with options the floor of the `excel` extra
+      # was raised for. So the suite runs on the oldest fastexcel as well.
+      - name: Install the fastexcel Floor
+        run: uv pip install "fastexcel==0.12.0"
+
       - name: Execute Core Tests on the Floors
         run: uv run --no-sync pytest tests/unit tests/integration --no-cov
 
