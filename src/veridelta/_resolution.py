@@ -338,15 +338,24 @@ def named_rule(rules: Sequence[DiffRule], column: str) -> tuple[int, DiffRule] |
     return None
 
 
-def match_rule(rules: Sequence[DiffRule], column: str) -> DiffRule | None:
-    """Resolve the single rule governing a column, exact names before patterns."""
+def _governing_rule(rules: Sequence[DiffRule], column: str) -> tuple[int, DiffRule] | None:
+    """Resolve the single rule governing a column, with its place in the list.
+
+    A rule that names the column comes before one whose pattern matches it.
+    """
     named = named_rule(rules, column)
     if named is not None:
-        return named[1]
-    for rule in rules:
+        return named
+    for index, rule in enumerate(rules):
         if rule.pattern and re.match(rule.pattern, column):
-            return rule
+            return index, rule
     return None
+
+
+def match_rule(rules: Sequence[DiffRule], column: str) -> DiffRule | None:
+    """Resolve the single rule governing a column, exact names before patterns."""
+    governing = _governing_rule(rules, column)
+    return None if governing is None else governing[1]
 
 
 RuleNote = tuple[tuple[str | int, ...], str]
@@ -405,7 +414,8 @@ def skipped_settings(
     Each column comes under the name both sides share once renamed, with the
     type the source stores and the type the target stores. Only a rule that
     names the column is read: a pattern, like a global default, is written for
-    columns of several types.
+    columns of several types. The note of `why_dates` is the exception, since
+    it speaks of one column's dates and not of a setting that does nothing.
 
     A tolerance on a column that a file reader made text is the case its
     author least expects, since the file holds numbers there. So `why_text`,
@@ -415,14 +425,16 @@ def skipped_settings(
     A `datetime_format` reads text alone, so beside a side that a file reader
     made dates it reads the other side only. So `why_dates`, when the caller
     knows how each side was read, is asked which side the reader's
-    `try_parse_dates` read, and its answer makes a note of its own.
+    `try_parse_dates` read, and its answer makes a note of its own. A rule
+    whose pattern matches the column gets that note too.
     """
     notes: list[RuleNote] = []
     for column, source, target in columns:
-        named = named_rule(diff.rules, column)
-        if named is None or named[1].ignore:
+        governing = _governing_rule(diff.rules, column)
+        if governing is None or governing[1].ignore:
             continue
-        index, rule = named
+        index, rule = governing
+        named = named_rule(diff.rules, column) is not None
         text = isinstance(source, pl.String) or isinstance(target, pl.String)
         # As `_build_match_expr` does, a tolerance and a similarity limit read the
         # type the source holds after normalization.
@@ -461,7 +473,7 @@ def skipped_settings(
                 _SCORES_TEXT,
             ),
         }
-        found = [setting for setting, (is_skipped, _) in skipped.items() if is_skipped]
+        found = [setting for setting, (is_skipped, _) in skipped.items() if is_skipped and named]
         explained = ""
         if why_text is not None and text and _TOLERANCES.intersection(found):
             explained = why_text(column)

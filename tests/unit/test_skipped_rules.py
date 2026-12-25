@@ -608,3 +608,34 @@ class TestATextColumnOfACsvFile:
                 "Date in the target, so the setting does nothing there. It parses text alone.",
             ),
         ]
+
+    def test_a_pattern_is_asked_which_side_read_dates_and_about_nothing_else(self) -> None:
+        """Ensure a rule with a pattern gets the note on dates a reader read, and no other.
+
+        That note speaks of one column's dates. Every other note names a
+        setting that does nothing on the column's types, and a pattern is
+        written for columns of several types, so it draws none of them.
+        """
+        config = DiffConfig.model_validate(
+            {
+                "primary_keys": ["id"],
+                "rules": [
+                    {"column_names": ["other"], "ignore": True},
+                    {"pattern": ".+_on$", "datetime_format": "%m/%d/%Y", "absolute_tolerance": 1},
+                ],
+            }
+        )
+        columns = [
+            ("paid_on", pl.Date(), pl.String()),
+            ("sent_on", pl.Date(), pl.Date()),
+            ("other", pl.Date(), pl.String()),
+        ]
+
+        assert skipped_settings(config, columns) == []
+        assert skipped_settings(config, columns, why_dates=lambda column: f"Read {column}.") == [
+            (
+                ("rules", 1, "datetime_format"),
+                "rules[1] sets datetime_format on 'paid_on', which holds Date in the source and "
+                "String in the target, so the format reads the target alone. Read paid_on.",
+            )
+        ]

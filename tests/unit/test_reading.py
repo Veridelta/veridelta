@@ -1064,8 +1064,19 @@ class TestCsvTypesInAComparison:
         )
 
     @pytest.mark.parametrize("dates_are", ["source", "target"])
+    @pytest.mark.parametrize(
+        "governs",
+        [
+            pytest.param({"column_names": ["day"]}, id="rule-that-names-the-column"),
+            pytest.param({"pattern": "^da"}, id="rule-with-a-pattern"),
+        ],
+    )
     def test_a_format_on_dates_the_option_read_is_warned_to_read_one_side_alone(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, dates_are: str
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        dates_are: str,
+        governs: dict[str, Any],
     ) -> None:
         """Ensure a run and `validate` say that a format skips the file `try_parse_dates` read.
 
@@ -1073,13 +1084,14 @@ class TestCsvTypesInAComparison:
         month first reads the same cells of the other file as other dates, so
         every row differs. The verdict stays. The test follows the warning:
         named as text in the file's options, the column takes the format on
-        both sides and matches.
+        both sides and matches. A rule whose pattern matches the column is
+        warned as one that names it.
         """
         rows = "id,day\n1,01/02/2026\n2,03/04/2026\n"
         read = _csv(tmp_path, rows, "read.csv")
         text = SourceConfig(path=_csv(tmp_path, rows, "text.csv"))
         config = DiffConfig(
-            primary_keys=["id"], rules=[DiffRule(column_names=["day"], datetime_format="%m/%d/%Y")]
+            primary_keys=["id"], rules=[DiffRule(datetime_format="%m/%d/%Y", **governs)]
         )
         other = "target" if dates_are == "source" else "source"
         types = ("Date", "String") if dates_are == "source" else ("String", "Date")
@@ -1109,6 +1121,34 @@ class TestCsvTypesInAComparison:
         assert DiffEngine.run_from_configs(config, *advised).summary.is_match is True
         assert caplog.messages == []
         assert DiffEngine.check_configs(config, *advised, schemas=True) == []
+
+    @pytest.mark.parametrize("dates_are", ["source", "target"])
+    def test_a_format_beside_dates_the_options_name_draws_no_such_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, dates_are: str
+    ) -> None:
+        """Ensure the warning speaks only of dates that `try_parse_dates` read.
+
+        A column named `Date` under `schema_overrides` holds the type its
+        user chose, and no option read it day first. So a format on it beside
+        text reads the text alone, as the user set it up, and nothing is
+        warned of in a run or in `validate`.
+        """
+        named = SourceConfig(
+            path=_csv(tmp_path, "id,day\n1,2026-02-01\n2,2026-04-03\n", "named.csv"),
+            options={"schema_overrides": {"day": "Date"}},
+        )
+        text = SourceConfig(path=_csv(tmp_path, "id,day\n1,01/02/2026\n2,03/04/2026\n", "text.csv"))
+        sides = (named, text) if dates_are == "source" else (text, named)
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["day"], datetime_format="%d/%m/%Y")]
+        )
+        assert LoaderFactory.load(named).collect_schema()["day"] == pl.Date
+
+        summary = DiffEngine.run_from_configs(config, *sides).summary
+
+        assert summary.is_match is True
+        assert caplog.messages == []
+        assert DiffEngine.check_configs(config, *sides, schemas=True) == []
 
     def test_it_logs_the_columns_it_reads_as_text_for_the_other_side(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
