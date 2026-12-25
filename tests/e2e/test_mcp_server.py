@@ -14,6 +14,7 @@ import shutil
 from pathlib import Path
 
 import anyio
+import polars as pl
 import pytest
 from mcp import Client, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -173,4 +174,67 @@ def test_the_console_script_proposes_rules_and_value_maps(tmp_path: Path) -> Non
     (proposal,) = proposed.structured_content["proposals"]
     assert proposal["column"] == "status"
     assert proposal["value_map"] == {"active": "A", "closed": "C"}
+    assert "Traceback" not in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("suffix", ["parquet", "arrow"])
+def test_a_server_without_row_values_names_an_enum_without_its_categories(
+    tmp_path: Path, suffix: str
+) -> None:
+    """Ensure no answer of a server started with roots alone holds an Enum column's categories.
+
+    Polars names an Enum type with its categories, which are the values its
+    column can hold. A schema returns each type's name, and a rule a check
+    refuses names the column's type in a failed run and in a finding.
+    """
+    root = tmp_path / "project"
+    root.mkdir()
+    categories = ["hiv positive", "diabetes", "none recorded"]
+    frame = pl.DataFrame(
+        {"id": [1, 2, 3], "diagnosis": categories},
+        schema={"id": pl.Int64, "diagnosis": pl.Enum(categories)},
+    )
+    if suffix == "parquet":
+        frame.write_parquet(root / "patients.parquet")
+    else:
+        frame.write_ipc(root / "patients.arrow")
+    sides = f"source:\n  path: patients.{suffix}\ntarget:\n  path: patients.{suffix}\n"
+    (root / "veridelta.yaml").write_text(f"{sides}primary_keys: [id]\n")
+    (root / "refused.yaml").write_text(
+        f"{sides}primary_keys: [id]\nrules:\n  - column_names: [diagnosis]\n    timezone: UTC\n"
+    )
+    server = StdioServerParameters(
+        command="veridelta", args=["mcp", "--root", str(root)], env=_server_environment()
+    )
+    log = tmp_path / "server-stderr.log"
+
+    async def session() -> list[CallToolResult]:
+        with log.open("w", encoding="utf-8") as errlog:
+            async with Client(stdio_client(server, errlog=errlog)) as client:
+                return [
+                    await client.call_tool(
+                        "describe_schema", {"path": "veridelta.yaml", "side": "source"}
+                    ),
+                    await client.call_tool("run_comparison", {"path": "veridelta.yaml"}),
+                    await client.call_tool("run_comparison", {"path": "refused.yaml"}),
+                    await client.call_tool(
+                        "validate_config", {"path": "refused.yaml", "schemas": True}
+                    ),
+                ]
+
+    described, matched, refused, checked = anyio.run(session)
+
+    assert described.structured_content == {
+        "side": "source",
+        "columns": {"id": "Int64", "diagnosis": "Enum"},
+    }
+    assert matched.structured_content is not None
+    assert matched.structured_content["verdict"] == "match"
+    assert refused.is_error is True
+    assert "holds Enum, not a timestamp" in _text(refused)
+    assert checked.structured_content is not None
+    assert "holds Enum, not a timestamp" in checked.structured_content["errors"][0]
+    for answer in (described, matched, refused, checked):
+        assert all(category not in _text(answer) for category in categories)
+        assert all(category not in json.dumps(answer.structured_content) for category in categories)
     assert "Traceback" not in log.read_text(encoding="utf-8")

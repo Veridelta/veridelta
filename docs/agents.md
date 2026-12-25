@@ -95,7 +95,7 @@ Where Veridelta is installed without uv, the command is `veridelta mcp` itself. 
 | :--- | :--- | :--- |
 | `validate_config` | What `veridelta validate --json` prints: `config`, `valid`, `errors`, `warnings`, and `findings`, which place each one in the file. Its `schemas` and `allow_missing_env` arguments work as the command's flags do. | No rows. With `schemas`, each side's columns. |
 | `run_comparison` | The [summary](results.md#summary) that `veridelta run --json` prints, with three more fields: `verdict`, which is `match` or `drift`; `exit_code`, which is `0` or `1` as the command exits; and `artifacts_written`. | Both sides. |
-| `describe_schema` | One side's `columns`, each name as stored mapped to its type as Polars names it, such as `Int64`, and the `side`. Its `side` argument is `source` or `target`. | That side's columns, and no rows. A side that reads a `query` is refused, since only running it would name its columns. |
+| `describe_schema` | One side's `columns`, each name as stored mapped to its type as Polars names it, such as `Int64`, and the `side`. Its `side` argument is `source` or `target`. An Enum type reads `Enum`, without its categories, unless the server was started with `--allow-row-values`. | That side's columns, and no rows. A side that reads a `query` is refused, since only running it would name its columns. |
 | `read_discrepancies` | The rows of one `kind`, `added`, `removed`, or `changed`, up to `limit`, 20 by default: `kind`, `total`, `rows`, `truncated`, and `keys_only`, which is true when the pair was compared in place, so each row holds its primary key alone. | Both sides, since each call runs the comparison. Only on a server started with `--allow-row-values`. |
 | `propose_value_maps` | What `veridelta crosswalk --json` prints, as `proposals`, with `total` and `truncated`. Its `min_confidence`, `min_support`, and `sample_fraction` arguments work as the command's flags do. | Both sides. Only on a server started with `--allow-row-values`. |
 | `suggest_rules` | What `veridelta suggest --json` prints, as `suggestions`, with `total` and `truncated`. Its `max_share` argument works as the command's `--max-share` does. Each suggestion's `examples` hold primary keys from the data. | Both sides, read locally, so a pair compared in place is refused. Only on a server started with `--allow-row-values`. |
@@ -280,7 +280,8 @@ The summary holds counts and column names only. A column name is the file's own:
 - the example keys `veridelta suggest` prints;
 - what `read_discrepancies`, `propose_value_maps`, and `suggest_rules` return, on an MCP server started with `--allow-row-values`;
 - the message of an error that Polars, a file reader, a Delta Lake or Iceberg reader, or a database driver raises, which `veridelta run` and `veridelta validate` print and an MCP server returns only when started with `--allow-row-values`;
-- the path of a file that a Delta Lake or Iceberg table's log or metadata names, which an MCP server quotes in a refusal only when started with `--allow-row-values`.
+- the path of a file that a Delta Lake or Iceberg table's log or metadata names, which an MCP server quotes in a refusal only when started with `--allow-row-values`;
+- the categories of an Enum column, which Polars writes in the type's name, as in `Enum(categories=['open', 'closed'])`. `veridelta validate --schemas` and a refused rule's message print the name in full, and an MCP server names the type `Enum` unless started with `--allow-row-values`.
 
 A pair compared in place, such as two warehouse tables, brings back counts and primary keys only, unless it fetches a [row sample](pushdown.md#row-samples).
 
