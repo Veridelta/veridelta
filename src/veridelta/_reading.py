@@ -208,6 +208,19 @@ _UNPARSED: Final = re.compile(
 )
 """Polars' message for a CSV value that does not fit its column's type, which quotes the value."""
 
+_UNCONVERTED: Final = re.compile(
+    r"conversion from `str` to `(?P<dtype>[^`]+)` failed in column '(?P<column>.*)' for"
+)
+"""Polars' message for a CSV column of times of day that holds a value that is no time, which
+quotes the value. The reader takes such a column as text and converts it whole, so the
+message names no place in the file."""
+
+
+def _unfit(exc: Exception) -> re.Match[str] | None:
+    """Find the column and the type in Polars' message for a CSV value its column cannot hold."""
+    text = str(exc)
+    return _UNPARSED.search(text) or _UNCONVERTED.search(text)
+
 
 def _unparsed(
     config: SourceConfig, found: re.Match[str], dtype: pl.DataType | None = None
@@ -220,14 +233,15 @@ def _unparsed(
 
     Args:
         config (SourceConfig): The file side.
-        found (re.Match[str]): Polars' message, as `_UNPARSED` matched it.
+        found (re.Match[str]): Polars' message, as `_unfit` matched it.
         dtype (pl.DataType | None): The column's type, when the caller holds the scan.
 
     Returns:
         ConnectorError: The error, which names the column and so sets `quotes_data`.
     """
+    place = found.groupdict().get("place")
     where = (
-        f"Column '{found['column']}' (column {found['place']}) of the csv file "
+        f"Column '{found['column']}'{f' (column {place})' if place else ''} of the csv file "
         f"'{shown_location(config.path)}'"
     )
     if found["dtype"] == "str":
@@ -310,8 +324,8 @@ def _read_through(config: SourceConfig, frame: pl.LazyFrame) -> None:
     """
     try:
         frame.select(pl.all().count()).collect()
-    except pl.exceptions.ComputeError as exc:
-        found = _UNPARSED.search(str(exc))
+    except (pl.exceptions.ComputeError, pl.exceptions.InvalidOperationError) as exc:
+        found = _unfit(exc)
         if found is None:
             raise
         dtype = frame.collect_schema().get(found["column"])
@@ -754,8 +768,9 @@ def _date_types(
         typed = pl.scan_csv(source, **plain, infer_schema=False, schema_overrides=dated)
         try:
             typed.select(pl.nth(names.index(name)).count() for name in dated).collect()
-        except pl.exceptions.ComputeError as exc:
-            found = _UNPARSED.search(str(exc))
+        except (pl.exceptions.ComputeError, pl.exceptions.InvalidOperationError) as exc:
+            # A date or a timestamp fails as it is parsed, and a time of day as it is converted.
+            found = _unfit(exc)
             # A failure that names none of these columns leaves them all text, and the
             # read through that follows reports what the file holds.
             failed = [found["column"]] if found and found["column"] in dated else list(dated)
@@ -1490,7 +1505,7 @@ def _csv_failure(config: SourceConfig, exc: Exception) -> ConnectorError | None:
     """Build the error for a failure of a CSV file that Veridelta has words for, if it is one."""
     shown = shown_location(config.path)
     text = str(exc)
-    found = _UNPARSED.search(text)
+    found = _unfit(exc)
     if found is not None:
         return _unparsed(config, found)
     if "invalid utf-8" in text:

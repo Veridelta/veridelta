@@ -341,8 +341,10 @@ _DATE_FORMS: list[Any] = [
     pytest.param("2026-01-02T10:00:00", "2026-01-03T10:00:00", id="iso-timestamp"),
     pytest.param("2026-01-02 10:00:00", "2026-01-03 10:00:00", id="timestamp-after-a-space"),
     pytest.param("02/01/2026 10:00:00", "03/01/2026 10:00:00", id="day-first-timestamp"),
+    pytest.param("10:30:00", "11:45:00", id="time-of-day"),
 ]
-"""Two values of a column that `try_parse_dates` reads as dates or timestamps, in each form."""
+"""Two values of a column that `try_parse_dates` reads as dates, timestamps, or times of day,
+in each form."""
 
 
 class TestCsvTypesInAComparison:
@@ -1120,6 +1122,38 @@ class TestCsvTypeOptions:
         assert frame.schema == {"id": pl.Int64, "at": pl.String}
         assert frame["at"].to_list()[-1] == "2026-01-02"
 
+    def test_try_parse_dates_keeps_a_time_of_day_text_when_a_later_value_is_no_time(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure a column of times is held to the whole file, as a column of dates is.
+
+        Polars converts a column of times after it reads it, so a value that
+        is no time fails another way than a date does. The load stopped on
+        it, with the value in the message, where a date column stays text.
+        """
+        rows = "".join(f"{row},10:30:00,11:45:00\n" for row in range(HEAD_ROWS + 50))
+
+        frame = _load(tmp_path, f"id,at,kept\n{rows}9999,N/A,12:00:00\n", try_parse_dates=True)
+
+        assert frame.schema == {"id": pl.Int64, "at": pl.String, "kept": pl.Time}
+        assert frame["at"].to_list()[-2:] == ["10:30:00", "N/A"]
+
+    def test_two_files_of_times_report_the_one_value_that_is_no_time(self, tmp_path: Path) -> None:
+        """Ensure a later value that is no time is one changed row, and stops no run."""
+        rows = "".join(f"{row},10:30:00\n" for row in range(HEAD_ROWS + 50))
+        times = _csv(tmp_path, f"id,at\n{rows}9999,10:30:00\n", "times.csv")
+        odd = _csv(tmp_path, f"id,at\n{rows}9999,N/A\n", "odd.csv")
+        options: dict[str, Any] = {"try_parse_dates": True}
+
+        result = DiffEngine.run_from_configs(
+            DiffConfig(primary_keys=["id"]),
+            SourceConfig(path=times, options=options),
+            SourceConfig(path=odd, options=options),
+        )
+
+        assert result.summary.column_mismatches == {"at": 1}
+        assert result.changed["id"].to_list() == [9999]
+
     def test_try_parse_dates_keeps_text_when_the_check_fails_another_way(
         self, tmp_path: Path, mocker: MockerFixture
     ) -> None:
@@ -1156,6 +1190,19 @@ class TestCsvTypeOptions:
         assert _failure(tmp_path, dates + "4,n/a\n", **options).startswith(
             "Column 'day' (column 2) of the csv file"
         )
+
+    def test_infer_schema_length_holds_a_time_of_day_its_first_rows_give(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure a later value that is no time stops the load with the column and no value."""
+        times = "id,at\n1,10:30:00\n2,11:45:00\n3,12:00:00\n"
+        options: dict[str, Any] = {"try_parse_dates": True, "infer_schema_length": 2}
+
+        assert _load(tmp_path, times, **options).schema == {"id": pl.Int64, "at": pl.Time}
+        message = _failure(tmp_path, times + "4,unknown\n", **options)
+        assert message.startswith("Column 'at' of the csv file")
+        assert "does not read as Time" in message
+        assert "unknown" not in message
 
     def test_the_scan_infers_nothing_when_it_is_read_again(
         self, tmp_path: Path, mocker: MockerFixture
