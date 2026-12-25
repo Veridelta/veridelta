@@ -12,7 +12,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any, cast
+from typing import IO, Any, Final, cast
 
 import yaml
 from pydantic import ConfigDict, TypeAdapter, ValidationError
@@ -333,8 +333,12 @@ def _check_aliases(root: yaml.Node) -> None:
     size(root)
 
 
+_MERGE_TAG: Final = "tag:yaml.org,2002:merge"
+"""The tag of a `<<` key, which brings in another mapping's keys and is no key itself."""
+
+
 class _AliasCheckingLoader(yaml.SafeLoader):
-    """The loader of `yaml.safe_load`, refusing alias loops and aliases that repeat too much."""
+    """The loader of `yaml.safe_load`, refusing alias loops, heavy aliases, and repeated keys."""
 
     def __init__(self, stream: IO[str]) -> None:
         super().__init__(stream)
@@ -363,6 +367,38 @@ class _AliasCheckingLoader(yaml.SafeLoader):
             return cast("yaml.Node", super().compose_node(parent, index))
         finally:
             self._open_anchors.discard(anchor)
+
+    def compose_mapping_node(self, anchor: Any) -> yaml.MappingNode:
+        """Compose the next mapping, refusing a key that it holds twice.
+
+        YAML's own rule is that a mapping's keys are unique, and PyYAML keeps
+        the last of two instead, with no word about the first. A rule or a
+        tolerance written under a key the file already holds would replace
+        the first one, or be replaced by it, and the run would pass on
+        settings nobody chose. A key that a `<<` merge brings in is not
+        written in the mapping, so one written beside it still overrides it.
+        """
+        # The stub types the anchor, which is the anchor's name or None, as a dict.
+        node = super().compose_mapping_node(anchor)
+        first: dict[object, int] = {}
+        for key, _ in node.value:
+            if not isinstance(key, yaml.ScalarNode) or key.tag == _MERGE_TAG:
+                continue
+            # Two spellings of one value, such as 1 and 0x1, are one key to the constructor.
+            written: object = self.construct_object(key)  # pyright: ignore[reportUnknownMemberType] - the stub leaves the node untyped
+            line = key.start_mark.line + 1
+            if written in first:
+                raise ConfigError(
+                    f"The key '{key.value}' is written twice in one mapping, at line "
+                    f"{first[written]} and at line {line}. YAML would keep the second and "
+                    "drop the first with no warning. Remove one of them, or rename it.",
+                    locations=(
+                        ConfigLocation(line=first[written]),
+                        ConfigLocation(line=line, column=key.start_mark.column + 1),
+                    ),
+                )
+            first[written] = line
+        return node
 
     def compose_document(self) -> yaml.Node:
         """Compose the next document and refuse it if its aliases repeat too much."""

@@ -179,6 +179,94 @@ class TestYAMLConfigurationParsing:
         assert info.value.locations == (ConfigLocation(line=line, column=column),)
         assert f"line {line}, column {column}" in str(info.value)
 
+    @pytest.mark.parametrize(
+        ("text", "key", "first", "second", "column"),
+        [
+            pytest.param(
+                "source: {path: a.csv}\ntarget: {path: b.csv}\nprimary_keys: [id]\n"
+                "rules:\n  - column_names: [amount]\n    absolute_tolerance: 0.01\n"
+                "rules:\n  - column_names: [status]\n    case_insensitive: true\n",
+                "rules",
+                4,
+                7,
+                1,
+                id="root",
+            ),
+            pytest.param(
+                "source: {path: a.csv}\ntarget: {path: b.csv}\nprimary_keys: [id]\n"
+                "rules:\n  - column_names: [amount]\n    absolute_tolerance: 0.01\n"
+                "    absolute_tolerance: 100\n",
+                "absolute_tolerance",
+                6,
+                7,
+                5,
+                id="inside-a-rule",
+            ),
+            pytest.param(
+                "source: {path: a.csv, path: c.csv}\ntarget: {path: b.csv}\nprimary_keys: [id]\n",
+                "path",
+                1,
+                1,
+                23,
+                id="on-one-line",
+            ),
+            pytest.param(
+                "source: {path: a.csv}\ntarget: {path: b.csv}\nprimary_keys: [id]\n"
+                "rules:\n  - column_names: [code]\n    value_map:\n      1: one\n      0x1: uno\n",
+                "0x1",
+                7,
+                8,
+                7,
+                id="two-spellings-of-one-key",
+            ),
+        ],
+    )
+    def test_it_refuses_a_key_written_twice(
+        self, tmp_path: Path, text: str, key: str, first: int, second: int, column: int
+    ) -> None:
+        """Ensure a second `rules:` block, or a setting given twice, stops the load.
+
+        PyYAML keeps the last of two keys and says nothing, so a tolerance or
+        a whole list of rules would be dropped, and the run would still pass.
+        """
+        with pytest.raises(ConfigError) as info:
+            _load_yaml(tmp_path, text)
+
+        assert str(info.value) == (
+            f"The key '{key}' is written twice in one mapping, at line {first} and at line "
+            f"{second}. YAML would keep the second and drop the first with no warning. "
+            "Remove one of them, or rename it."
+        )
+        assert info.value.locations == (
+            ConfigLocation(line=first),
+            ConfigLocation(line=second, column=column),
+        )
+
+    def test_a_key_beside_a_merge_overrides_the_merged_one(self, tmp_path: Path) -> None:
+        """Ensure `<<` still works: a key written beside it replaces the one it brings in."""
+        _, source, target = _load_yaml(
+            tmp_path,
+            "source: &side {path: a.parquet, format: parquet}\n"
+            "target:\n  <<: *side\n  path: b.data\n"
+            "primary_keys: [id]\n",
+        )
+
+        assert isinstance(source, SourceConfig)
+        assert isinstance(target, SourceConfig)
+        assert (source.path, source.format) == ("a.parquet", "parquet")
+        assert (target.path, target.format) == ("b.data", "parquet")
+
+    def test_the_same_key_in_two_mappings_is_no_repeat(self, tmp_path: Path) -> None:
+        """Ensure a key is compared only with the others of its own mapping."""
+        _, source, target = _load_yaml(
+            tmp_path,
+            "source: {path: a.csv}\ntarget: {path: b.csv}\nprimary_keys: [id]\n",
+        )
+
+        assert isinstance(source, SourceConfig)
+        assert isinstance(target, SourceConfig)
+        assert (source.path, target.path) == ("a.csv", "b.csv")
+
     @pytest.mark.parametrize("levels", [6, 7, 8])
     @pytest.mark.parametrize("key", ["junk", "primary_keys", "rules"])
     def test_a_loop_cannot_hide_what_aliases_repeat(

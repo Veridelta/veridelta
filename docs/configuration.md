@@ -161,6 +161,12 @@ The loader refuses two kinds of alias before it checks any setting, with a `Conf
 - An alias inside the list or mapping it names, such as `nested: &loop [*loop]`. No setting holds a value that contains itself. The error names the alias.
 - Aliases that repeat more than 1,000,000 characters in total. A repeated text counts its length, and a repeated list or mapping counts one character plus everything in it. Aliases nested inside aliases multiply, so a file of a few hundred bytes could otherwise stand for gigabytes. The error names the value repeated last.
 
+## Repeated keys
+
+A mapping holds each key once. The loader refuses a file that writes a key twice in one mapping, with a `ConfigError` that names the key and both lines. `validate` reports it too.
+
+YAML parsers keep the second key and drop the first without a warning. A second `rules:` block further down a long file would replace every rule above it, and the run would still pass. A key that a `<<` merge brings in is not written in the mapping, so a key beside the merge still overrides it.
+
 ## Loading a file in Python
 
 `load_config` reads a file into the three objects a run needs, and `DiffEngine.run_from_configs` runs them through the same path as the CLI:

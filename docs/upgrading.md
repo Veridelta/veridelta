@@ -32,6 +32,7 @@ Then run a comparison whose verdict you already know, and confirm the new releas
 - The text report gains a `Columns` section, and its `Match Rate` line ends with the counts behind the rate, such as `66.67% (1 issue over 3 source rows)`. A script that reads the report's lines by position needs a change, and `--json` is the output to parse. The Markdown summary gains a `Columns` section too, and the HTML report a list under its columns table.
 - `(Perfect Match)` follows `PASSED` only when `is_complete_match` is true. A run where nothing mismatched, with a column left out or drift accepted by a baseline, prints `PASSED (2 columns not compared)` or `PASSED (4 rows of drift accepted)`. The HTML report and the Markdown summary say `Every row matches.` under the same condition, and otherwise `Every compared value matches.` with the count of columns left out. [What a verdict covers](results.md#what-a-verdict-covers) lists each wording.
 - `match_rate_percentage` is at most `99.99` while any row differs. Before, one row in a million rounded to `100.0` beside a `FAILED` status. When rows only in the target push the issues past the source rows, the reports say `more than the 3 source rows` in place of a share above 100%.
+- A configuration file with a key written twice in one mapping is refused, with a `ConfigError` that names the key and both lines, in `run` and in `validate`. Before, YAML kept the second and dropped the first, so a second `rules:` block replaced the first without a word. Merge the two blocks into one.
 
 ## 0.44.0
 
