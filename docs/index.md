@@ -13,7 +13,7 @@ Veridelta compares two datasets on their primary keys and reports every row that
 
 [Watch the 60-second demo](https://github.com/Veridelta/veridelta-media/releases/latest): a pipeline rewrite must match one to one, every row differs, and only the real bug fails CI.
 
-Files, lakehouse tables, databases, and DuckDB files are read and compared on [Polars](https://pola.rs/). Two tables in one warehouse are compared inside it, as are two Postgres, SQL Server, Redshift, or DuckDB tables that set `pushdown`. Only counts and keys come back, unless [`pushdown_sample_rows`](pushdown.md#row-samples) asks for a sample of the changed rows.
+Files, lakehouse tables, databases, and DuckDB files are read and compared on [Polars](https://pola.rs/). Two tables in one warehouse are compared inside it, as are two Postgres, SQL Server, Redshift, or DuckDB tables that set `pushdown`. That SQL has not yet run against a live Snowflake, Databricks, BigQuery, Redshift, or Synapse service, and Oracle and object storage are tested without a live service, as [Sources](sources.md#what-the-tests-read) says. Only counts and keys come back, unless [`pushdown_sample_rows`](pushdown.md#row-samples) asks for a sample of the changed rows.
 
 ## Status
 
@@ -21,9 +21,12 @@ Veridelta is in alpha, so a minor version can still change the configuration or 
 
 ## Install
 
+Veridelta needs Python 3.11 or later. On Python 3.10, pip installs release 0.11.1, the last one that ran there, with no warning, and these pages do not describe it. Install with pip, or run one comparison with uvx, which installs nothing:
+
 ```bash
-uv add veridelta                # or: pip install veridelta
-uv add 'veridelta[snowflake]'   # extras: snowflake, databricks, bigquery, delta, iceberg, database, duckdb, excel, fuzzy, mcp, all
+pip install veridelta                             # in a uv project: uv add veridelta
+pip install 'veridelta[snowflake]'                # extras: snowflake, databricks, bigquery, delta, iceberg, database, duckdb, excel, fuzzy, mcp, all
+uvx veridelta run before.csv after.csv --key id   # one run, with nothing installed
 ```
 
 ## Quick start

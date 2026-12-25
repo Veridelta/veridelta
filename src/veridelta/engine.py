@@ -192,7 +192,8 @@ class DiffEngine:
     keys to classify rows as added (target-only), removed (source-only), or
     changed (present on both sides with at least one compared column
     differing). Nothing is materialized until `run()` collects the joins, so
-    the source frames can be `scan_*` graphs over files far larger than memory.
+    the source frames can be lazy `scan_*` graphs. The joins are collected in
+    memory, so the memory a run needs grows with the rows on each side.
 
     These entry points cover the usual situations:
 
@@ -1088,8 +1089,9 @@ class DiffEngine:
     def run(self, *, baseline: Baseline | None = None) -> DiffResult:
         """Compare the two datasets and return the result.
 
-        The comparison stays lazy until it collects the joins, so the inputs can be
-        scans over files larger than memory. A run takes these steps, in order:
+        The comparison stays lazy until it collects the joins, which hold their rows
+        in memory, so the memory a run needs grows with the rows on each side. A run
+        takes these steps, in order:
 
         1. Align the columns: apply renames, drop ignored columns, and treat the
            target as the authoritative schema.
