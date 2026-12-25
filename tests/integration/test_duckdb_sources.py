@@ -552,6 +552,73 @@ class TestDuckDBPushdown:
         assert pushdown.summary.model_dump() == local.summary.model_dump()
         assert pushdown.summary.column_mismatches == {"tier": 1}
 
+    @pytest.mark.parametrize(
+        ("columns", "legacy", "modern", "expected"),
+        [
+            pytest.param(
+                "id INTEGER, v VARCHAR COLLATE NOCASE",
+                "(1, 'ABC')",
+                "(1, 'abc')",
+                {"changed_count": 1, "column_mismatches": {"v": 1}},
+                id="a-value-that-differs-in-case",
+            ),
+            pytest.param(
+                "id INTEGER, v VARCHAR COLLATE NOACCENT",
+                "(1, 'é')",
+                "(1, 'e')",
+                {"changed_count": 1, "column_mismatches": {"v": 1}},
+                id="a-value-that-differs-in-an-accent",
+            ),
+            pytest.param(
+                "id VARCHAR COLLATE NOCASE, v INTEGER",
+                "('A', 1)",
+                "('a', 2)",
+                {"added_count": 1, "removed_count": 1, "changed_count": 0},
+                id="a-key-that-differs-in-case",
+            ),
+        ],
+    )
+    def test_it_compares_text_exactly_under_a_column_collation(
+        self, tmp_path: Path, columns: str, legacy: str, modern: str, expected: dict[str, object]
+    ) -> None:
+        """Ensure a `NOCASE` or `NOACCENT` column gives the local verdict, for values and keys.
+
+        DuckDB's `=` follows the column's collation, so it would call `ABC` and
+        `abc` one value and pair the keys `A` and `a`, where a local run
+        reports both.
+        """
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            f"CREATE TABLE legacy ({columns})",
+            f"CREATE TABLE modern ({columns})",
+            f"INSERT INTO legacy VALUES {legacy}",
+            f"INSERT INTO modern VALUES {modern}",
+        )
+        config = DiffConfig(primary_keys=["id"])
+
+        pushdown = DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+        local = DiffEngine.run_from_configs(config, *_sides(database, pushdown=False))
+
+        assert pushdown.summary.model_dump() == local.summary.model_dump()
+        assert {key: getattr(pushdown.summary, key) for key in expected} == expected
+
+    def test_it_counts_repeated_keys_exactly_under_a_column_collation(self, tmp_path: Path) -> None:
+        """Ensure the keys `A` and `a` in one `NOCASE` column are two keys, as locally."""
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            "CREATE TABLE legacy (id VARCHAR COLLATE NOCASE, v INTEGER)",
+            "CREATE TABLE modern (id VARCHAR COLLATE NOCASE, v INTEGER)",
+            "INSERT INTO legacy VALUES ('A', 1), ('a', 2)",
+            "INSERT INTO modern VALUES ('A', 1), ('a', 3)",
+        )
+        config = DiffConfig(primary_keys=["id"])
+
+        pushdown = DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+        local = DiffEngine.run_from_configs(config, *_sides(database, pushdown=False))
+
+        assert pushdown.summary.model_dump() == local.summary.model_dump()
+        assert pushdown.summary.changed_count == 1
+
     @pytest.mark.parametrize("pushdown", [True, False], ids=["pushdown", "local"])
     def test_it_carries_the_run_record_on_either_engine(
         self, tmp_path: Path, pushdown: bool

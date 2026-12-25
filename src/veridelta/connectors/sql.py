@@ -644,9 +644,13 @@ _NULL_SAFE_EQUALITY: Final[dict[SQLDialect, _NullSafeEquality]] = {
 _EXACT_TEXT: Final[dict[SQLDialect, str | None]] = {
     SQLDialect.SNOWFLAKE: None,
     SQLDialect.DATABRICKS: None,
-    SQLDialect.DUCKDB: None,
+    # A column, or the session's `default_collation`, can be NOCASE or NOACCENT, and the
+    # collation follows the value through every function. `C` compares bytes.
+    SQLDialect.DUCKDB: "({} COLLATE C)",
     SQLDialect.BIGQUERY: None,
-    SQLDialect.POSTGRES: None,
+    # A column can carry a collation that calls different text equal, as an ICU collation
+    # created with `deterministic = false` does. `"C"` compares bytes.
+    SQLDialect.POSTGRES: '({} COLLATE "C")',
     # The default collation ignores case and accents, and `=` ignores trailing spaces under
     # every collation. A binary collation compares code points, and a sentinel after the
     # value makes trailing spaces count. A NULL stays NULL, as the session checks.
@@ -655,14 +659,18 @@ _EXACT_TEXT: Final[dict[SQLDialect, str | None]] = {
     SQLDialect.REDSHIFT: "COLLATE({} || '|', 'case_sensitive')",
 }
 """How each dialect wraps a text operand so `=`, `IN`, and `GROUP BY` compare it as Polars
-does, character for character, or None where they already do."""
+does, character for character, or None where no run has shown the dialect needs it."""
 
 _TEXT_ENTRIES: Final[dict[SQLDialect, str | None]] = {
     SQLDialect.SNOWFLAKE: None,
     SQLDialect.DATABRICKS: None,
     SQLDialect.DUCKDB: None,
     SQLDialect.BIGQUERY: None,
-    SQLDialect.POSTGRES: None,
+    # `citext` and `character(n)` compare by their own rules, a `jsonb` by its parsed value,
+    # and a regular expression refuses a nondeterministic collation. `concat` writes each
+    # as the text a local run reads, a `character(n)` with its padding, which a cast to
+    # `text` drops. It writes a NULL as empty text, so the NULL is kept first.
+    SQLDialect.POSTGRES: '(CASE WHEN {0} IS NULL THEN NULL ELSE concat({0}) END COLLATE "default")',
     # So TRIM, LOWER, and IN match characters by code point, not by collation weight.
     SQLDialect.TSQL: "CAST({} AS NVARCHAR(MAX)) COLLATE Latin1_General_100_BIN2",
     SQLDialect.REDSHIFT: None,
@@ -2992,14 +3000,16 @@ class SQLPushdownCompiler:
     def _null_safe_equality(self, src_expr: str, tgt_expr: str, exact: bool) -> str:
         """Build equality that holds for two NULLs, in the dialect's form."""
         form = _NULL_SAFE_EQUALITY[self.dialect]
+        if form == "spelled_out":
+            both_null = f"({src_expr} IS NULL AND {tgt_expr} IS NULL)"
+            return f"({self._equality(src_expr, tgt_expr, exact)} OR {both_null})"
+        if exact:
+            src_expr, tgt_expr = self._exact(src_expr), self._exact(tgt_expr)
         if form == "equal_null":
             return f"EQUAL_NULL({src_expr}, {tgt_expr})"
         if form == "spaceship":
             return f"{src_expr} <=> {tgt_expr}"
-        if form == "distinct":
-            return f"{src_expr} IS NOT DISTINCT FROM {tgt_expr}"
-        both_null = f"({src_expr} IS NULL AND {tgt_expr} IS NULL)"
-        return f"({self._equality(src_expr, tgt_expr, exact)} OR {both_null})"
+        return f"{src_expr} IS NOT DISTINCT FROM {tgt_expr}"
 
     def _value_equality(self, src_expr: str, tgt_expr: str, exact: bool = False) -> str:
         """Build equality that, like Polars, treats two NaNs as equal."""

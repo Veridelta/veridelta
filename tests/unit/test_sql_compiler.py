@@ -983,7 +983,7 @@ class TestKeyNormalization:
         whitespace = f"'{_WHITESPACE_CHARACTERS}'"
         assert f'LOWER(TRIM("src"."id", {whitespace})) AS "id"' in sql
         assert f'LOWER(TRIM("tgt"."id", {whitespace})) AS "id"' in sql
-        assert 'ON "src"."id" = "tgt"."id"' in sql
+        assert 'ON ("src"."id" COLLATE C) = ("tgt"."id" COLLATE C)' in sql
 
     def test_it_reads_a_renamed_key_under_its_stored_name(self) -> None:
         """Ensure a renamed key reads the old spelling on the source and joins on the new one."""
@@ -1565,7 +1565,10 @@ class TestUnparsedQuery:
         )
 
         assert query is not None
-        text = """CASE WHEN "src"."seen" IN ('N/A') THEN NULL ELSE "src"."seen" END"""
+        text = (
+            """CASE WHEN ("src"."seen" COLLATE C) IN (('N/A' COLLATE C)) """
+            """THEN NULL ELSE "src"."seen" END"""
+        )
         assert query.statement == (
             f"SELECT COALESCE(SUM(CASE WHEN {text} IS NOT NULL AND "
             f"try_strptime({text}, '%Y-%m-%d') IS NULL THEN 1 ELSE 0 END), 0) "
@@ -2667,7 +2670,10 @@ class TestValueMapQuery:
         sql = _duckdb().compile_value_map_query("s", "t", ["id"], _VALUE_MAP_RULES, min_support=5)
 
         assert sql is not None
-        assert f'"{VALUE_MAP_TARGET_ALIAS}" <> "{VALUE_MAP_SOURCE_ALIAS}"' in sql
+        assert (
+            f'("{VALUE_MAP_TARGET_ALIAS}" COLLATE C) <> ("{VALUE_MAP_SOURCE_ALIAS}" COLLATE C)'
+            in sql
+        )
         assert f'"{VALUE_MAP_AGREEING_ALIAS}" >= 5' in sql
         assert f'2 * "{VALUE_MAP_AGREEING_ALIAS}" > "{VALUE_MAP_ROWS_ALIAS}"' in sql
         assert "0.95" not in sql
@@ -2763,6 +2769,123 @@ class TestValueMapQuery:
                 _VALUE_MAP_RULES,
                 min_support=support,  # type: ignore[arg-type]
             )
+
+
+class TestExactTextInDuckDBAndPostgres:
+    """Validate that DuckDB and Postgres compare text character for character.
+
+    A DuckDB column can be `COLLATE NOCASE`, and a Postgres column can be
+    `citext`, `character(n)`, or under a collation that calls `"a"` and `"A"`
+    equal, so plain `=` would pass text a local run reports.
+    """
+
+    _TYPES: dict[str, pl.DataType] = {  # noqa: RUF012
+        "code": pl.String(),
+        "name": pl.String(),
+        "n": pl.Int64(),
+    }
+
+    @pytest.mark.parametrize(
+        ("dialect", "collation"),
+        [
+            pytest.param(SQLDialect.DUCKDB, "COLLATE C", id="duckdb"),
+            pytest.param(SQLDialect.POSTGRES, 'COLLATE "C"', id="postgres"),
+        ],
+    )
+    def test_text_columns_and_keys_compare_under_a_byte_collation(
+        self, dialect: SQLDialect, collation: str
+    ) -> None:
+        """Ensure the join and the text predicate name the collation, and a number does not."""
+        sql = SQLPushdownCompiler(dialect).compile_query(
+            "s",
+            "t",
+            ["code"],
+            [DiffRule(column_names=["name"]), DiffRule(column_names=["n"])],
+            source_types=self._TYPES,
+            target_types=self._TYPES,
+        )
+
+        assert f'ON ("src"."code" {collation}) = ("tgt"."code" {collation})' in sql
+        assert f'("src"."name" {collation}) = ("tgt"."name" {collation})' in sql
+        assert '"src"."n" = "tgt"."n"' in sql
+
+    @pytest.mark.parametrize(
+        ("dialect", "collation"),
+        [
+            pytest.param(SQLDialect.DUCKDB, "COLLATE C", id="duckdb"),
+            pytest.param(SQLDialect.POSTGRES, 'COLLATE "C"', id="postgres"),
+        ],
+    )
+    def test_null_safe_equality_compares_text_under_it_too(
+        self, dialect: SQLDialect, collation: str
+    ) -> None:
+        """Ensure `treat_null_as_equal` keeps the collation on both operands."""
+        sql = SQLPushdownCompiler(dialect).compile_query(
+            "s",
+            "t",
+            ["n"],
+            [DiffRule(column_names=["name"], treat_null_as_equal=True)],
+            source_types=self._TYPES,
+            target_types=self._TYPES,
+        )
+
+        assert f'("src"."name" {collation}) IS NOT DISTINCT FROM ("tgt"."name" {collation})' in sql
+
+    @pytest.mark.parametrize(
+        ("dialect", "collation"),
+        [
+            pytest.param(SQLDialect.DUCKDB, "COLLATE C", id="duckdb"),
+            pytest.param(SQLDialect.POSTGRES, 'COLLATE "C"', id="postgres"),
+        ],
+    )
+    def test_sentinels_value_maps_and_key_groups_compare_under_it(
+        self, dialect: SQLDialect, collation: str
+    ) -> None:
+        """Ensure `"n/a"` is no sentinel `"N/A"`, and `"a"` and `"A"` are two keys."""
+        compiler = SQLPushdownCompiler(dialect)
+
+        predicate = compiler.compile_column_predicate(
+            DiffRule(column_names=["name"], null_values=["N/A"], value_map={"A": "Active"}),
+            "name",
+            source_dtype=pl.String(),
+            target_dtype=pl.String(),
+        )
+        duplicates = compiler.compile_duplicate_key_query(
+            "s", ["code", "n"], is_source=True, types=self._TYPES
+        )
+
+        assert f"IN (('N/A' {collation}))" in predicate
+        assert f"= ('A' {collation}) THEN 'Active'" in predicate
+        assert f'GROUP BY ("code" {collation}), "n" HAVING' in duplicates
+
+    def test_postgres_reads_stored_text_as_a_local_run_reads_it(self) -> None:
+        """Ensure a text column enters through `concat`, NULL kept, under the default collation.
+
+        `concat` writes a `citext`, a `jsonb`, or a `character(n)` as its text,
+        the last with its padding, so each compares as the text a local run
+        reads. The default collation is one a regular expression accepts.
+        """
+        sql = _postgres().compile_query(
+            "s",
+            "t",
+            ["n"],
+            [DiffRule(column_names=["name"], regex_replace={"-": ""})],
+            source_types=self._TYPES,
+            target_types=self._TYPES,
+        )
+
+        entry = (
+            '(CASE WHEN "src"."name" IS NULL THEN NULL ELSE concat("src"."name") END '
+            'COLLATE "default")'
+        )
+        assert f"REGEXP_REPLACE({entry}, '-', '', 'g')" in sql
+
+    def test_an_unprobed_side_compares_as_stored(self) -> None:
+        """Ensure text is only wrapped where both sides are known to hold it."""
+        for compiler in (_duckdb(), _postgres()):
+            sql = compiler.compile_query("s", "t", ["code"], [DiffRule(column_names=["name"])])
+
+            assert "COLLATE" not in sql
 
 
 class TestPostgresDialect:
