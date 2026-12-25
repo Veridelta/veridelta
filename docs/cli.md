@@ -66,7 +66,7 @@ Every command exits `2` for invalid arguments. Every command but `schema`, which
 | `0` | A match within `threshold`. | No errors. Warnings are allowed. | Proposals computed, whether or not any were found. | Suggestions computed, whether or not any were found. | The host disconnected, or Ctrl-C stopped the server. |
 | `1` | Drift. | At least one error. | Not used. | Not used. | Not used. |
 | `2` | Invalid arguments. | Invalid arguments. | Invalid arguments. | Invalid arguments. | Invalid arguments, such as a `--root` that is not a directory. |
-| `3` | The run could not finish, such as on a configuration error, an unreachable source, a missing extra, or metrics `--otel-send` could not send. | The check could not finish, such as when `--schemas` cannot reach a source. | The proposals could not be computed. | The suggestions could not be computed, such as for a pair compared where it is stored. | The server could not start, such as without the `mcp` extra. |
+| `3` | The run could not finish, such as on a configuration error, an unreachable source, a missing extra, or metrics `--otel-send` could not send. | The check itself failed, on an error it cannot report as a finding. A source that `--schemas` cannot read is an error finding, with exit code `1`. | The proposals could not be computed. | The suggestions could not be computed, such as for a pair compared where it is stored. | The server could not start, such as without the `mcp` extra. |
 
 A command that cannot finish explains why on stderr. With `--json`, it also prints the error on stdout, as one JSON object in place of its usual output:
 
@@ -130,7 +130,7 @@ veridelta validate -c veridelta.yaml --schemas
 | :--- | :--- |
 | `-c`, `--config PATH` | Configuration file. Default `veridelta.yaml`. |
 | `-v`, `--verbose` | Print each file opened, connection, read, and pushdown statement on stderr; see [Logging](#logging). |
-| `--schemas` | Also connect, read each side's columns, never its rows, and check the rules against them. |
+| `--schemas` | Also connect, read each side's columns, and check the rules against them. A table is probed without its rows. A CSV, JSON, JSON Lines, Excel, or Avro file is read whole, since its values decide its columns. |
 | `--allow-missing-env` | Read an unset `${NAME}` as the text `NAME`, with a warning, instead of failing. |
 | `--json` | Print the findings as one JSON object on stdout. |
 | `-q`, `--quiet` | Suppress the verdict line on stderr. |
@@ -283,7 +283,7 @@ Each printed rule names its column alone. When a rule governs the column today, 
 
 ## Accepting drift
 
-`veridelta run --baseline accepted.json` accepts the drift the file lists and fails only on drift it does not list, so a change made on purpose stops failing the run while any new drift still fails it:
+`veridelta run --baseline accepted.json` accepts the drift the file lists and fails only on drift it does not list, so a change made on purpose stops failing the run while drift in any other row or column still fails it:
 
 ```json
 {
@@ -294,7 +294,7 @@ Each printed rule names its column alone. When a rule governs the column today, 
 }
 ```
 
-`added` and `removed` list rows by their primary key. `changed` lists a row with the columns whose drift is accepted on it: drift in any other column of that row still counts. The keys are the run's `primary_keys`, as the run compares them, after any rule normalizes them. JSON has no type for a date, so a date key is written as text, such as `"2026-10-07"`, and read back as the key column's type.
+`added` and `removed` list rows by their primary key. `changed` lists a row with the columns whose drift is accepted on it: drift in any other column of that row still counts. The file accepts a row and a column, not a value, so a later change to an accepted cell passes too. The keys are the run's `primary_keys`, as the run compares them, after any rule normalizes them. JSON has no type for a date, so a date key is written as text, such as `"2026-10-07"`, and read back as the key column's type.
 
 Accepted drift is left out of the counts, the verdict, the artifacts, and the reports, and the summary's `accepted_count` says how many rows the file accepted. A run compared where its data is stored accepts `--baseline` too: it fetches a match flag per compared column for the changed rows the file names, and no value; see [Baselines](pushdown.md#baselines). It refuses `--save-baseline`, since it holds no differing columns to write. `veridelta schema baseline` prints the file's JSON Schema.
 

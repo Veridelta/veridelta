@@ -4993,7 +4993,13 @@ def build_server(settings: Settings) -> "MCPServer":
     def validate_config(
         path: Annotated[str, Field(description="The configuration file.")],
         schemas: Annotated[
-            bool, Field(description="Also read each side's columns, but no rows.")
+            bool,
+            Field(
+                description=(
+                    "Also read each side's columns: a table without its rows, and a CSV, "
+                    "JSON, JSON Lines, Excel, or Avro file whole."
+                )
+            ),
         ] = False,
         allow_missing_env: Annotated[
             bool, Field(description="Report an unset ${NAME} as a warning, not an error.")
@@ -5001,8 +5007,8 @@ def build_server(settings: Settings) -> "MCPServer":
     ) -> ValidationReport:
         """Check a Veridelta configuration file for what would stop a run.
 
-        Reads no rows. Returns what `veridelta validate --json` prints: its errors and
-        warnings, each placed in the file where the check can.
+        Returns what `veridelta validate --json` prints: its errors and warnings, each
+        placed in the file where the check can. Opens no data unless `schemas` is set.
         """
         return _answer(
             loaded.tool_error,
@@ -5033,7 +5039,8 @@ def build_server(settings: Settings) -> "MCPServer":
     ) -> SchemaReport:
         """List the columns of one side a Veridelta configuration file names, with their types.
 
-        Reads no rows. Names are as stored, before normalize_column_names or a rename_to.
+        Returns no row. Reads a file whose values decide its types whole, such as a CSV file.
+        Names are as stored, before normalize_column_names or a rename_to.
         """
         return _answer(
             loaded.tool_error,

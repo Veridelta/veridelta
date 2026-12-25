@@ -87,7 +87,7 @@ rules:
     regex_replace: {"[^0-9]": ""}
 ```
 
-In Python, `DiffEngine` compares two `LazyFrame`s with the same settings a file holds:
+In Python, `DiffEngine` compares two `LazyFrame`s with the same settings a file holds. It compares the frames as they are typed, so pass a CSV or JSON Lines file as a `SourceConfig` to `DiffEngine.run_from_configs`, which [types it by every value](https://veridelta.github.io/veridelta/sources/#how-csv-types-are-read), where `pl.scan_csv` reads `00123` as `123`:
 
 ```python
 import polars as pl

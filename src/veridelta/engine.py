@@ -225,6 +225,10 @@ class DiffEngine:
 
     - `DiffEngine(config, source, target).run()` for frames you already hold.
       In-memory `DataFrame` inputs must be wrapped with `.lazy()` first.
+      The frames are compared as they are typed: a CSV or JSON Lines file
+      scanned by the caller keeps Polars' inference from its first rows, so
+      `pl.scan_csv` reads `00123` as `123`. `run_from_configs` types a file
+      by every value.
     - `DiffEngine.run_from_configs(diff, source, target)` for `SourceRef`
       pairs from YAML. File, lakehouse, database, and DuckDB pairs load
       through `LoaderFactory` and run locally. A same-warehouse pair, or a
@@ -435,8 +439,10 @@ class DiffEngine:
         - on a warehouse pair, settings the warehouse refuses for some stored
           names or types, reported as warnings.
 
-        With `schemas`, and no errors so far, each side's columns are read too,
-        but never its rows. Local sides are checked with `validate_rules`; a
+        With `schemas`, and no errors so far, each side's columns are read too.
+        A file whose values decide its columns, such as a CSV or JSON Lines
+        file, is read through for them; no other side has a row read. Local
+        sides are checked with `validate_rules`; a
         database `table` is read with a zero-row probe, and a `query` is not
         run at all. A warehouse pair runs the schema probes a run starts with,
         then compiles every comparison statement without executing it, which

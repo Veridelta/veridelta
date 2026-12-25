@@ -808,8 +808,9 @@ def _add_validate_arguments(validate_parser: argparse.ArgumentParser) -> None:
         "--schemas",
         action="store_true",
         help=(
-            "Also connect, read each side's columns (never its rows), and check the rules "
-            "against them."
+            "Also connect, read each side's columns, and check the rules against them. A "
+            "table is probed without its rows. A CSV, JSON, JSON Lines, Excel, or Avro file "
+            "is read whole, since its values decide its columns."
         ),
     )
     validate_parser.add_argument(

@@ -81,7 +81,7 @@ Pushdown refuses the same keys with the same message, an integer key against a f
 
 One systematic difference is the usual cause: rounding, case, padding, a placeholder for NULL, or a code for each value. `veridelta suggest` and `veridelta crosswalk` find these, with the evidence for each rule they propose. [From drift to rules](from-drift-to-rules.ipynb) walks through both.
 
-A column stored as two types compares as [Column types](../configuration.md#column-types) says: two numbers by exact value, and any other pair by converting the target to the source type, where a value matches only when it converts back to itself.
+A column stored as two types compares as [Column types](../configuration.md#column-types) says: two numbers by exact value, and any other pair by converting the target to the source type, where a value matches only when it converts back to itself. So text that writes a number another way than a float writes itself differs from it, such as the text `20` against the float `20.0` in two Parquet files: give the column a `cast_to: Float64`. A CSV file is spared this against a text column, where its own column is read as text.
 
 ## A value does not fit a date format
 
@@ -116,6 +116,10 @@ When one side stores a time zone and the other does not, the run stops with a `C
 If the side without a zone holds UTC, give the column a `cast_to: Datetime`. It reads the zoned side in UTC and drops the zone, so a `09:00` without a zone matches `09:00` UTC, and differs from `09:00` in New York, which is `14:00` UTC.
 
 If the side without a zone holds local time, export it with its zone. Where it is text, parse it with a `datetime_format` that reads the offset, such as `%Y-%m-%dT%H:%M:%S%z`. A `timezone` rule converts zoned timestamps only, and refuses a column without a zone; see [Dates and timezones](../rules.md#dates-and-timezones).
+
+## Two long numbers in a JSON file match
+
+A JSON or JSON Lines field that holds a fraction in any record is read as 64-bit floats, whole. Each number there with more than about 17 significant digits becomes the nearest float, and so does a whole number past 2**53 in such a field. Two numbers that differ past that digit then match, such as `0.12345678901234567891` against `0.12345678901234567892`, or `9007199254740993` against `9007199254740992` beside a `2.5`. This is a known limit: the same values in two CSV files are compared exactly. Write such a number as a string in the file, as [How JSON, JSON Lines, and Excel types are read](../sources.md#how-json-json-lines-and-excel-types-are-read) says.
 
 ## A SQLite read fails, or its numbers drift
 
