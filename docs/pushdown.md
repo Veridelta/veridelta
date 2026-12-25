@@ -155,7 +155,7 @@ Convert such a column in a view, or compare locally.
 
 ## BigQuery
 
-BigQuery differs from the other warehouses in three ways a comparison can notice:
+The SQL has not yet run in a live BigQuery. BigQuery differs from the other warehouses in three ways a comparison can notice:
 
 - `datetime_format` cannot use `%f`, since BigQuery spells fractional seconds only as part of the seconds. A format with `%z` parses to an aware timestamp, and one without it to a naive one, as in Polars.
 - Comparing columns of different types fails the statement instead of converting one side. Give such a pair a `cast_to`, or set `strict_types`.
@@ -301,6 +301,51 @@ Veridelta opens one connection, the same way a local read does, and runs each st
 - A `HUGEINT` value of 39 digits compares in place. A local read stops on it, since DuckDB hands the column to Polars as a decimal of 38 digits.
 - The column probe reads the type of every column, ignored ones included. A column that Polars cannot read, such as an `INTERVAL`, fails the probe. Compare a view that casts it, such as to `VARCHAR`.
 - The parity suite passed against a live MotherDuck account on 2026-10-16, every case reaching the local run's verdict ([run](https://github.com/Veridelta/veridelta/actions/runs/38974225978)).
+
+### Files larger than memory
+
+A local run joins the two sides in memory, so the memory it needs grows with their rows. DuckDB writes the part of a join that does not fit into a temporary folder. So two Parquet files too large for a local run can be compared inside DuckDB, through two views in one DuckDB file. This route needs the `duckdb` extra.
+
+Create the DuckDB file once, in the folder that holds the Parquet files or above it, with one view for each file:
+
+```python
+import duckdb
+
+with duckdb.connect("/data/compare.duckdb") as connection:
+    connection.execute(
+        "CREATE VIEW legacy AS SELECT * FROM read_parquet('/data/legacy.parquet')"
+    )
+    connection.execute(
+        "CREATE VIEW modern AS SELECT * FROM read_parquet('/data/modern.parquet')"
+    )
+```
+
+Then name each view as a `table`, and set `pushdown: true` on both sides:
+
+```yaml
+source:
+  type: duckdb
+  database: /data/compare.duckdb
+  table: legacy
+  pushdown: true
+
+target:
+  type: duckdb
+  database: /data/compare.duckdb
+  table: modern
+  pushdown: true
+
+primary_keys: ["id"]
+```
+
+`veridelta run` then compares the two files inside DuckDB, under the rules and the limits of this section:
+
+- Write each file's whole path in its view. A relative path in a view, like a relative `database`, resolves from the folder the command runs in.
+- The Parquet files sit in the DuckDB file's folder or under it, since the file reads no other folder.
+- DuckDB uses up to 80% of the memory it finds before it writes to disk, and Veridelta sets no other limit. The temporary folder sits in the system's temporary folder, and needs room for what did not fit.
+- The route lowers the memory a comparison needs. It does not remove the limit.
+
+This route was measured on 2026-12-25, on generated Parquet files of 40 million rows and four columns a side, with 4% of the rows changed. Without a limit, the local run used 4.6 GB and this route 3.7 GB. Under a memory limit of 3 GB, and again of 2 GB, the operating system stopped the local run, and this route finished and reported the drift the files were generated with. Under 1 GB, it stopped both. These are one machine's figures for one shape of data, and no limit to plan by: wider rows and more drift need more.
 
 ## Baselines
 

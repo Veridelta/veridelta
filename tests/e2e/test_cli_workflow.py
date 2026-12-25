@@ -6,9 +6,11 @@
 import contextlib
 import json
 import os
+import platform
 import sqlite3
 import subprocess
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 import duckdb
@@ -266,6 +268,61 @@ primary_keys: [id]
 
         assert result.returncode == 0
         assert "Total Issues:  0" in result.stdout
+
+    def test_e2e_run_record_names_the_data_one_configuration_was_run_on(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure two runs of one configuration on different data leave different records.
+
+        A configuration that names its sides through `${NAME}` has one hash
+        for every pair it is run on, so the record names each side as read,
+        the keys, the engine, and the versions, in the JSON and in both reports.
+        """
+        frame = pl.DataFrame({"id": [1, 2], "val": ["A", "B"]})
+        for folder in ("staging", "production"):
+            (tmp_path / folder).mkdir()
+            frame.write_csv(tmp_path / folder / "source.csv")
+            frame.write_csv(tmp_path / folder / "target.csv")
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text(
+            "source:\n  path: ${VERIDELTA_E2E_DIR}/source.csv\n"
+            "target:\n  path: ${VERIDELTA_E2E_DIR}/target.csv\nprimary_keys: [id]\n"
+        )
+
+        def record(folder: str) -> dict[str, Any]:
+            result = subprocess.run(
+                [
+                    *("veridelta", "run", "-c", str(config_file), "--json", "--quiet"),
+                    *("--html", str(tmp_path / folder / "report.html")),
+                    *("--markdown", str(tmp_path / folder / "summary.md")),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env={**os.environ, "VERIDELTA_E2E_DIR": str(tmp_path / folder)},
+            )
+            assert result.returncode == 0, result.stderr
+            provenance: dict[str, Any] = json.loads(result.stdout)["provenance"]
+            return provenance
+
+        staging, production = record("staging"), record("production")
+
+        assert staging["config_file"] == production["config_file"]
+        assert staging["source"] == {"type": "file", "name": f"{tmp_path / 'staging'}/source.csv"}
+        assert production["target"] == {
+            "type": "file",
+            "name": f"{tmp_path / 'production'}/target.csv",
+        }
+        assert staging["primary_keys"] == ["id"]
+        assert (staging["engine"], staging["dialect"]) == ("local", None)
+        assert staging["python_version"] == platform.python_version()
+        assert staging["polars_version"] == pl.__version__
+        assert staging["platform"] == platform.platform()
+        assert staging["started_at"] <= staging["finished_at"]
+        for report in ("report.html", "summary.md"):
+            text = (tmp_path / "production" / report).read_text(encoding="utf-8")
+            assert f"{tmp_path / 'production'}/source.csv" in text
+            assert f"Polars {pl.__version__}" in text.replace("`", "")
 
     def test_e2e_database_source_reads_its_uri_from_the_environment(self, tmp_path: Path) -> None:
         """Ensure a database source connects through a URI the environment supplies."""

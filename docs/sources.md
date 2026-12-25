@@ -24,16 +24,35 @@ Each connector accepts the fields below and rejects any other key:
 The core package reads files. Every other connector, and Excel files, needs an optional extra:
 
 ```bash
-uv add 'veridelta[snowflake]'
-uv add 'veridelta[databricks]'
-uv add 'veridelta[bigquery]'
-uv add 'veridelta[delta]'
-uv add 'veridelta[iceberg]'
-uv add 'veridelta[database]'
-uv add 'veridelta[duckdb]'
-uv add 'veridelta[excel]'
-uv add 'veridelta[all]'
+pip install 'veridelta[snowflake]'
+pip install 'veridelta[databricks]'
+pip install 'veridelta[bigquery]'
+pip install 'veridelta[delta]'
+pip install 'veridelta[iceberg]'
+pip install 'veridelta[database]'
+pip install 'veridelta[duckdb]'
+pip install 'veridelta[excel]'
+pip install 'veridelta[all]'
 ```
+
+In a uv project, `uv add` takes the same name, as in `uv add 'veridelta[snowflake]'`. Each extra installed alone brings everything its reader imports, PyArrow included.
+
+## What the tests read
+
+Each connector is tested, but not each against the service it reads. This table says what CI connects to, from `tests/integration/` and the CI workflow:
+
+| Source | What the tests read |
+| :--- | :--- |
+| Files in the seven formats, and Delta Lake and Iceberg tables | Files and tables in a local folder, on every run. |
+| A file or a lakehouse table in object storage, such as `s3://`, `gs://`, or `abfss://` | No live or emulated store. The tests check the settings Veridelta passes to the reader, so `storage_options` are tested without a live service. |
+| SQLite and DuckDB files | Real files, on every run. |
+| Postgres, MySQL, MariaDB, ClickHouse, and SQL Server | Live servers in CI: Postgres 16, MySQL 8.4, MariaDB 11.4, ClickHouse 26.8, and SQL Server 2022. |
+| Oracle, and any other scheme ConnectorX reads | No live server. Oracle is tested without a live service. |
+| MotherDuck | A live account, by hand, as [MotherDuck](#motherduck) says. |
+| Snowflake, Databricks, BigQuery, and Redshift | Not yet run against a live service. Their connectors are tested on mock drivers. Their SQL is held to golden files as text, and no test executes it. |
+| Azure SQL and Synapse | Not yet run against a live service. They take the SQL that runs in SQL Server 2022. |
+
+If you run one of the untested sources, [open an issue](https://github.com/Veridelta/veridelta/issues/new/choose) with what you saw, whether it worked or not.
 
 ## Files
 
@@ -41,7 +60,7 @@ A file source reads `path` in one of these formats: `csv`, `parquet`, `json`, `n
 
 `options` go to the matching Polars reader. `{"separator": ";"}` reaches `scan_csv`, and `{"sheet_name": "Q3"}` reaches `read_excel`. [Reader options](#reader-options) lists the ones that matter and the two that are refused.
 
-Most formats are read lazily, in streaming batches. Three are read whole into memory, because Polars has no lazy reader for them:
+Most formats are scanned lazily, so no row is read before the comparison runs. The comparison then joins the two sides in memory, so the memory a run needs grows with the rows on each side. A pair too large for the machine ends when the operating system stops the process, with no message from Veridelta. For such a pair of Parquet files, see [Files larger than memory](pushdown.md#files-larger-than-memory). Three formats are read whole into memory when the run starts, because Polars has no lazy reader for them:
 
 - `json`: a JSON document is one array, which cannot be parsed in parts. Prefer `ndjson` for anything large.
 - `excel`: a spreadsheet is a random-access container. Reading one needs the `excel` extra.
@@ -156,12 +175,19 @@ target:
   table_uri: s3://lake/iceberg/modern_events
   snapshot_id: 883142
   storage_options:
-    AWS_REGION: us-east-1
+    s3.region: us-east-1
 
 primary_keys: ["event_id"]
 ```
 
-`storage_options` is a map of strings passed to the scanner, such as credentials, the region, and other object store settings. An Iceberg `storage_options` key that starts with `py-` or ends with `impl`, such as `py-io-impl` or `s3.retry-strategy-impl`, is refused, since PyIceberg imports the class it names.
+`storage_options` is a map of strings, such as credentials, the region, and other object store settings. The two table formats name their keys differently:
+
+- A Delta Lake table takes the names deltalake reads, such as `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_ENDPOINT_URL`.
+- An Iceberg table takes PyIceberg's names, such as `s3.region`, `s3.access-key-id`, `s3.secret-access-key`, `s3.session-token`, and `s3.endpoint`, or `adls.account-name` and `adls.account-key` in Azure.
+
+PyIceberg reads an Iceberg table's metadata with its own names alone, and ignores any other key without a message. So an Iceberg source that sets `AWS_ENDPOINT_URL` or `AWS_ACCESS_KEY_ID` reads its metadata from the default AWS endpoint, with whatever credentials the machine holds. Polars, which reads the data files, reads PyIceberg's names for the endpoint, the keys, the session token, and the region too, so those names serve both. Neither vocabulary has run against a live or emulated store, as [What the tests read](#what-the-tests-read) says.
+
+An Iceberg `storage_options` key that starts with `py-` or ends with `impl`, such as `py-io-impl` or `s3.retry-strategy-impl`, is refused, since PyIceberg imports the class it names.
 
 An Iceberg `table_uri` is the path or URI of the table's metadata file, or of the table's folder, where `metadata/version-hint.text` names the current metadata file. A catalog identifier, such as `sales.orders`, is refused. Veridelta reads the metadata file itself, with `storage_options` alone, so the table's own properties never choose how its files are read. A property in them that starts with `py-` or ends with `impl` is dropped.
 
@@ -191,7 +217,7 @@ Two Postgres, SQL Server, or Redshift tables on one server can instead be compar
 
 ### Connection string
 
-`uri` is a ConnectorX connection string, such as one that starts with `postgresql://` or `postgres://`, `mysql://` (MariaDB too), `mssql://`, `oracle://`, `redshift://`, `clickhouse://`, or `sqlite://`.
+`uri` is a ConnectorX connection string, such as one that starts with `postgresql://` or `postgres://`, `mysql://` (MariaDB too), `mssql://`, `oracle://`, `redshift://`, `clickhouse://`, or `sqlite://`. Oracle and Redshift are tested without a live server, as [What the tests read](#what-the-tests-read) says.
 
 A SQLite URI is followed by a file path, as in `sqlite:///srv/data/legacy.db`, or `sqlite://C:/data/legacy.db` on Windows. The path must name an existing file. Veridelta refuses a missing one, which ConnectorX would otherwise create as an empty database. A relative path is read from the working directory. The whole path is a file name: `~` is not expanded, and text such as `file:` or `?mode=ro` is read as part of the name, not as a SQLite URI. Veridelta follows the links in the path before it opens the file, so a `..` after a link climbs from the folder the link leads to, as the operating system reads the path. On Windows, it opens a path on another machine, such as `sqlite:////host/share/x.db`, as written, and `veridelta mcp` refuses one. Write the scheme as `sqlite` alone: ConnectorX also reads a scheme such as `sqlite+pysqlite` as SQLite, and Veridelta refuses it.
 
@@ -363,7 +389,7 @@ Polars has no type for `INTERVAL` or `UNION`, alone or inside a `STRUCT`, list, 
 
 ## Warehouses
 
-A Snowflake, Databricks, or BigQuery source names a `table` in that warehouse. Two tables on one connection are compared inside the warehouse, and a warehouse table pairs with nothing else; see [Pushdown](pushdown.md).
+A Snowflake, Databricks, or BigQuery source names a `table` in that warehouse. Two tables on one connection are compared inside the warehouse, and a warehouse table pairs with nothing else; see [Pushdown](pushdown.md). None of the three has yet run against a live service, as [What the tests read](#what-the-tests-read) says.
 
 For Snowflake and Databricks, `table` is one to three unquoted identifier segments: `EVENTS`, `schema.table`, or `catalog.schema.table`. This pair compares two Snowflake tables:
 

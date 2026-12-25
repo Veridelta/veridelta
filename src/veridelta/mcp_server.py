@@ -97,6 +97,7 @@ from veridelta.exceptions import (
     ConfigLocation,
     ConnectorError,
     VerideltaError,
+    failed_import,
     may_quote_data,
     missing_extra,
 )
@@ -1631,7 +1632,7 @@ def _table_files(
     try:
         return (yield from files)
     except ImportError as exc:
-        raise ConnectorError(missing_extra(extra, f"Reading a {kind}")) from exc
+        raise ConnectorError(failed_import(extra, f"Reading a {kind}", exc)) from exc
     except Exception as exc:
         where = shown_location(config.table_uri)
         # deltalake, PyIceberg, and PyArrow can quote a value from the table's files, where
@@ -4852,15 +4853,61 @@ def _mask(text: str) -> str:
     return text if pattern is None else pattern.sub("***", text)
 
 
-def _masked(value: Any) -> Any:
-    """Mask the recorded values in every string of an answer, the keys of a mapping included."""
+_QUOTED: Final = r"""(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")"""
+"""One text as Python writes it in a list: in either quote, with each escape."""
+
+_ENUM_OPENS: Final = "Enum(categories="
+"""How Polars opens an Enum type's name, before the categories."""
+
+_ENUM_TYPE: Final = re.compile(
+    rf"{re.escape(_ENUM_OPENS)}\[(?:{_QUOTED}(?:, {_QUOTED})*)?\]\)", re.DOTALL
+)
+"""An Enum type as Polars 1.39.3 to 2.2.0 name it, alone or inside a `List` or a `Struct`.
+
+Polars writes the categories as Python writes a list of text, and the
+categories are the values the column can hold. `describe_side` returns each
+type's name, and a check that refuses a rule names the column's type in its
+message."""
+
+_ENUM_CUT: Final = "Enum, and what follows this type is left out"
+"""What ends a text whose Enum type is not written as `_ENUM_TYPE` reads one."""
+
+
+_OTHER_ENUM: Final = "Enum (other categories)"
+"""How a text names an Enum type whose categories differ from those of the first it names."""
+
+
+def _without_categories(text: str) -> str:
+    """Name each Enum type in a text as `Enum`, without the categories, which are values.
+
+    A type whose categories differ from those of the first type in the text
+    reads `Enum (other categories)`, so a message that refuses two Enum types
+    as different still says why, and shows no category. A type written some
+    other way, such as one a message quotes again or one a mask has cut, ends
+    the text there, so no category passes for want of a match.
+    """
+    first: str | None = None
+
+    def named(found: re.Match[str]) -> str:
+        """Name one type, apart from the first when its categories differ."""
+        nonlocal first
+        first = found.group() if first is None else first
+        return "Enum" if found.group() == first else _OTHER_ENUM
+
+    text = _ENUM_TYPE.sub(named, text)
+    cut = text.find(_ENUM_OPENS)
+    return text if cut < 0 else f"{text[:cut]}{_ENUM_CUT}"
+
+
+def _masked(value: Any, mask: Callable[[str], str]) -> Any:
+    """Apply `mask` to every string of an answer, the keys of a mapping included."""
     if isinstance(value, str):
-        return _mask(value)
+        return mask(value)
     if isinstance(value, dict):
         mapping = cast("dict[str, Any]", value)
-        return {_masked(key): _masked(item) for key, item in mapping.items()}
+        return {_masked(key, mask): _masked(item, mask) for key, item in mapping.items()}
     if isinstance(value, list):
-        return [_masked(item) for item in cast("list[object]", value)]
+        return [_masked(item, mask) for item in cast("list[object]", value)]
     return value
 
 
@@ -4878,9 +4925,11 @@ def _answer(
     file. The SDK passes only a `ToolError`'s message on to the agent, so
     every failure becomes one, named as `run --json` names it, with the
     values masked there too. Unless `row_values` is set, a message that can
-    quote the data is left out. Each URL in a failure's message then loses
-    its query, which can hold a credential the reader signed with. The
-    masking comes first, so a value that holds a `?` is masked whole.
+    quote the data is left out, and each Enum type in the answer or the
+    message is named without its categories, which are values of its column.
+    Each URL in a failure's message then loses its query, which can hold a
+    credential the reader signed with. The masking comes first, so a value
+    that holds a `?` is masked whole.
 
     A projected token file rotates about hourly, so each call masks the
     token each file holds as the call starts, and none it held before, which
@@ -4889,6 +4938,11 @@ def _answer(
     """
     tokens = _TOKENS.set(frozenset(_token_file_values(os.environ)))
     token = _RECORDED.set(recorded)
+
+    def shown(text: str) -> str:
+        """Mask a text, and name its Enum types without categories unless rows may be shown."""
+        return _mask(text if row_values else _without_categories(text))
+
     try:
         try:
             # A reader masks its own secrets in a driver's message, and one written
@@ -4898,8 +4952,8 @@ def _answer(
         except (Exception, PanicException) as exc:
             # A panic in Polars is no `Exception`, and would stop the server instead.
             failure = _failure(exc, row_values=row_values)
-            raise tool_error(without_queries(_mask(failure))) from exc
-        return cast("_R", _masked(result))
+            raise tool_error(without_queries(shown(failure))) from exc
+        return cast("_R", _masked(result, shown))
     finally:
         _RECORDED.reset(token)
         _TOKENS.reset(tokens)

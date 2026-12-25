@@ -32,6 +32,7 @@ import polars as pl
 from veridelta.exceptions import ConfigError
 from veridelta.models import (
     ColumnRules,
+    ComparedSide,
     DiffResult,
     DiffSummary,
     HashedFile,
@@ -902,14 +903,50 @@ def _hashed_file_html(file: HashedFile | None) -> str:
     return f"<code>{_escape(file.path)}</code> &middot; SHA-256 <code>{file.sha256}</code>"
 
 
+def _side_html(side: ComparedSide | None) -> str:
+    """Render one side the run compared as its name and its type, or as absent."""
+    if side is None:
+        return _ABSENT
+    name = "not named" if side.name is None else f"<code>{_escape(side.name)}</code>"
+    return f"{name} &middot; type <code>{side.type}</code>"
+
+
+def _engine_text(provenance: RunProvenance) -> str | None:
+    """Name the engine that ran, with a pushdown run's SQL dialect, or None when not recorded."""
+    if provenance.engine is None or provenance.dialect is None:
+        return provenance.engine
+    return f"{provenance.engine}, in {provenance.dialect} SQL"
+
+
+def _environment_parts(provenance: RunProvenance) -> list[tuple[str, str]]:
+    """List the Python, the Polars, and the platform the record names, each with its label."""
+    named = [
+        ("Python ", provenance.python_version),
+        ("Polars ", provenance.polars_version),
+        ("", provenance.platform),
+    ]
+    return [(label, value) for label, value in named if value is not None]
+
+
 def _run_record_html(provenance: RunProvenance | None) -> str:
     """Render what the run read and where it ran, or nothing for a result without a record.
 
     Each value is escaped, and the CI run's URL is one the model holds to https
-    with no quote, so it can sit in an `href`.
+    with no quote, so it can sit in an `href`. The model holds a side's type
+    and the dialect to lowercase words.
     """
     if provenance is None:
         return ""
+    keys = _ABSENT
+    if provenance.primary_keys is not None:
+        keys = ", ".join(f"<code>{_escape(key)}</code>" for key in provenance.primary_keys)
+    environment = ", ".join(
+        f"{label}{_escape(value)}" for label, value in _environment_parts(provenance)
+    )
+    finished = ""
+    if provenance.finished_at is not None:
+        ended = provenance.finished_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        finished = f", finished {ended}"
     commit = _ABSENT
     if provenance.commit_sha is not None:
         tree_state = _TREE_STATES[provenance.working_tree_clean]
@@ -919,12 +956,18 @@ def _run_record_html(provenance: RunProvenance | None) -> str:
         url = _escape(provenance.ci_run_url)
         ci_run = f'<a href="{url}">{url}</a>'
     started = provenance.started_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    version = _escape(provenance.veridelta_version)
     fields = [
+        ("Source", _side_html(provenance.source)),
+        ("Target", _side_html(provenance.target)),
+        ("Primary keys", keys),
+        ("Engine", _engine_text(provenance) or _ABSENT),
         ("Configuration", _hashed_file_html(provenance.config_file)),
         ("Baseline", _hashed_file_html(provenance.baseline_file)),
         ("Commit", commit),
         ("CI run", ci_run),
-        ("Run by", f"Veridelta {_escape(provenance.veridelta_version)}, started {started}"),
+        ("Run by", f"Veridelta {version}, started {started}{finished}"),
+        ("Environment", environment or _ABSENT),
     ]
     rows = "".join(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields)
     return (
@@ -1576,7 +1619,10 @@ def render_markdown(result: DiffResult, *, max_rows: int = 0) -> str:
 
 
 def _run_record_lines(provenance: RunProvenance | None) -> list[str]:
-    """Name the run record's hashes, commit, and CI run in one line, or nothing when it has none."""
+    """Name the run record's hashes, commit, and CI run in one line, or nothing when it has none.
+
+    A second line names what was compared, when the record holds it.
+    """
     if provenance is None:
         return []
     parts: list[str] = []
@@ -1590,7 +1636,33 @@ def _run_record_lines(provenance: RunProvenance | None) -> list[str]:
         parts.append(f"commit `{provenance.commit_sha}`")
     if provenance.ci_run_url is not None:
         parts.append(f"[CI run]({provenance.ci_run_url})")
-    return ["", f"Run record: {', '.join(parts)}."] if parts else []
+    lines = ["", f"Run record: {', '.join(parts)}."] if parts else []
+    compared = _compared_parts(provenance)
+    return [*lines, "", f"Compared: {'; '.join(compared)}."] if compared else lines
+
+
+def _compared_parts(provenance: RunProvenance) -> list[str]:
+    """Name the sides, the keys, the engine, and the versions the run record holds.
+
+    A name, a key, and a version are written as code, so none can open a link
+    or a comment. The model holds a side's type and the dialect to lowercase
+    words.
+    """
+    parts: list[str] = []
+    for role, side in (("source", provenance.source), ("target", provenance.target)):
+        if side is not None:
+            name = "not named" if side.name is None else _markdown_code(side.name)
+            parts.append(f"{role} {name} ({side.type})")
+    if provenance.primary_keys is not None:
+        keys = ", ".join(_markdown_code(key) for key in provenance.primary_keys)
+        parts.append(f"primary keys {keys}")
+    engine = _engine_text(provenance)
+    if engine is not None:
+        parts.append(f"engine {engine}")
+    environment = _environment_parts(provenance)
+    if environment:
+        parts.append(", ".join(f"{label}{_markdown_code(value)}" for label, value in environment))
+    return parts
 
 
 def _top_columns(summary: DiffSummary) -> list[tuple[str, int]]:

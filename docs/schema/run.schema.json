@@ -2,6 +2,36 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://veridelta.github.io/veridelta/schema/run.schema.json",
   "$defs": {
+    "ComparedSide": {
+      "additionalProperties": false,
+      "description": "One side a run compared: its source type, and its name with anything secret left out.\n\nAttributes:\n    type (str): The side's `type` in the configuration, such as `file`,\n        `delta`, or `snowflake`.\n    name (str | None): The file's path, or the table's URI or name. A URL\n        holds no query and no login. A warehouse, database, or DuckDB\n        table is named as configured, without its connection. None for a\n        `query`, whose text is never recorded, and for a location that\n        cannot be shown without a secret.",
+      "properties": {
+        "type": {
+          "description": "The side's `type` in the configuration.",
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "title": "Type",
+          "type": "string"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The path, URI, or table, without a query or a login, or null for a query.",
+          "title": "Name"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "ComparedSide",
+      "type": "object"
+    },
     "HashedFile": {
       "additionalProperties": false,
       "description": "A file a run read: the path it was given, and the SHA-256 of its bytes.\n\nAttributes:\n    path (str): The path as given on the command line, so a relative path\n        stays relative and names no folder outside the project.\n    sha256 (str): The SHA-256 of the file's bytes, as 64 lowercase hex\n        digits, the form `sha256sum` prints.",
@@ -27,7 +57,7 @@
     },
     "RunProvenance": {
       "additionalProperties": false,
-      "description": "What a run read and where it ran, so a verdict can be traced to its inputs.\n\nGit and GitHub keep who changed a rule and who approved a run. The hashes\nand the commit here tie a verdict to them: a reviewer recomputes a hash, or\nopens the commit, to check that the report judged what was approved. A field\nstays empty when its source is missing, such as git outside a repository.\n\nAttributes:\n    veridelta_version (str): The Veridelta release that ran.\n    started_at (datetime): When the run started, with its time zone.\n    config_file (HashedFile | None): The configuration file, or None for a\n        run of two files and `--key`.\n    baseline_file (HashedFile | None): The `--baseline` file, or None.\n    commit_sha (str | None): The commit checked out where the run started,\n        or GitHub Actions' `GITHUB_SHA` without git.\n    working_tree_clean (bool | None): Whether no tracked file differed from\n        that commit, or None when git could not tell.\n    ci_run_url (str | None): The GitHub Actions run, over https, or None\n        outside one. It holds no space, quote, bracket, or parenthesis, so it\n        links safely in Markdown and HTML.",
+      "description": "What a run read and where it ran, so a verdict can be traced to its inputs.\n\nGit and GitHub keep who changed a rule and who approved a run. The hashes\nand the commit here tie a verdict to them: a reviewer recomputes a hash, or\nopens the commit, to check that the report judged what was approved. The\nsides, the keys, the engine, and the versions say what was compared and\nwhat computed the verdict. They name the data and do not fingerprint it: a\nfile or a table that changes under one name reads the same here. A field\nstays empty when its source is missing, such as git outside a repository.\n\nAttributes:\n    veridelta_version (str): The Veridelta release that ran.\n    started_at (datetime): When the run started, with its time zone.\n    finished_at (datetime | None): When the comparison finished, with its\n        time zone, or None on a record that was not stamped.\n    source (ComparedSide | None): The source side's type and name.\n    target (ComparedSide | None): The target side's type and name.\n    primary_keys (tuple[str, ...] | None): The key columns, as the\n        configuration names them.\n    engine (Literal[\"local\", \"pushdown\"] | None): `local` for a comparison\n        in Polars, `pushdown` for one inside the database or warehouse.\n    dialect (str | None): The SQL dialect a pushdown run compiled to, such\n        as `snowflake` or `postgres`, or None for a local run.\n    python_version (str | None): The Python release that ran, such as\n        `3.12.3`.\n    polars_version (str | None): The Polars release that ran.\n    platform (str | None): The operating system and machine type, as\n        Python's `platform.platform()` names them. It holds no host name.\n    config_file (HashedFile | None): The configuration file, or None for a\n        run of two files and `--key`.\n    baseline_file (HashedFile | None): The `--baseline` file, or None.\n    commit_sha (str | None): The commit checked out where the run started,\n        or GitHub Actions' `GITHUB_SHA` without git.\n    working_tree_clean (bool | None): Whether no tracked file differed from\n        that commit, or None when git could not tell.\n    ci_run_url (str | None): The GitHub Actions run, over https, or None\n        outside one. It holds no space, quote, bracket, or parenthesis, so it\n        links safely in Markdown and HTML.",
       "properties": {
         "veridelta_version": {
           "description": "The Veridelta release that ran.",
@@ -39,6 +69,130 @@
           "format": "date-time",
           "title": "Started At",
           "type": "string"
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "When the comparison finished, with its time zone, or null.",
+          "title": "Finished At"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ComparedSide"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The source side's type and name, or null."
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ComparedSide"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The target side's type and name, or null."
+        },
+        "primary_keys": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The key columns, as the configuration names them, or null.",
+          "title": "Primary Keys"
+        },
+        "engine": {
+          "anyOf": [
+            {
+              "enum": [
+                "local",
+                "pushdown"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "`local` for a comparison in Polars, `pushdown` for one inside the database.",
+          "title": "Engine"
+        },
+        "dialect": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9_]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The SQL dialect a pushdown run compiled to, or null for a local run.",
+          "title": "Dialect"
+        },
+        "python_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The Python release that ran, or null.",
+          "title": "Python Version"
+        },
+        "polars_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The Polars release that ran, or null.",
+          "title": "Polars Version"
+        },
+        "platform": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The operating system and machine type, with no host name, or null.",
+          "title": "Platform"
         },
         "config_file": {
           "anyOf": [

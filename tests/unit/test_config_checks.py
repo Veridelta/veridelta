@@ -157,7 +157,8 @@ class TestConfigChecks:
             (
                 "error",
                 f"Reading the source needs the optional '{extra}' extra, which is not "
-                f"installed. Install it with: uv add 'veridelta[{extra}]'",
+                f"installed. Install it with: pip install 'veridelta[{extra}]', or with uv: "
+                f"uv add 'veridelta[{extra}]'",
             )
         ]
 
@@ -227,7 +228,8 @@ class TestConfigChecks:
             (
                 "error",
                 f"Reading the source and target needs the optional '{extra}' extra, which "
-                f"is not installed. Install it with: uv add 'veridelta[{extra}]'",
+                f"is not installed. Install it with: pip install 'veridelta[{extra}]', or with "
+                f"uv: uv add 'veridelta[{extra}]'",
             )
         ]
 

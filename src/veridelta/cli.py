@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, get_args
 
 from veridelta import __version__
-from veridelta._provenance import collect_provenance
+from veridelta._provenance import collect_provenance, finished
 from veridelta._terminal import printable, printable_text, printable_yaml
 from veridelta.config import config_json_schema, files_config, load_config
 from veridelta.engine import (
@@ -281,11 +281,19 @@ def _compare(args: argparse.Namespace) -> int:
 
         baseline = None if args.baseline is None else Baseline.read(args.baseline)
         baseline_path = None if args.baseline is None else str(args.baseline)
-        provenance = collect_provenance(config_path, baseline_path, started_at=started_at)
+        provenance = collect_provenance(
+            config_path,
+            baseline_path,
+            started_at=started_at,
+            diff=diff_config,
+            source=source_config,
+            target=target_config,
+        )
         _progress("Comparing...", quiet=quiet)
         result = DiffEngine.run_from_configs(
             diff_config, source_config, target_config, baseline=baseline, provenance=provenance
         )
+        result = finished(result, datetime.now(UTC))
         summary = result.summary
 
         if not args.json:

@@ -11,10 +11,10 @@ Each section starts from what you see, then gives the cause and the change that 
 ## An extra is not installed
 
 ```text
-Reading the source needs the optional 'snowflake' extra, which is not installed. Install it with: uv add 'veridelta[snowflake]'
+Reading the source needs the optional 'snowflake' extra, which is not installed. Install it with: pip install 'veridelta[snowflake]', or with uv: uv add 'veridelta[snowflake]'
 ```
 
-The core package reads files. Every other kind of source, and Excel files, reads through an optional extra. Install the one the message names, with `uv add 'veridelta[snowflake]'` or `pip install 'veridelta[snowflake]'`. `veridelta validate` reports every missing extra without connecting. [Sources](../sources.md) names the extra for each kind of source.
+The core package reads files. Every other kind of source, and Excel files, reads through an optional extra. Install the one the message names, with `pip install 'veridelta[snowflake]'`, or with `uv add 'veridelta[snowflake]'` in a uv project. `veridelta validate` reports every missing extra without connecting. When an extra is installed and one module it reads through is not, the message names that module, as in `could not import the module 'pyarrow'`, and the same command installs it. [Sources](../sources.md) names the extra for each kind of source.
 
 ## A primary key repeats
 

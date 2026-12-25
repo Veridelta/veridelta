@@ -57,9 +57,13 @@ _RUN_RECORD = RunProvenance(
 def recorded_run(mocker: MockerFixture) -> MagicMock:
     """Replace `collect_provenance`, which hashes files and runs git, with a fixed record.
 
+    `finished` passes the result on as it is, since most tests here give `run`
+    a mock in place of a result, and the time a run ends changes on each one.
+
     Returns:
         MagicMock: The mock, which a test reads to check what `run` passed.
     """
+    mocker.patch("veridelta.cli.finished", side_effect=lambda result, _at: result)
     return mocker.patch("veridelta.cli.collect_provenance", return_value=_RUN_RECORD)
 
 
@@ -133,6 +137,29 @@ class TestCommandLineInterface:
         recorded_run.assert_called_once()
         assert recorded_run.call_args.args == ("dummy.yaml", "accepted.json")
         assert recorded_run.call_args.kwargs["started_at"].tzinfo is UTC
+
+    def test_it_records_what_it_compares_and_when_it_finished(
+        self, mocker: MockerFixture, default_args: argparse.Namespace, recorded_run: MagicMock
+    ) -> None:
+        """Ensure the record gets the settings and both sides, and the reports get the stamped result."""
+        diff_config = MagicMock(output_path=None)
+        mocker.patch("veridelta.cli.load_config", return_value=(diff_config, 1, 2))
+        mock_engine = mocker.patch("veridelta.cli.DiffEngine")
+        stamped = MagicMock(summary=MagicMock(is_match=True))
+        stamp = mocker.patch("veridelta.cli.finished", return_value=stamped)
+        write_html = mocker.patch("veridelta.cli.write_html")
+        default_args.html = "report.html"
+
+        run(default_args)
+
+        kwargs = recorded_run.call_args.kwargs
+        assert (kwargs["diff"], kwargs["source"], kwargs["target"]) == (diff_config, 1, 2)
+        stamp.assert_called_once()
+        result, ended = stamp.call_args.args
+        assert result is mock_engine.run_from_configs.return_value
+        assert ended.tzinfo is UTC
+        assert ended >= kwargs["started_at"]
+        assert write_html.call_args.args[0] is stamped
 
     def test_it_records_no_configuration_file_for_two_files(
         self, mocker: MockerFixture, default_args: argparse.Namespace, recorded_run: MagicMock

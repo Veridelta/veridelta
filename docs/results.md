@@ -100,12 +100,21 @@ With `report_top_columns_limit: 0`, the text report and the Markdown summary kee
 
 ### Run record
 
-The run record ties a verdict to the files it judged, the commit they came from, and the CI run that judged them. Git and GitHub keep who changed a rule and who approved a run. The record's hashes and commit point at those, so a reviewer can check that a report judged what they approve. `veridelta run` writes it under `provenance`:
+The run record ties a verdict to the files it judged, the commit they came from, and the CI run that judged them. Git and GitHub keep who changed a rule and who approved a run. The record's hashes and commit point at those, so a reviewer can check that a report judged what they approve. It also names the two sides that were compared, the primary keys, the engine, and the Python, Polars, and platform that computed the verdict. `veridelta run` writes it under `provenance`:
 
 ```json
 "provenance": {
-  "veridelta_version": "0.41.2",
+  "veridelta_version": "0.45.0",
   "started_at": "2026-10-07T08:50:13Z",
+  "finished_at": "2026-10-07T08:50:21Z",
+  "source": {"type": "file", "name": "exports/legacy.parquet"},
+  "target": {"type": "file", "name": "s3://lake/modern/orders.parquet"},
+  "primary_keys": ["order_id"],
+  "engine": "local",
+  "dialect": null,
+  "python_version": "3.12.3",
+  "polars_version": "2.2.0",
+  "platform": "Linux-6.8.0-x86_64-with-glibc2.39",
   "config_file": {"path": "veridelta.yaml", "sha256": "9f2c...e41a"},
   "baseline_file": null,
   "commit_sha": "abc1234...",
@@ -118,11 +127,22 @@ The run record ties a verdict to the files it judged, the commit they came from,
 | :--- | :--- |
 | `veridelta_version` | The Veridelta release that ran. |
 | `started_at` | When the run started, in UTC. |
+| `finished_at` | When the comparison finished, in UTC, before any report is written. |
+| `source`, `target` | Each side's `type`, such as `file`, `delta`, or `snowflake`, and its `name`: the file's path, or the table's URI or name, after any `${NAME}` is expanded. A URL keeps its scheme, host, and path, and loses its query and its login. A warehouse, database, or DuckDB table is named as configured, without its connection, so the same table name on two servers reads the same. `name` is `null` for a `query`, whose text is never recorded. |
+| `primary_keys` | The key columns, as the configuration names them. |
+| `engine` | `local` for a comparison in Polars, or `pushdown` for one [inside the database or warehouse](pushdown.md). |
+| `dialect` | The SQL dialect a pushdown run compiled to: `snowflake`, `databricks`, `bigquery`, `duckdb`, `postgres`, `tsql`, or `redshift`. `null` for a local run. |
+| `python_version`, `polars_version` | The Python and Polars releases that ran, such as `3.12.3` and `2.2.0`. A verdict follows Polars' casts, so two runs on different Polars releases can differ. |
+| `platform` | The operating system and machine type, as Python's `platform.platform()` names them. It holds no host name. |
 | `config_file` | The configuration file's path as given and the SHA-256 of its bytes. `null` for a run of two files and `--key`. |
 | `baseline_file` | The `--baseline` file's path and SHA-256, or `null`. |
 | `commit_sha` | The commit checked out where the run started, from `git rev-parse HEAD`. With git 2.38 or later, git takes a bare repository only when `GIT_DIR` names it, so a folder of files shaped like one names no commit. Without git, GitHub Actions' `GITHUB_SHA`. `null` outside both. |
 | `working_tree_clean` | Whether no tracked file differed from that commit, from `git status`. Untracked files, such as the run's own reports, do not count. `null` when git cannot tell. |
 | `ci_run_url` | The GitHub Actions run, built from `GITHUB_SERVER_URL`, `GITHUB_REPOSITORY`, `GITHUB_RUN_ID`, and `GITHUB_RUN_ATTEMPT`. `null` outside GitHub Actions, or when a variable has an unexpected shape. |
+
+The record names the data and does not fingerprint it. A file or a table that changes under one name leaves the same record, so the record cannot prove that two runs read the same rows. A configuration that names its sides through `${NAME}` has one hash for every pair it runs on. `source` and `target` tell those runs apart for a file and for a Delta Lake or Iceberg table, whose path or URI is recorded. They do not for a database, a DuckDB file, or a warehouse: a `${NAME}` in a `uri`, a `database`, or a connection field leaves the same record on staging and on production. Name the environment in the table itself there, such as a `${NAME}` in the schema of `table`, or keep one configuration file for each environment, so the hash differs.
+
+The HTML report lists every field at its foot. The Markdown summary names the hashes, the commit, and the CI run in a line that starts `Run record:`, and the sides, the keys, the engine, and the versions in a line that starts `Compared:`.
 
 [Tracing a verdict](traceability.md) shows how the record joins signed commits, code owner reviews, and attestations. The record holds no user name, and a path stays as it was given, so a relative path names no folder outside the project. A field Veridelta cannot fill stays `null` and never fails the run. To check a hash, run `sha256sum` on the file at the recorded commit:
 
@@ -130,7 +150,7 @@ The run record ties a verdict to the files it judged, the commit they came from,
 git show abc1234:veridelta.yaml | sha256sum
 ```
 
-`DiffEngine.run_from_configs` takes a record as `provenance`, and sets it on the summary unchanged. `HashedFile` and `RunProvenance` import from `veridelta.models`.
+`DiffEngine.run_from_configs` takes a record as `provenance`, and sets it on the summary unchanged. `HashedFile`, `ComparedSide`, and `RunProvenance` import from `veridelta.models`.
 
 ## Rows
 

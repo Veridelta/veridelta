@@ -3,7 +3,7 @@ type: Rule
 title: Testing rules
 description: How the suite is laid out, where fixtures and markers go, how the parity suite is run, and the coverage gate, under tests/.
 status: stable
-generated: { by: claude-code, at: 2026-10-07T01:07:07Z }
+generated: { by: claude-code, at: 2026-12-25T05:29:40Z }
 applies_to: [tests/]
 ---
 
@@ -23,4 +23,4 @@ These rules apply to every change under `tests/`, on top of the root [AGENTS.md]
 - `tests/integration/test_seeded_drift.py` holds both engines to a ledger of drift seeded on purpose, built by `seeded_drift.py`. A change to what a rule forgives adds a pair of cases there: the drift reported with no rule, and forgiven under it.
 - `tests/integration/test_suggest_benchmark.py` holds `suggest` and `crosswalk` to one wide table of injected noise and decoys. A change to what either proposes adds a noise column it must explain exactly, or a decoy it must leave alone, with a test that a looser setting falls for the decoy.
 - Mock only external side effects. Use real `polars.DataFrame` instances for tabular computations.
-- Coverage gates: 90% of the package (`fail_under` in `pyproject.toml`), and 100% branch coverage of the modules `CORE_MODULES` names in the `Makefile`, which `make test` and CI both enforce.
+- Coverage gates: 100% of the package, lines and branches both (`fail_under` and `branch` in `pyproject.toml`), and 100% of the modules `CORE_MODULES` names in the `Makefile`, checked a second time by `make test` and CI.

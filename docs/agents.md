@@ -49,10 +49,10 @@ An AI agent, such as a coding assistant, runs Veridelta through its command line
 
 ## MCP server
 
-`veridelta mcp` serves steps 1, 2, 5, and 6 above as [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) tools, so an agent's host can call them without a shell. Two more tools list a side's columns and read the rows that differ. The server needs the `mcp` extra:
+`veridelta mcp` serves steps 1, 2, 5, and 6 above as [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) tools, so an agent's host can call them without a shell. Two more tools list a side's columns and read the rows that differ. The server is experimental: its tools, flags, and refusals sit outside any stability promise and can change in any release. The server needs the `mcp` extra:
 
 ```bash
-uv add 'veridelta[mcp]'
+pip install 'veridelta[mcp]'   # in a uv project: uv add 'veridelta[mcp]'
 ```
 
 Register the server with the host from the folder that holds the configuration files. In Claude Code, this command does it:
@@ -95,7 +95,7 @@ Where Veridelta is installed without uv, the command is `veridelta mcp` itself. 
 | :--- | :--- | :--- |
 | `validate_config` | What `veridelta validate --json` prints: `config`, `valid`, `errors`, `warnings`, and `findings`, which place each one in the file. Its `schemas` and `allow_missing_env` arguments work as the command's flags do. | No rows. With `schemas`, each side's columns. |
 | `run_comparison` | The [summary](results.md#summary) that `veridelta run --json` prints, with three more fields: `verdict`, which is `match` or `drift`; `exit_code`, which is `0` or `1` as the command exits; and `artifacts_written`. | Both sides. |
-| `describe_schema` | One side's `columns`, each name as stored mapped to its type as Polars names it, such as `Int64`, and the `side`. Its `side` argument is `source` or `target`. | That side's columns, and no rows. A side that reads a `query` is refused, since only running it would name its columns. |
+| `describe_schema` | One side's `columns`, each name as stored mapped to its type as Polars names it, such as `Int64`, and the `side`. Its `side` argument is `source` or `target`. An Enum type reads `Enum`, without its categories, unless the server was started with `--allow-row-values`. Where one name or one message holds two Enum types with different categories, the second reads `Enum (other categories)`. | That side's columns, and no rows. A side that reads a `query` is refused, since only running it would name its columns. |
 | `read_discrepancies` | The rows of one `kind`, `added`, `removed`, or `changed`, up to `limit`, 20 by default: `kind`, `total`, `rows`, `truncated`, and `keys_only`, which is true when the pair was compared in place, so each row holds its primary key alone. | Both sides, since each call runs the comparison. Only on a server started with `--allow-row-values`. |
 | `propose_value_maps` | What `veridelta crosswalk --json` prints, as `proposals`, with `total` and `truncated`. Its `min_confidence`, `min_support`, and `sample_fraction` arguments work as the command's flags do. | Both sides. Only on a server started with `--allow-row-values`. |
 | `suggest_rules` | What `veridelta suggest --json` prints, as `suggestions`, with `total` and `truncated`. Its `max_share` argument works as the command's `--max-share` does. Each suggestion's `examples` hold primary keys from the data. | Both sides, read locally, so a pair compared in place is refused. Only on a server started with `--allow-row-values`. |
@@ -200,6 +200,35 @@ would make order 1006 pass. That's your decision to make; I haven't added the ru
 
 </details>
 
+### Threat model
+
+The threat model says whom the server's controls are built against, what they protect, and what they leave open.
+
+The attacker is an agent steered by text it read, such as a file, a web page, or a tool's answer that carries instructions its user never gave. It acts with every tool its host gives it. Those often include file tools of its own, so it can write a configuration file and a data file under a root. The person who starts the server is trusted, and so are the machine, the flags, and the environment the server starts with.
+
+A server started without `--allow-row-values` protects three things:
+
+- Row values stay out of what a tool returns. An answer holds counts, column names, and types, and the tools that return rows refuse. One case passes: a first row of plain words, in a file with no header row, reads as column names. The bullets on a file's column names under [Controls](#controls) say which rows pass. Keep such a file out of the roots, since an agent that writes the configuration can leave out `has_header: false`.
+- Files outside the roots are not read, and neither is a host the server was not started with.
+- Credentials in the server's environment are not echoed. An answer masks each one.
+
+It does not keep the data from an agent that asks many questions:
+
+- The counts a comparison returns are computed from the rows. An agent that can write a file under a root writes a guess there and compares it with a side it cannot read. `column_mismatches`, `changed_count`, `added_count`, and `removed_count` then say whether the guess matched. One question at a time, the agent learns the values. In a test, 332 calls to `run_comparison` recovered three names through a server started with `--root` alone.
+- No rule and no reader option opens this, so refusing one would not close it. A plain comparison with a file the agent wrote answers yes or no for each row.
+- The time a call takes and the mask are in the same class, as the bullet on masking under [Controls](#controls) says.
+
+This matters where the server reads data the agent cannot read with tools of its own, such as a database on an allowed host that only the server's credentials open. An agent that can already read both sides learns nothing more from the counts.
+
+So run the server in one of two ways:
+
+- Where a side holds data the agent must not learn, give the server no folder the agent can write to. Start it with roots that hold configurations a person wrote, and keep the agent's file tools out of them.
+- Otherwise, treat the server as able to reveal whatever it can read. Allow it only the folders and hosts whose data the agent may learn.
+
+`--allow-row-values` decides whether values appear in the text of an answer, which a transcript or a log keeps. It is not a boundary against an agent that sets out to learn them. To report a way past what this section says the server protects, follow the [security policy](https://github.com/Veridelta/veridelta/blob/main/SECURITY.md).
+
+### Controls
+
 The person who starts the server decides what it may read, and no tool call can change that:
 
 - Each `--root` names a folder the tools may read configuration files from, and a path outside every root fails the call. The server runs in the first root, so a relative path resolves there.
@@ -280,7 +309,8 @@ The summary holds counts and column names only. A column name is the file's own:
 - the example keys `veridelta suggest` prints;
 - what `read_discrepancies`, `propose_value_maps`, and `suggest_rules` return, on an MCP server started with `--allow-row-values`;
 - the message of an error that Polars, a file reader, a Delta Lake or Iceberg reader, or a database driver raises, which `veridelta run` and `veridelta validate` print and an MCP server returns only when started with `--allow-row-values`;
-- the path of a file that a Delta Lake or Iceberg table's log or metadata names, which an MCP server quotes in a refusal only when started with `--allow-row-values`.
+- the path of a file that a Delta Lake or Iceberg table's log or metadata names, which an MCP server quotes in a refusal only when started with `--allow-row-values`;
+- the categories of an Enum column, which Polars writes in the type's name, as in `Enum(categories=['open', 'closed'])`. `veridelta validate --schemas` and a refused rule's message print the name in full, and an MCP server names the type `Enum` unless started with `--allow-row-values`.
 
 A pair compared in place, such as two warehouse tables, brings back counts and primary keys only, unless it fetches a [row sample](pushdown.md#row-samples).
 

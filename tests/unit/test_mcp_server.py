@@ -1231,6 +1231,215 @@ class TestRunConfiguration:
             run_configuration(Settings((tmp_path,)), "veridelta.yaml")
 
 
+_CATEGORIES = ["hiv positive", "diabetes", 'it\'s "none" ])']
+"""An Enum column's categories: a value of the data, and one that holds each mark a list is
+written with."""
+
+
+def _enum_project(root: Path, suffix: str, rules: str = "") -> Path:
+    """Write one file with an Enum column, in the format `suffix` names, and a file on it."""
+    frame = pl.DataFrame(
+        {"id": [1, 2], "diagnosis": _CATEGORIES[:2], "codes": [["diabetes"], []]},
+        schema={
+            "id": pl.Int64,
+            "diagnosis": pl.Enum(_CATEGORIES),
+            "codes": pl.List(pl.Enum(_CATEGORIES)),
+        },
+    )
+    if suffix == "parquet":
+        frame.write_parquet(root / "patients.parquet")
+    else:
+        frame.write_ipc(root / "patients.arrow")
+    return _write(
+        root,
+        f"source:\n  path: patients.{suffix}\ntarget:\n  path: patients.{suffix}\n"
+        f"primary_keys: [id]\n{rules}",
+    )
+
+
+_ON_AN_ENUM = [
+    pytest.param("rules:\n  - column_names: [diagnosis]\n    timezone: UTC\n", id="timezone"),
+    pytest.param("rules:\n  - column_names: [diagnosis]\n    null_values: [5]\n", id="null_values"),
+]
+"""Rules a check refuses on an Enum column, with a message that names the column's type."""
+
+
+@pytest.mark.parametrize("suffix", ["parquet", "arrow"])
+class TestEnumCategories:
+    """Validate that a server gives an Enum column's categories only with `--allow-row-values`.
+
+    Polars names an Enum type with its categories, which are the values the
+    column can hold, and a type's name reaches a schema and a refused rule's
+    message.
+    """
+
+    def test_a_schema_names_an_enum_without_its_categories(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+    ) -> None:
+        """Ensure `describe_schema` names the type alone, also inside a list."""
+        monkeypatch.chdir(tmp_path)
+        _enum_project(tmp_path, suffix)
+
+        described = _call(
+            Settings((tmp_path,)), {"path": "veridelta.yaml", "side": "source"}, "describe_schema"
+        )
+
+        assert described.structured_content == {
+            "side": "source",
+            "columns": {"id": "Int64", "diagnosis": "Enum", "codes": "List(Enum)"},
+        }
+        assert all(category not in _text(described) for category in _CATEGORIES)
+
+    @pytest.mark.parametrize("rules", _ON_AN_ENUM)
+    def test_a_refused_rule_names_an_enum_without_its_categories(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str, rules: str
+    ) -> None:
+        """Ensure a failed run and a finding both name the type alone, and keep their advice."""
+        monkeypatch.chdir(tmp_path)
+        _enum_project(tmp_path, suffix, rules)
+        settings = Settings((tmp_path,))
+
+        run = _call(settings, {"path": "veridelta.yaml"}, "run_comparison")
+        checked = _call(settings, {"path": "veridelta.yaml", "schemas": True})
+
+        assert run.is_error is True
+        assert "Column 'diagnosis'" in _text(run)
+        assert " Enum" in _text(run)
+        assert checked.structured_content is not None
+        assert checked.structured_content["valid"] is False
+        assert " Enum" in checked.structured_content["errors"][0]
+        for answer in (_text(run), _text(checked)):
+            assert "categories" not in answer
+            assert all(category not in answer for category in _CATEGORIES)
+
+    def test_a_server_that_allows_row_values_names_the_categories(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+    ) -> None:
+        """Ensure the type's full name comes back where the operator allows values."""
+        monkeypatch.chdir(tmp_path)
+        _enum_project(tmp_path, suffix)
+        settings = Settings((tmp_path,), allow_row_values=True)
+
+        described = _call(settings, {"path": "veridelta.yaml", "side": "source"}, "describe_schema")
+
+        assert described.structured_content is not None
+        assert described.structured_content["columns"]["diagnosis"] == str(pl.Enum(_CATEGORIES))
+
+
+class TestTwoEnumTypes:
+    """Validate that a refusal over two Enum types tells them apart without a category."""
+
+    def test_keys_of_two_enum_types_are_named_apart(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ensure the message says the target's Enum type holds other categories."""
+        monkeypatch.chdir(tmp_path)
+        for name, other in (("source", "diabetes"), ("target", "cancer")):
+            categories = ["hiv positive", other]
+            pl.DataFrame({"d": categories}, schema={"d": pl.Enum(categories)}).write_parquet(
+                tmp_path / f"{name}.parquet"
+            )
+        _write(
+            tmp_path,
+            "source:\n  path: source.parquet\ntarget:\n  path: target.parquet\nprimary_keys: [d]\n",
+        )
+
+        run = _call(Settings((tmp_path,)), {"path": "veridelta.yaml"}, "run_comparison")
+
+        assert run.is_error is True
+        assert "'d' (Enum in the source, Enum (other categories) in the target)" in _text(run)
+        assert all(value not in _text(run) for value in ("hiv", "diabetes", "cancer"))
+
+
+class TestWithoutCategories:
+    """Validate how a text loses the categories of each Enum type it names."""
+
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            pl.Enum(_CATEGORIES),
+            pl.Enum([]),
+            pl.Enum(["", "a\\b", "line\nbreak", "'", '"', "Enum(categories=['x'])"]),
+            pl.Enum([f"v{number}" for number in range(2000)]),
+        ],
+        ids=["marks", "empty", "escapes", "many"],
+    )
+    def test_it_names_the_type_alone_as_polars_writes_it(self, kind: pl.Enum) -> None:
+        """Ensure the type Polars names leaves `Enum`, alone and inside another type's name."""
+        nested = pl.Struct({"a": pl.List(kind), "b": kind})
+        text = f"Column 'x' holds {kind}, not a timestamp; 'y' holds {nested}."
+
+        assert mcp_server._without_categories(text) == (
+            "Column 'x' holds Enum, not a timestamp; "
+            "'y' holds Struct({'a': List(Enum), 'b': Enum})."
+        )
+
+    def test_it_names_a_type_with_other_categories_apart(self) -> None:
+        """Ensure a type says so when its categories differ from those of the first one."""
+        first, other = pl.Enum(["open", "closed"]), pl.Enum(["open", "shut"])
+        text = f"'a' holds {first}, 'b' holds {other}, 'c' holds {first}, 'd' holds {pl.Enum([])}."
+
+        assert mcp_server._without_categories(text) == (
+            "'a' holds Enum, 'b' holds Enum (other categories), 'c' holds Enum, "
+            "'d' holds Enum (other categories)."
+        )
+
+    def test_it_keeps_a_text_that_names_no_enum(self) -> None:
+        """Ensure any other text passes as written, a `Categorical` type included."""
+        text = "Column 'x' holds Categorical, and Enum is a word here."
+
+        assert mcp_server._without_categories(text) == text
+
+    @pytest.mark.parametrize(
+        "written",
+        [
+            "Enum(categories=[\\'hiv positive\\'])",
+            "Enum(categories=['hiv positive', ***])",
+            "Enum(categories=['hiv positive'",
+        ],
+        ids=["quoted-again", "masked", "cut-short"],
+    )
+    def test_it_ends_a_text_at_a_type_it_cannot_read(self, written: str) -> None:
+        """Ensure a type written any other way hides the categories, and the text after it."""
+        shown = mcp_server._without_categories(f"Column 'x' holds {written}, not a timestamp.")
+
+        assert shown == "Column 'x' holds Enum, and what follows this type is left out"
+
+
+class TestCountsFollowTheRows:
+    """Pin what the threat model in `docs/agents.md` says a server's counts leave open.
+
+    The counts a comparison returns are computed from the rows. So a guess
+    written to a file under a root is answered by them, on a server started
+    with its roots alone. The docs state this limit; a change that closes it
+    changes this test and that section together.
+    """
+
+    @pytest.mark.parametrize(("guess", "mismatches"), [("Oncology", {}), ("Surgery", {"ward": 1})])
+    def test_a_count_answers_whether_a_guess_matches(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        guess: str,
+        mismatches: dict[str, int],
+    ) -> None:
+        """Ensure the limit is the one stated: a count says whether a written guess equals a row."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "patients.csv").write_text("id,ward\n1,Oncology\n2,Cardiology\n")
+        (tmp_path / "guess.csv").write_text(f"id,ward\n1,{guess}\n")
+        _write(
+            tmp_path,
+            "source:\n  path: patients.csv\ntarget:\n  path: guess.csv\nprimary_keys: [id]\n",
+        )
+
+        answer = _call(Settings((tmp_path,)), {"path": "veridelta.yaml"}, "run_comparison")
+
+        assert answer.structured_content is not None
+        assert answer.structured_content["column_mismatches"] == mismatches
+        assert "Oncology" not in _text(answer)
+        assert "Cardiology" not in _text(answer)
+
+
 class TestDescribeSide:
     """Validate the read `describe_schema` makes, without the SDK in the way."""
 

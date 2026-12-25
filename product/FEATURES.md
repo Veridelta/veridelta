@@ -3,7 +3,7 @@ type: Feature Map
 title: The feature map
 description: Every feature and every roadmap item against the use case it serves, the page that describes it, and the metric that proves it.
 status: draft
-generated: { by: claude-code, at: 2026-10-11T11:42:32Z }
+generated: { by: claude-code, at: 2026-12-25T05:30:07Z }
 ---
 
 # The feature map
@@ -49,6 +49,7 @@ Every feature Veridelta ships, and every item on [the roadmap](../docs/roadmap.m
 | `veridelta run SOURCE TARGET --key COLUMN`, two files compared with no configuration file | [UC-01](USERS.md#uc-01-a-first-verdict-on-two-files) | [Command line](../docs/cli.md) | [NS-01](metrics/NS-01.md) |
 | `veridelta validate`, with `--schemas` and `--allow-missing-env`, before any row is read, whose `--json` places each finding in the file by path, or by line and column. It warns about a rule, or a setting of a rule, that a run skips, and `veridelta run` prints the same warnings on stderr | [UC-02](USERS.md#uc-02-the-same-verdict-on-every-pull-request), [UC-04](USERS.md#uc-04-let-an-agent-run-the-comparison) | [Command line](../docs/cli.md) | [DR-02](metrics/DR-02.md) |
 | Pushdown inside Snowflake, Databricks, BigQuery, Postgres, SQL Server with Azure SQL and Synapse, Redshift, and DuckDB, with only counts and keys coming back | [UC-05](USERS.md#uc-05-compare-two-tables-where-they-are-stored) | [Pushdown](../docs/pushdown.md) | [GR-01](metrics/GR-01.md) |
+| Two Parquet files too large for a local run, compared inside DuckDB through two views in one DuckDB file | [UC-05](USERS.md#uc-05-compare-two-tables-where-they-are-stored), [UC-01](USERS.md#uc-01-a-first-verdict-on-two-files) | [Pushdown](../docs/pushdown.md#files-larger-than-memory) | [GR-01](metrics/GR-01.md) |
 | `--verbose`, printing connector activity on stderr, never a credential | [UC-02](USERS.md#uc-02-the-same-verdict-on-every-pull-request) | [Command line](../docs/cli.md) | [DR-02](metrics/DR-02.md) |
 
 ### Reading the result
@@ -61,7 +62,7 @@ Every feature Veridelta ships, and every item on [the roadmap](../docs/roadmap.m
 | The HTML report, readable without JavaScript and by keyboard, checked with axe-core: the verdict in words first, then the rules each column ran under, as settings and counts, with how many values each forgave when `count_forgiven_values` asks, the patterns two or more mismatched values share, and each mismatched value with its difference, filtered by column, key, or pattern in a view a link can carry | [UC-03](USERS.md#uc-03-sign-off-from-the-report-alone) | [Results](../docs/results.md) | [GR-03](metrics/GR-03.md) |
 | The Markdown summary for a pull request, with row values off unless asked | [UC-02](USERS.md#uc-02-the-same-verdict-on-every-pull-request), [UC-03](USERS.md#uc-03-sign-off-from-the-report-alone) | [Results](../docs/results.md) | [GR-03](metrics/GR-03.md) |
 | The Markdown summary's counts as JSON, in an HTML comment readers never see, for an agent that reads the pull request | [UC-02](USERS.md#uc-02-the-same-verdict-on-every-pull-request), [UC-04](USERS.md#uc-04-let-an-agent-run-the-comparison) | [Results](../docs/results.md), [AI agents](../docs/agents.md) | [DR-02](metrics/DR-02.md) |
-| The run record: hashes of the configuration and the baseline, the commit, and the CI run, in `run --json`, the HTML report, and the pull request comment, so a verdict traces to the files it judged ([decision](../decisions/git-and-github-are-the-ledger.md)) | [UC-03](USERS.md#uc-03-sign-off-from-the-report-alone), [UC-02](USERS.md#uc-02-the-same-verdict-on-every-pull-request) | [Results](../docs/results.md), [CI integrations](../docs/ci.md) | [GR-03](metrics/GR-03.md) |
+| The run record: hashes of the configuration and the baseline, the commit, the CI run, each side's type and name, the primary keys, the engine, and the Python, Polars, and platform that ran, in `run --json`, the HTML report, and the pull request comment, so a verdict traces to the files it judged and names the data it compared ([decision](../decisions/git-and-github-are-the-ledger.md)) | [UC-03](USERS.md#uc-03-sign-off-from-the-report-alone), [UC-02](USERS.md#uc-02-the-same-verdict-on-every-pull-request) | [Results](../docs/results.md), [CI integrations](../docs/ci.md) | [GR-03](metrics/GR-03.md) |
 | Discrepancy files of the rows that differ, as CSV, Parquet, JSON, NDJSON, or Arrow | [UC-01](USERS.md#uc-01-a-first-verdict-on-two-files), [UC-03](USERS.md#uc-03-sign-off-from-the-report-alone) | [Results](../docs/results.md) | [GR-02](metrics/GR-02.md) |
 
 ### Running it elsewhere
@@ -77,7 +78,7 @@ Every feature Veridelta ships, and every item on [the roadmap](../docs/roadmap.m
 | The extension's registration of `veridelta mcp` with agent mode, one root per workspace folder, with its settings as the server's flags | [UC-04](USERS.md#uc-04-let-an-agent-run-the-comparison) | [AI agents](../docs/agents.md) | [DR-02](metrics/DR-02.md) |
 | The AI agents page, `llms.txt`, and the installable agent skill | [UC-04](USERS.md#uc-04-let-an-agent-run-the-comparison) | [AI agents](../docs/agents.md) | [DR-02](metrics/DR-02.md) |
 | The fix loop for an agent: change the pipeline, run the comparison, read the counts, fix the cause, and stop on a match or on drift the user asked for | [UC-04](USERS.md#uc-04-let-an-agent-run-the-comparison) | [AI agents](../docs/agents.md) | [DR-02](metrics/DR-02.md) |
-| `veridelta mcp`, which serves `validate_config`, `run_comparison`, `describe_schema`, `read_discrepancies`, `propose_value_maps`, and `suggest_rules` to an agent's host over stdio, held to the folders it was started with, with row values off unless allowed and then capped | [UC-04](USERS.md#uc-04-let-an-agent-run-the-comparison) | [AI agents](../docs/agents.md), [Command line](../docs/cli.md) | [DR-02](metrics/DR-02.md) |
+| `veridelta mcp`, experimental, which serves `validate_config`, `run_comparison`, `describe_schema`, `read_discrepancies`, `propose_value_maps`, and `suggest_rules` to an agent's host over stdio, held to the folders it was started with, with row values off unless allowed and then capped | [UC-04](USERS.md#uc-04-let-an-agent-run-the-comparison) | [AI agents](../docs/agents.md), [Command line](../docs/cli.md) | [DR-02](metrics/DR-02.md) |
 
 ## On the roadmap
 
