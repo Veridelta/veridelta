@@ -1823,6 +1823,142 @@ class TestFieldsOfTwoKinds:
 
         assert message == f"A record of the json file '{tmp_path / 'events.json'}' {_TWO_KINDS}."
 
+    @pytest.mark.parametrize("boolean_first", [True, False], ids=["boolean-first", "number-first"])
+    @pytest.mark.parametrize(
+        "number",
+        [
+            pytest.param("1", id="an-integer"),
+            pytest.param("1.0", id="a-float"),
+            pytest.param("0", id="zero"),
+            pytest.param("18446744073709551616", id="an-integer-past-64-bits"),
+        ],
+    )
+    def test_a_json_field_of_a_boolean_and_a_number_stops_the_load(
+        self, tmp_path: Path, number: str, boolean_first: bool
+    ) -> None:
+        """Ensure a JSON array is held as JSON Lines is, where Polars reads `true` as `1`.
+
+        Polars types the field as the number and gives no error, so a file
+        that holds `true` matched one that holds `1`.
+        """
+        values = ("true", number) if boolean_first else (number, "false")
+        records = ", ".join(f'{{"id": {row}, "v": {value}}}' for row, value in enumerate(values))
+
+        message = _failure(tmp_path, f"[{records}]", "events.json")
+
+        assert message == (
+            f"The field 'v' of the json file '{tmp_path / 'events.json'}' holds a boolean in "
+            "one record where another holds a number. The reader would read true as 1 and "
+            "false as 0, and the file would match one that holds those numbers. Write the "
+            "field as one kind of value in the file, or give the field the type String in "
+            "the file's options, as schema_overrides does, so that both compare as text."
+        )
+
+    @pytest.mark.parametrize(
+        ("one", "other"),
+        [
+            pytest.param('{"a": 5, "b": "x"}', '{"a": true, "b": "y"}', id="a-field-of-an-object"),
+            pytest.param("[5, true]", "[1]", id="one-list"),
+            pytest.param("[5.5]", "[false]", id="two-lists"),
+            pytest.param('[{"a": 5}]', '[{"a": true}]', id="a-list-of-objects"),
+            pytest.param('{"a": [{"b": [1]}]}', '{"a": [{"b": [true]}]}', id="four-deep"),
+        ],
+    )
+    def test_a_boolean_and_a_number_inside_a_json_field_stop_the_load(
+        self, tmp_path: Path, one: str, other: str
+    ) -> None:
+        """Ensure a list or an object is held at every depth, in either order of the records."""
+        for first, second in ((one, other), (other, one)):
+            message = _failure(
+                tmp_path, f'[{{"id": 1, "v": {first}}}, {{"id": 2, "v": {second}}}]', "events.json"
+            )
+
+            assert message == (
+                f"A list or an object in the field 'v' of the json file "
+                f"'{tmp_path / 'events.json'}' holds a boolean where another record holds a "
+                "number. The reader would read true as 1 and false as 0, and the file would "
+                "match one that holds those numbers. Write the field as one kind of value in "
+                "the file."
+            )
+
+    @pytest.mark.parametrize("dtype", ["Int64", "Float64"])
+    def test_a_type_the_options_name_does_not_read_a_boolean_as_a_number(
+        self, tmp_path: Path, dtype: str
+    ) -> None:
+        """Ensure a number type from the options stops on a boolean among numbers too.
+
+        The records alone type such a field as a number, so the check of a
+        named type against the records' own found nothing lost.
+        """
+        message = _failure(
+            tmp_path,
+            '[{"id": 1, "v": 5}, {"id": 2, "v": true}]',
+            "events.json",
+            schema_overrides={"v": dtype},
+        )
+
+        assert message.startswith(
+            f"The field 'v' of the json file '{tmp_path / 'events.json'}' holds a boolean"
+        )
+
+    def test_two_json_files_that_hold_true_and_1_do_not_match(self, tmp_path: Path) -> None:
+        """Ensure a run stops, with an error that says it names data, where it once passed."""
+        held = _csv(tmp_path, '[{"id": 1, "v": 5}, {"id": 2, "v": true}]', "held.json")
+        other = _csv(tmp_path, '[{"id": 1, "v": 5}, {"id": 2, "v": 1}]', "other.json")
+
+        with pytest.raises(ConnectorError) as caught:
+            DiffEngine.run_from_configs(
+                DiffConfig(primary_keys=["id"]), SourceConfig(path=held), SourceConfig(path=other)
+            )
+
+        assert str(caught.value).startswith(f"The field 'v' of the json file '{held}'")
+        assert caught.value.quotes_data is True
+        assert "true as 1" in str(caught.value)
+
+    def test_a_json_field_named_as_text_holds_both_kinds(self, tmp_path: Path) -> None:
+        """Ensure the advice works: under `String`, a number and a boolean are both text."""
+        frame = _load(
+            tmp_path,
+            '[{"id": "a", "v": 1}, {"id": "b", "v": true}]',
+            "events.json",
+            schema_overrides={"v": "String"},
+        )
+
+        assert frame["v"].to_list() == ["1", "true"]
+
+    def test_json_fields_of_one_kind_each_load(self, tmp_path: Path) -> None:
+        """Ensure numbers that are 0 and 1, booleans, and the text `true` stop nothing.
+
+        Each field holds one kind of value in every record, alone or inside
+        a list or an object, beside fields that hold no number at all.
+        """
+        records = [
+            {
+                "id": row,
+                "bit": row % 2,
+                "flag": row == 1,
+                "word": "true",
+                "empty": None,
+                "names": ["true", "false"],
+                "bits": [0, 1.0, None],
+                "inside": {"n": 1, "ok": True, "tags": ["x"], "more": {"word": "false"}},
+                "words": {"word": "true"},
+                "rows": [{"n": 0, "ok": False}],
+            }
+            for row in range(3)
+        ]
+
+        frame = _load(tmp_path, json.dumps(records), "events.json")
+
+        assert frame["bit"].to_list() == [0, 1, 0]
+        assert frame["flag"].to_list() == [False, True, False]
+        assert frame["inside"].to_list()[0] == {
+            "n": 1,
+            "ok": True,
+            "tags": ["x"],
+            "more": {"word": "false"},
+        }
+
     def test_a_run_that_fails_for_another_reason_keeps_its_error(
         self, tmp_path: Path, mocker: MockerFixture
     ) -> None:

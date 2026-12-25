@@ -400,6 +400,102 @@ def _hold_json_types(config: SourceConfig, options: Mapping[str, Any], frame: pl
             )
 
 
+def _numbers_as_text(dtype: pl.DataType) -> pl.DataType | None:
+    """Return a JSON field's type with each number in it read as text, or None when it holds none.
+
+    The type is the field's own at every other place, so a second read of
+    the file takes each list and object as the first did.
+    """
+    if dtype.is_numeric():
+        return pl.String()
+    if isinstance(dtype, pl.List):
+        inner = _numbers_as_text(cast("pl.DataType", dtype.inner))
+        return None if inner is None else pl.List(inner)
+    if not isinstance(dtype, pl.Struct):
+        return None
+    fields = {field.name: cast("pl.DataType", field.dtype) for field in dtype.fields}
+    as_text = {name: _numbers_as_text(member) for name, member in fields.items()}
+    if all(member is None for member in as_text.values()):
+        return None
+    return pl.Struct({name: as_text[name] or member for name, member in fields.items()})
+
+
+def _a_boolean_among(values: pl.Expr, dtype: pl.DataType, numbers: pl.DataType) -> pl.Expr:
+    """Say of each record whether a number of a JSON field, read as text, is `true` or `false`.
+
+    Args:
+        values (pl.Expr): The field as `numbers` reads it.
+        dtype (pl.DataType): The type the comparison reads the field as.
+        numbers (pl.DataType): That type with each number in it read as text.
+
+    Returns:
+        pl.Expr: Whether the record holds a boolean where the type holds a number.
+    """
+    if isinstance(dtype, pl.List) and isinstance(numbers, pl.List):
+        inner = cast("pl.DataType", dtype.inner), cast("pl.DataType", numbers.inner)
+        return values.list.eval(_a_boolean_among(pl.element(), *inner)).list.any()
+    if isinstance(dtype, pl.Struct) and isinstance(numbers, pl.Struct):
+        pairs = zip(dtype.fields, numbers.fields, strict=True)
+        return pl.any_horizontal(
+            _a_boolean_among(
+                values.struct.field(ours.name),
+                cast("pl.DataType", ours.dtype),
+                cast("pl.DataType", theirs.dtype),
+            )
+            for ours, theirs in pairs
+            if ours.dtype != theirs.dtype
+        )
+    return values.is_in(["true", "false"])
+
+
+def _hold_json_numbers(config: SourceConfig, frame: pl.DataFrame) -> None:
+    """Stop on a JSON field that holds a boolean in one record and a number in another.
+
+    Polars' JSON reader types such a field as the number, and reads `true`
+    as `1` and `false` as `0` with no error, so a file that holds `true`
+    matches one that holds `1`. A JSON Lines file with the same records is
+    refused. So each field that holds a number, at any depth, is read once
+    more with its numbers as text, where a boolean alone reads `true` or
+    `false`. A field typed as text holds both kinds as text, and passes.
+
+    Args:
+        config (SourceConfig): The file side.
+        frame (pl.DataFrame): The file as the comparison would read it.
+
+    Raises:
+        ConnectorError: If a field holds both kinds. The message names the
+            field, and so sets `quotes_data`, and never the value.
+    """
+    numbers = {name: _numbers_as_text(dtype) for name, dtype in frame.schema.items()}
+    as_text = {name: dtype for name, dtype in numbers.items() if dtype is not None}
+    if not as_text:
+        return
+    written = pl.read_json(config.path, schema=as_text)
+    found = written.select(
+        _a_boolean_among(pl.col(name), frame.schema[name], dtype).any().alias(name)
+        for name, dtype in as_text.items()
+    ).row(0, named=True)
+    for name, mixed in found.items():
+        if not mixed:
+            continue
+        shown = f"the field '{name}' of the json file '{shown_location(config.path)}'"
+        if frame.schema[name].is_nested():
+            opening = f"A list or an object in {shown} holds a boolean where another record"
+            as_string = ""
+        else:
+            opening = f"T{shown[1:]} holds a boolean in one record where another"
+            as_string = (
+                ", or give the field the type String in the file's options, as "
+                "schema_overrides does, so that both compare as text"
+            )
+        raise ConnectorError(
+            f"{opening} holds a number. The reader would read true as 1 and false as 0, and "
+            "the file would match one that holds those numbers. Write the field as one kind "
+            f"of value in the file{as_string}.",
+            quotes_data=True,
+        )
+
+
 class BaseLoader(ABC):
     """Base class for the file loaders, each turning a `SourceConfig` into a LazyFrame.
 
@@ -948,6 +1044,11 @@ class JSONLoader(BaseLoader):
     type cannot hold as empty, or as another number, with no error. So such a
     file is read once more as its records type it, and a field whose named
     type lost a value stops the load.
+
+    Polars also reads a boolean as `1` or `0` in a field whose other records
+    hold a number, where its JSON Lines reader stops. So the fields that hold
+    a number are read once more as text, and one that holds a boolean too
+    stops the load.
     """
 
     @staticmethod
@@ -968,6 +1069,7 @@ class JSONLoader(BaseLoader):
         frame = pl.read_json(config.path, **options)
         if any(option in options for option in _TYPE_OPTIONS):
             _hold_json_types(config, options, frame)
+        _hold_json_numbers(config, frame)
         return frame.lazy()
 
 
