@@ -3796,7 +3796,7 @@ class TestDecimalCasts:
     ) -> None:
         """Ensure a decimal reaches `Int64` toward zero, as a float does.
 
-        Polars rounded a decimal half to even before 2.0 and truncates it
+        Polars rounded a decimal half to even before 2.1 and truncates it
         since, so one configuration gave two verdicts on two installs.
         """
         decimals = pl.DataFrame(
@@ -3809,6 +3809,22 @@ class TestDecimalCasts:
         )
 
         assert DiffEngine(config, src.lazy(), tgt.lazy()).run().summary.is_perfect_match
+
+    def test_the_fraction_is_dropped_before_the_cast_on_every_polars(self) -> None:
+        """Ensure the cast is handed a whole decimal, so no Polars release rounds it.
+
+        Polars 2.1 and later truncate a decimal themselves, so a verdict alone
+        does not hold this step there: without it, the tests above pass on
+        such a release and fail on an older one.
+        """
+        (before_cast,) = cast_expr(pl.col("n"), pl.Decimal(10, 2), pl.Int64()).meta.pop()
+        decimals = pl.Series(
+            "n", [Decimal("10.70"), Decimal("-10.70"), Decimal("11.50")], dtype=pl.Decimal(10, 2)
+        )
+
+        whole = pl.DataFrame([decimals]).select(before_cast)["n"]
+
+        assert whole.to_list() == [Decimal("10.00"), Decimal("-10.00"), Decimal("11.00")]
 
     def test_a_decimal_past_the_integers_stops_the_run(self) -> None:
         """Ensure a decimal no `Int64` holds is counted as a value that does not convert."""

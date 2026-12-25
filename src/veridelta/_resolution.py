@@ -672,7 +672,7 @@ def cast_expr(
     read as a date, which inferring the format would do.
 
     A decimal reaches an integer toward zero, as a float does. Polars rounded
-    a decimal half to even before 2.0 and truncates it since, so the fraction
+    a decimal half to even before 2.1 and truncates it since, so the fraction
     is dropped here first, and one configuration gives one verdict on every
     release. Every other pair goes through `cast`. With `strict` off, a value
     that does not convert becomes null instead of failing the run.
