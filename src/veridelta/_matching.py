@@ -16,7 +16,7 @@ from typing import Final, cast
 
 import polars as pl
 
-from veridelta._resolution import EffectiveRule, cast_expr
+from veridelta._resolution import EffectiveRule, cast_expr, entries_type
 from veridelta.connectors.base import optional_module
 from veridelta.connectors.sql import ROUNDING_SLACK
 from veridelta.exceptions import ConfigError, missing_extra
@@ -224,6 +224,26 @@ def _holds(
     return _decimal_holds(exact, dtype, floats, float_dtype)
 
 
+_WIDE_INTEGERS: Final = (pl.Int128, pl.UInt128)
+"""The integer types that hold a number of 39 digits, which no decimal holds."""
+
+_WIDEST_DECIMAL: Final = pl.Decimal(38, 0)
+"""The decimal of the most digits Polars holds, with none after the point."""
+
+
+def _beside_decimal(values: pl.Expr, dtype: pl.DataType, other: pl.DataType) -> pl.Expr:
+    """Read a 128-bit integer that meets a decimal as a decimal, and leave any other value.
+
+    Polars 2 compares an integer with a decimal as two decimals, and stops
+    the run on an integer of 39 digits, which no decimal holds. Converted
+    here, such an integer becomes null, so it equals no decimal and is within
+    no tolerance of one. A narrower integer has at most 20 digits.
+    """
+    if isinstance(dtype, _WIDE_INTEGERS) and other.is_decimal():
+        return values.cast(_WIDEST_DECIMAL, strict=False)
+    return values
+
+
 def exact_match(src: pl.Expr, tgt: pl.Expr, dtype: pl.DataType, tgt_dtype: pl.DataType) -> pl.Expr:
     """Match two numeric columns of different types on equal values, exactly.
 
@@ -233,7 +253,8 @@ def exact_match(src: pl.Expr, tgt: pl.Expr, dtype: pl.DataType, tgt_dtype: pl.Da
     a trip through Float64, and a decimal must be the number the float writes.
     Before 2.0, Polars compared a signed integer with an unsigned one as floats
     too, so two integer types compare as Int128, where a value past its range
-    becomes null.
+    becomes null. A 128-bit integer compares with a decimal as `_beside_decimal`
+    reads it.
     """
     if dtype.is_integer() and tgt_dtype.is_integer():
         return src.cast(pl.Int128, strict=False) == tgt.cast(pl.Int128, strict=False)
@@ -241,7 +262,7 @@ def exact_match(src: pl.Expr, tgt: pl.Expr, dtype: pl.DataType, tgt_dtype: pl.Da
         return _holds(src, dtype, tgt, tgt_dtype)
     if dtype.is_float() and (tgt_dtype.is_integer() or tgt_dtype.is_decimal()):
         return _holds(tgt, tgt_dtype, src, dtype)
-    return src == tgt
+    return _beside_decimal(src, dtype, tgt_dtype) == _beside_decimal(tgt, tgt_dtype, dtype)
 
 
 _Form = Callable[[pl.Expr], pl.Expr]
@@ -275,6 +296,17 @@ def _widened(values: pl.Expr, *, dtype: pl.DataType) -> pl.Expr:
     return values.cast(dtype, strict=False)
 
 
+def _widened_or_past(values: pl.Expr) -> pl.Expr:
+    """Read integers as Int128, and tell a value past its range from a missing one.
+
+    A UInt128 past 2**127 becomes null there, and two missing values inside a
+    list or a struct match. No other integer type holds such a value, so it
+    matches nothing on the other side, as it does in two columns.
+    """
+    widened = values.cast(pl.Int128, strict=False)
+    return pl.struct(number=widened, held=widened.is_null() == values.is_null())
+
+
 def _as_text(values: pl.Expr, dtype: pl.DataType) -> pl.Expr:
     """Write a float as text, as `same_value` compares one, and leave any other type."""
     return values.cast(pl.String) if dtype.is_float() else values
@@ -298,6 +330,8 @@ def _beside_exact(values: pl.Expr, *, dtype: pl.DataType) -> pl.Expr:
 def _number_forms(source: pl.DataType, target: pl.DataType) -> _Forms:
     """Return the forms two numeric types compare in, as `exact_match` compares them."""
     if source.is_integer() and target.is_integer():
+        if pl.UInt128 in (source, target):
+            return _widened_or_past, _widened_or_past
         wide = partial(_widened, dtype=pl.Int128())
         return wide, wide
     if source.is_float() and target.is_float():
@@ -442,16 +476,31 @@ def _struct_forms(source: pl.Struct, target: pl.Struct) -> _Forms:
     return partial(_members, parts=tuple(left)), partial(_members, parts=tuple(right))
 
 
+def _as_entries(values: pl.Expr, *, form: _Form, dtype: pl.List) -> pl.Expr:
+    """Form a map's values as the list of its entries, each a struct of a key and a value."""
+    return form(values.cast(dtype))
+
+
+def _of_entries(form: _Form, dtype: pl.List | None) -> _Form:
+    """Return a form that reads a map as the list type `dtype` first, or `form` for no map."""
+    return form if dtype is None else partial(_as_entries, form=form, dtype=dtype)
+
+
 def _forms(source: pl.DataType, target: pl.DataType) -> _Forms:
     """Return the forms the values of two types compare in, at any depth.
 
     A list or an array pairs with either, value by value, and a struct with
-    a struct, field by field. A value inside follows the rules a column of
-    its type follows. Any other pair of shapes, such as a list against a
-    number, has no conversion.
+    a struct, field by field. A map is the list of its entries, each a struct
+    of a key and a value, as a Polars before 2.0 reads one. A value inside
+    follows the rules a column of its type follows. Any other pair of shapes,
+    such as a list against a number, has no conversion.
     """
     if source == target:
         return _same, _same
+    ours, theirs = entries_type(source), entries_type(target)
+    if ours is not None or theirs is not None:
+        inner = _forms(ours or source, theirs or target)
+        return _of_entries(inner[0], ours), _of_entries(inner[1], theirs)
     sequences = (pl.List, pl.Array)
     if isinstance(source, sequences) and isinstance(target, sequences):
         inner = _forms(_member(source.inner), _member(target.inner))
@@ -467,7 +516,7 @@ def _forms(source: pl.DataType, target: pl.DataType) -> _Forms:
 
 
 def nested_match(src: pl.Expr, tgt: pl.Expr, dtype: pl.DataType, tgt_dtype: pl.DataType) -> pl.Expr:
-    """Match two columns of different types, one of them a list, an array, or a struct.
+    """Match two columns of different types, one of them a list, an array, a struct, or a map.
 
     Polars converts a list or a struct whole, by its own casts: it refuses a
     list of text as a list of dates, and reads a list of decimals as floats
@@ -496,6 +545,8 @@ def tolerance_match(
     tgt_dtype: pl.DataType,
 ) -> pl.Expr:
     """Match two numeric values within a rule's absolute and relative tolerance."""
+    src = _beside_decimal(src, dtype, tgt_dtype)
+    tgt = _beside_decimal(tgt, tgt_dtype, dtype)
     magnitude = src.abs()
     if dtype.is_integer():
         if tgt_dtype.is_integer():

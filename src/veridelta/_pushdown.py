@@ -376,9 +376,9 @@ def _same_inside(source: object, target: object) -> bool:
 def _comparable_in_sql(source: pl.DataType, target: pl.DataType) -> bool:
     """Whether a database compares the pair as a local run does: one type, or two numbers.
 
-    A list, an array, or a struct is one type only where the values inside
-    are, numbers included: a local run compares each value inside by the
-    rule its type follows, and a database converts the whole value.
+    A list, an array, a struct, or a map is one type only where the values
+    inside are, numbers included: a local run compares each value inside by
+    the rule its type follows, and a database converts the whole value.
     """
     if source.is_nested() or target.is_nested():
         return _same_inside(source, target)
@@ -406,7 +406,7 @@ def refuse_mixed_pushdown_types(
     compare it with a float, where a local run compares the two exactly, so
     the compiler writes that comparison for an integer `BIGINT` holds, and a
     decimal or a wider integer needs a tolerance or a cast. A list, an array,
-    or a struct is refused where a value inside holds two types, numbers
+    a struct, or a map is refused where a value inside holds two types, numbers
     included, since the compiler writes no comparison of the values inside.
     `strict_types` fails a pair of types in both.
 
@@ -434,7 +434,7 @@ def refuse_mixed_pushdown_types(
     if mixed:
         # No cast names a nested type, so such a column has one way less.
         inside = (
-            " A list, an array, or a struct takes no cast_to, and counts as two types where "
+            " A list, an array, a struct, or a map takes no cast_to, and counts as two types where "
             "a value inside does, numbers included: compare such a column locally "
             "(pushdown: false)."
             if nested

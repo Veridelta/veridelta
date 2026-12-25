@@ -9,6 +9,7 @@ directions: the verdict must not depend on which side is named the source.
 
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from functools import cache
 
 import polars as pl
 import pytest
@@ -38,6 +39,10 @@ def _both_ways(source: pl.Series, target: pl.Series, **settings: object) -> tupl
     """Count the changed rows with the sides as given, then swapped."""
     return _changed(source, target, **settings), _changed(target, source, **settings)
 
+
+_needs_maps = pytest.mark.skipif(
+    not hasattr(pl, "Map"), reason="Polars has a map type from 2.0, and reads a list before."
+)
 
 _NOON = datetime(2026, 1, 1, 12, 30)
 _MIDNIGHT = datetime(2026, 1, 2)
@@ -387,11 +392,15 @@ _DAY = date(2026, 1, 5)
 _STAMP = datetime(2026, 1, 5, 10, 30, 0, 500000)
 
 _PLAIN: dict[str, pl.Series] = {
-    "int64": pl.Series([1, 0, -5, 9007199254740993, None, 300, 2**62], dtype=pl.Int64),
+    "int64": pl.Series([1, 0, -5, 9007199254740993, None, 300, 2**62, 2**63 - 1], dtype=pl.Int64),
     "int8": pl.Series([1, 0, -5, 127, None, 44, 7], dtype=pl.Int8),
-    "uint64": pl.Series([1, 0, 5, 2**63 + 1, None, 300, 2**62], dtype=pl.UInt64),
+    "uint64": pl.Series(
+        [1, 0, 5, 2**63 + 1, None, 300, 2**62, 9007199254740992, 2**63], dtype=pl.UInt64
+    ),
+    "int128": pl.Series([1, 0, -5, 2**127 - 1, None, 300, 2**64], dtype=pl.Int128),
+    "uint128": pl.Series([1, 0, 5, 2**127 + 5, None, 300, 2**63], dtype=pl.UInt128),
     "float64": pl.Series(
-        [1.0, -0.0, -5.0, 9007199254740992.0, None, 300.5, float("nan")], dtype=pl.Float64
+        [1.0, -0.0, -5.0, 9007199254740992.0, None, 300.5, float("nan"), 0.1], dtype=pl.Float64
     ),
     "float32": pl.Series([1.0, 0.0, 0.1, 1.1, None, 300.5, float("inf")], dtype=pl.Float32),
     "decimal-2": pl.Series(
@@ -453,28 +462,22 @@ _PLAIN: dict[str, pl.Series] = {
     ),
     "no-type": pl.Series([None] * 7, dtype=pl.Null),
 }
-"""Seven values of each plain type, with a missing one fifth, to compare with each other type."""
+"""Values of each plain type, with a missing one fifth, to compare with each other type's.
 
-
-def _matches(source: pl.Series, target: pl.Series) -> list[bool] | str:
-    """Say of each row whether it matches, paired by position, or name the error of the run."""
-    ids = pl.Series("id", range(len(source)))
-    try:
-        result = DiffEngine(
-            DiffConfig(primary_keys=["id"]),
-            pl.DataFrame([ids, source.alias("value")]).lazy(),
-            pl.DataFrame([ids, target.alias("value")]).lazy(),
-        ).run()
-    except ConfigError:
-        return "ConfigError"
-    changed = set(result.changed["id"].to_list())
-    return [row not in changed for row in range(len(source))]
+They hold the numbers that tell one rule from another: `9007199254740993` beside
+`9007199254740992`, which are one float, `2**63 - 1` beside `2**63`, which no signed
+64-bit integer tells apart, `0.1` as a 32-bit and as a 64-bit float, and an integer
+of 39 digits, which no decimal holds.
+"""
 
 
 def _one_item(values: pl.Expr) -> pl.Expr:
     """Hold each value as the one item of an array."""
     return values.reshape((-1, 1))
 
+
+_ENTRIES = _one_item(pl.struct(key=pl.lit("k"), value=pl.col("value"))).arr.to_list()
+"""Each value as the one entry of a map, as a Polars before 2.0 reads a map: a list of structs."""
 
 _NESTINGS: dict[str, tuple[pl.Expr, pl.Expr]] = {
     "list": (_one_item(pl.col("value")).arr.to_list(), _one_item(pl.col("value")).arr.to_list()),
@@ -490,6 +493,76 @@ _NESTINGS: dict[str, tuple[pl.Expr, pl.Expr]] = {
 }
 """How a value is held on each side: as the one value of a list, of a struct, and deeper."""
 
+if hasattr(pl, "Map"):
+    # Polars has a map type from 2.0, and reads a map of a Parquet file or a table as one.
+    _NESTINGS["map"] = (_ENTRIES.list.to_map(), _ENTRIES.list.to_map())
+    _NESTINGS["map-against-its-entries"] = (_ENTRIES.list.to_map(), _ENTRIES)
+
+
+_PAIRS = max(len(values) for values in _PLAIN.values()) ** 2
+"""The most pairs two plain types' values make, which is the rows of each run of the catalog."""
+
+
+def _crossed(source: str, target: str) -> tuple[pl.Series, pl.Series]:
+    """Pair every value of one plain type with every value of another, a row for each pair.
+
+    Rows of two missing values follow, up to `_PAIRS` rows, so one frame holds every type.
+    """
+    ours, theirs = _PLAIN[source], _PLAIN[target]
+    places = [(mine, yours) for mine in range(len(ours)) for yours in range(len(theirs))]
+    padding = _PAIRS - len(places)
+    return (
+        ours[[mine for mine, _ in places]].extend_constant(None, padding),
+        theirs[[yours for _, yours in places]].extend_constant(None, padding),
+    )
+
+
+@cache
+def _verdicts(source: str, held: str | None) -> dict[str, tuple[bool, ...] | str]:
+    """Compare a type's values with every type's in one run, with a column for each type.
+
+    With `held`, each value is held as that nesting holds it. A run refused
+    for one column's timezone is run again without the column.
+
+    Returns:
+        dict[str, tuple[bool, ...] | str]: By the other type's name, whether each
+            pair of values matches, or `ConfigError` for a pair a run refuses.
+            As two columns, two missing values count as a match, as they
+            match inside a list or a struct whatever `treat_null_as_equal` says.
+    """
+    ids = pl.Series("id", range(_PAIRS))
+    sides: tuple[list[pl.Series], list[pl.Series]] = ([ids], [ids])
+    missing: dict[str, list[bool]] = {}
+    for name in _PLAIN:
+        ours, theirs = _crossed(source, name)
+        missing[name] = (ours.is_null() & theirs.is_null()).to_list()
+        if held is not None:
+            ours = ours.to_frame("value").select(_NESTINGS[held][0]).to_series()
+            theirs = theirs.to_frame("value").select(_NESTINGS[held][1]).to_series()
+        sides[0].append(ours.alias(name))
+        sides[1].append(theirs.alias(name))
+    frames = pl.DataFrame(sides[0]), pl.DataFrame(sides[1])
+    verdicts: dict[str, tuple[bool, ...] | str] = {}
+    while True:
+        compared = [name for name in _PLAIN if name not in verdicts]
+        try:
+            result = DiffEngine(
+                DiffConfig(primary_keys=["id"]),
+                frames[0].select("id", *compared).lazy(),
+                frames[1].select("id", *compared).lazy(),
+            ).run()
+        except ConfigError as refused:
+            # The refusal opens with the column it refuses, between quotes.
+            verdicts[str(refused).split("'")[1]] = "ConfigError"
+        else:
+            break
+    for name in compared:
+        changed = set(result.get_mismatches(name)["id"].to_list())
+        verdicts[name] = tuple(
+            row not in changed or (held is None and both) for row, both in enumerate(missing[name])
+        )
+    return verdicts
+
 
 class TestNestedValues:
     """A list, an array, or a struct of two types matches value by value, as two columns do."""
@@ -499,24 +572,16 @@ class TestNestedValues:
     def test_a_value_inside_matches_as_it_matches_in_a_column(self, source: str, held: str) -> None:
         """Ensure every pair of plain types reaches one verdict in a column and inside a nesting.
 
-        Each type's values are compared with each other type's, first as two
-        columns, then with every value held in a list, an array, or a struct.
-        A missing value inside a list or a struct matches a missing value,
-        as it does in two lists of one type. A run refused for a timezone on
-        one side only is refused both ways.
+        Every value of a type is compared with every value of each other
+        type, first as two columns, then with each value held in a list, an
+        array, a struct, or a map. A missing value inside a list or a struct
+        matches a missing value, as it does in two lists of one type. A run
+        refused for a timezone on one side only is refused both ways.
         """
-        ours, theirs = _NESTINGS[held]
-        differing: dict[str, tuple[object, object]] = {}
-        for name, target in _PLAIN.items():
-            flat = _matches(_PLAIN[source], target)
-            if isinstance(flat, list):
-                flat[4] = True
-            nested = _matches(
-                _PLAIN[source].to_frame("value").select(ours).to_series(),
-                target.to_frame("value").select(theirs).to_series(),
-            )
-            if nested != flat:
-                differing[name] = (flat, nested)
+        flat, nested = _verdicts(source, None), _verdicts(source, held)
+        differing = {
+            name: (flat[name], nested[name]) for name in _PLAIN if nested[name] != flat[name]
+        }
 
         assert differing == {}
 
@@ -620,6 +685,93 @@ class TestNestedValues:
         integers = pl.Series([[1], [9007199254740993]])
 
         assert _both_ways(integers, pl.Series([[1.0], [9007199254740992.0]])) == (1, 1)
+
+    @pytest.mark.parametrize(
+        "other",
+        [pl.Int64, pl.UInt64, pl.Int128, pl.Int8],
+        ids=["int64", "uint64", "int128", "int8"],
+    )
+    def test_an_integer_past_every_other_type_matches_no_missing_value_inside(
+        self, other: type[pl.DataType]
+    ) -> None:
+        """Ensure a UInt128 past 2**127 differs from a missing value in a list and in a struct.
+
+        Two integer types compare as Int128, where such a value becomes
+        null, and inside a list or a struct two nulls match. So `[2**127 + 5]`
+        matched `[null]`, where the two differ as columns.
+        """
+        past = 2**127 + 5
+        lists = pl.Series([[past], [7], [None]], dtype=pl.List(pl.UInt128))
+        structs = pl.Series(
+            [{"n": past}, {"n": 7}, {"n": None}], dtype=pl.Struct({"n": pl.UInt128})
+        )
+
+        assert _both_ways(lists, pl.Series([[None], [7], [None]], dtype=pl.List(other))) == (1, 1)
+        assert _both_ways(
+            structs,
+            pl.Series([{"n": None}, {"n": 7}, {"n": None}], dtype=pl.Struct({"n": other})),
+        ) == (1, 1)
+
+    @_needs_maps
+    def test_a_map_of_two_value_types_matches_entry_by_entry(self) -> None:
+        """Ensure two maps report the one row whose entry differs, whatever type holds the values.
+
+        Polars 2 reads a map of a Parquet file or a table as `Map`. Taken for
+        a type with no conversion, two maps of the same entries differed on
+        every row that held one, where an older Polars, which reads a list of
+        key and value structs, matched them.
+        """
+        entries = [{"a": 1}, {"b": 2, "c": 3}, None, {}, {"d": 4}]
+        other = [{"a": 1}, {"b": 2, "c": 3}, None, {}, {"d": 5}]
+        narrow = pl.Series(entries, dtype=pl.Map(pl.String, pl.Int32))
+
+        for dtype in (pl.Int64, pl.Float64, pl.String):
+            held = pl.Map(pl.String, dtype)
+            assert _both_ways(narrow, narrow.cast(held)) == (0, 0)
+            assert _both_ways(narrow, pl.Series(other, dtype=narrow.dtype).cast(held)) == (1, 1)
+
+    @_needs_maps
+    def test_a_map_matches_the_list_of_its_entries(self) -> None:
+        """Ensure a map compares with a list of key and value structs, as Polars 1 reads a map."""
+        maps = pl.Series([{"a": _DAY}, {"b": _DAY, "c": None}], dtype=pl.Map(pl.String, pl.Date))
+        lists = pl.Series(
+            [
+                [{"key": "a", "value": "2026-01-05"}],
+                [{"key": "b", "value": "2026-01-05"}, {"key": "x", "value": None}],
+            ]
+        )
+
+        assert _both_ways(maps, lists) == (1, 1)
+
+    @_needs_maps
+    def test_two_maps_whose_entries_are_in_another_order_differ(self) -> None:
+        """Ensure the order of a map's entries counts, as it does in two maps of one type."""
+        ordered = pl.Series([{"b": 2, "c": 3}], dtype=pl.Map(pl.String, pl.Int32))
+        swapped = pl.Series([{"c": 3, "b": 2}], dtype=pl.Map(pl.String, pl.Int32))
+
+        assert _both_ways(ordered, swapped) == (1, 1)
+        assert _both_ways(ordered, swapped.cast(pl.Map(pl.String, pl.Int64))) == (1, 1)
+
+    @_needs_maps
+    def test_a_map_inside_a_list_or_a_struct_matches_entry_by_entry(self) -> None:
+        """Ensure a map is read as its entries at any depth, and against a struct differs."""
+        days = pl.Map(pl.String, pl.Date)
+        text = pl.Map(pl.String, pl.String)
+        held = [{"a": _DAY}]
+        written = [{"a": "2026-01-05"}]
+        other = [{"a": "2026-01-06"}]
+
+        assert _both_ways(
+            pl.Series([held, held, []], dtype=pl.List(days)),
+            pl.Series([written, other, []], dtype=pl.List(text)),
+        ) == (1, 1)
+        assert _both_ways(
+            pl.Series([{"m": held[0]}, {"m": held[0]}], dtype=pl.Struct({"m": days})),
+            pl.Series([{"m": written[0]}, {"m": other[0]}], dtype=pl.Struct({"m": text})),
+        ) == (1, 1)
+        assert _both_ways(
+            pl.Series([held[0], None], dtype=days), pl.Series([{"a": "2026-01-05"}, None])
+        ) == (1, 1)
 
     def test_a_field_one_struct_lacks_matches_only_a_missing_value(self) -> None:
         """Ensure a struct compares a field the other side lacks as a missing value there."""
@@ -765,6 +917,22 @@ class TestExactNumbers:
         """Ensure a value one side's type cannot hold exactly differs, in both directions."""
         assert _both_ways(source, target) == (changed, changed)
 
+    @pytest.mark.parametrize("wide", [pl.Int128, pl.UInt128], ids=["int128", "uint128"])
+    @pytest.mark.parametrize("scale", [0, 1, 18])
+    @pytest.mark.parametrize("tolerance", [0.0, 0.5])
+    def test_an_integer_of_39_digits_differs_from_every_decimal(
+        self, wide: type[pl.DataType], scale: int, tolerance: float
+    ) -> None:
+        """Ensure a 128-bit integer no decimal holds is a difference, with a tolerance or none.
+
+        Polars 2 compares the two as decimals and stopped the run on the
+        integer, which a CSV file's whole number past 64 bits is read as.
+        """
+        integers = pl.Series([2**127 - 1, 5, None], dtype=wide)
+        decimals = pl.Series([Decimal(7), Decimal(5), None], dtype=pl.Decimal(38, scale))
+
+        assert _both_ways(integers, decimals, default_absolute_tolerance=tolerance) == (1, 1)
+
     def test_a_declared_tolerance_governs_instead(self) -> None:
         """Ensure a tolerance still forgives a gap between an integer and a float."""
         source = pl.Series([2**53 + 1])
@@ -841,6 +1009,16 @@ class TestZoneGuess:
             assert f"holds {source} in the source and {target} in the target" in message
             assert "cast_to" not in message
             assert "strict_types: true" in message
+
+    @_needs_maps
+    def test_a_zoned_side_inside_a_map_is_refused_too(self) -> None:
+        """Ensure a map's values are read for a zone as a list's are."""
+        naive = pl.Map(pl.String, pl.Datetime("us"))
+        zoned = pl.Map(pl.String, _PARIS)
+
+        for source, target in ((naive, zoned), (zoned, naive)):
+            with pytest.raises(ConfigError, match="only one of them carries a timezone"):
+                _changed(pl.Series([None], dtype=source), pl.Series([None], dtype=target))
 
     def test_a_struct_whose_zoned_field_the_other_side_lacks_is_no_guess(self) -> None:
         """Ensure only a field both sides hold is read, since no other one is converted."""
@@ -998,6 +1176,18 @@ class TestPushdownFollows:
             assert "only when both are numeric" in message
             assert "takes no cast_to" in message
             assert "pushdown: false" in message
+
+    @_needs_maps
+    def test_a_map_whose_values_hold_two_types_is_refused(self) -> None:
+        """Ensure pushdown compares two maps in place only where both hold one type."""
+        config = DiffConfig(primary_keys=["id"])
+        narrow = pl.Map(pl.String, pl.Int32)
+        wide = pl.Map(pl.String, pl.Int64)
+
+        _refuse(config, *_schemas(narrow, narrow))
+        for source, target in (_schemas(narrow, wide), _schemas(wide, narrow)):
+            with pytest.raises(ConfigError, match=r"or a map takes no cast_to.*pushdown: false"):
+                _refuse(config, source, target)
 
     def test_a_flat_pair_is_refused_without_the_advice_for_a_nested_one(self) -> None:
         """Ensure the refusal of text against a date names `cast_to` alone."""

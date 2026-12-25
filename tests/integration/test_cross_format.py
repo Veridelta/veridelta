@@ -415,3 +415,68 @@ class TestNestedValuesAgainstTheirJsonLinesExport:
 
         changed = ("days", "stamps", "times", "amounts", "event", "visits")
         assert differing == {name: [2] for name in changed}
+
+
+_MAP_VALUES: Final[dict[str, tuple[object, object, object]]] = {
+    "int32": (1, 2, 3),
+    "int64": (1, 2, 3),
+    "float64": (1.0, 2.0, 3.0),
+    "date32": (date(1970, 1, 2), date(1970, 1, 3), date(1970, 1, 4)),
+    "string": ("1970-01-02", "1970-01-03", "1970-01-04"),
+}
+"""Three values of each Arrow type a map holds here. The numbers are one number in each
+type, and each text is the date beside it in ISO 8601 form."""
+
+
+def _map_file(folder: Path, held: str, *, last: object = None) -> SourceRef:
+    """Write a Parquet file of a map from text to `held`, with another last value when given."""
+    arrow = pytest.importorskip("pyarrow")
+    parquet = pytest.importorskip("pyarrow.parquet")
+    first, second, third = _MAP_VALUES[held]
+    entries = [[("a", first)], [("b", second), ("c", third if last is None else last)], None, []]
+    path = folder / f"{held}-{'same' if last is None else 'changed'}.parquet"
+    table = arrow.table(
+        {
+            "id": arrow.array([1, 2, 3, 4]),
+            "attrs": arrow.array(entries, arrow.map_(arrow.string(), getattr(arrow, held)())),
+        }
+    )
+    parquet.write_table(table, path)
+    return SourceConfig(path=str(path))
+
+
+@pytest.mark.parametrize(
+    ("held", "other", "changed"),
+    [
+        ("int32", "int64", 4),
+        ("int64", "int32", 4),
+        ("int64", "float64", 3.5),
+        ("float64", "int32", 4),
+        ("date32", "string", "1970-01-05"),
+        ("string", "date32", date(1970, 1, 5)),
+    ],
+)
+class TestAMapOfTwoValueTypes:
+    """A Parquet file's map against the same entries held as another type.
+
+    Polars 2 reads the column as a map, and an older Polars as a list of key
+    and value structs. Either way the entries compare one by one.
+    """
+
+    def test_the_same_entries_match(
+        self, tmp_path: Path, held: str, other: str, changed: object
+    ) -> None:
+        """Ensure two maps of the same entries match, whatever type holds the values."""
+        differing = _differing_codes(_map_file(tmp_path, held), _map_file(tmp_path, other))
+
+        assert differing == {}
+
+    def test_a_changed_entry_is_reported(
+        self, tmp_path: Path, held: str, other: str, changed: object
+    ) -> None:
+        """Ensure one changed value in one entry reports its row, and no other."""
+        differing = _differing_codes(
+            _map_file(tmp_path, held), _map_file(tmp_path, other, last=changed)
+        )
+
+        assert differing == {"attrs": [2]}

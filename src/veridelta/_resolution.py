@@ -10,7 +10,7 @@ this module sits below the other private modules and imports none of them.
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Final, NamedTuple, TypedDict, TypeGuard
+from typing import Final, NamedTuple, TypedDict, TypeGuard, cast
 
 import polars as pl
 
@@ -195,14 +195,40 @@ def _carries_zone(dtype: object) -> bool:
     return isinstance(dtype, pl.Datetime) and dtype.time_zone is not None
 
 
+_MAP: Final[type[pl.DataType] | None] = getattr(pl, "Map", None)
+"""The map type, which Polars has from 2.0. An older Polars has no such type."""
+
+
+def entries_type(dtype: object) -> pl.List | None:
+    """Return the list of key and value structs that holds a map type's values, or None.
+
+    Polars 2 reads a map of a Parquet file or a table as `Map`, where an
+    older Polars reads a list of structs with the fields `key` and `value`.
+    A map casts to that list with every entry in its place, so a map is
+    compared as the list on either Polars.
+
+    Args:
+        dtype (object): A type, as a schema holds it or as a nested type names a member.
+
+    Returns:
+        pl.List | None: The list type of the map's entries, or None for a type
+            that is no map.
+    """
+    if _MAP is None or not isinstance(dtype, _MAP):
+        return None
+    held = cast("pl.Map", dtype)
+    return pl.List(pl.Struct({"key": held.key, "value": held.value}))
+
+
 def _guesses_zone(source: object, target: object) -> bool:
     """Whether converting between two types reads a date or a naive timestamp as UTC.
 
     A list, an array, or a struct converts its values one by one, so the pair
     is read at every depth, and a struct by the fields both sides name. Polars
     types a nested member as an instance or a bare class, and a schema holds
-    instances.
+    instances. A map is read as the list of its entries.
     """
+    source, target = entries_type(source) or source, entries_type(target) or target
     if isinstance(source, (pl.List, pl.Array)) and isinstance(target, (pl.List, pl.Array)):
         return _guesses_zone(source.inner, target.inner)
     if isinstance(source, pl.Struct) and isinstance(target, pl.Struct):
