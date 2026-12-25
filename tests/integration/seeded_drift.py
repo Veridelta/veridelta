@@ -421,10 +421,11 @@ class Case:
         ignored (frozenset[str]): Columns the configuration leaves out.
         pushdown_refuses (str | None): The column pushdown refuses to compare,
             when the case holds a pair of types only a local run converts.
-        not_held_by (Mapping[str, str]): The file formats that cannot hold
-            the case, each with the reason: what the file loses of a seed as
-            Polars writes it, so that a run of two such files has no such
-            drift to report.
+        not_held_by (Mapping[str, str]): The file formats and the parity
+            backends that cannot hold the case, each with the reason: what the
+            file loses of a seed as Polars writes it, or what a local read of
+            the backend's table loses, so that a run of two such files or
+            tables has no such drift to report.
     """
 
     name: str

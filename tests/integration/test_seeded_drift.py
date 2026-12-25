@@ -18,7 +18,7 @@ import polars as pl
 import pytest
 import yaml
 
-from tests.integration.duckdb_harness import run_local, run_pushdown
+from tests.integration.duckdb_harness import PARITY_BACKEND, run_local, run_pushdown
 from tests.integration.seeded_drift import (
     A_JSON_FILE_HOLDS_NO_DATE,
     FILE_SUFFIXES,
@@ -81,6 +81,10 @@ _A_WORKBOOK_HOLDS_FLOATS = (
 _NDJSON_READS_NO_DECIMAL = (
     "Polars writes a decimal to JSON as a string, and its JSON Lines reader reads no decimal "
     "from a string, so the side cannot name the column's type as a JSON side does."
+)
+_CONNECTORX_READS_TEN_PLACES = (
+    "ConnectorX reads every SQL Server DECIMAL as Decimal(38, 10), so the table holds the "
+    "seed in a decimal's 18th place and a local run reads it rounded away."
 )
 _AMOUNT_AS_DECIMAL = stored_as(
     "amount",
@@ -389,7 +393,12 @@ CASES = [
         ),
         reshapes=(_AMOUNT_AS_DECIMAL,),
         pushdown_refuses="amount",
-        not_held_by={"excel": _A_WORKBOOK_HOLDS_FLOATS, "ndjson": _NDJSON_READS_NO_DECIMAL},
+        not_held_by={
+            "excel": _A_WORKBOOK_HOLDS_FLOATS,
+            "ndjson": _NDJSON_READS_NO_DECIMAL,
+            "sqlserver": _CONNECTORX_READS_TEN_PLACES,
+            "synapse": _CONNECTORX_READS_TEN_PLACES,
+        },
     ),
     Case(
         "float-as-decimal-tolerance",
@@ -479,7 +488,14 @@ def _case_id(case: object) -> str:
 
 @pytest.mark.parametrize("case", CASES, ids=_case_id)
 def test_a_local_run_reports_exactly_the_seeded_drift(case: Case) -> None:
-    """Ensure a local run reports every seeded difference, every key, and nothing else."""
+    """Ensure a local run reports every seeded difference, every key, and nothing else.
+
+    Against a live database the run reads both tables back through the
+    database connector. A case names under `not_held_by` a backend whose read
+    loses a seed, and is skipped there alone: pushdown still runs the case.
+    """
+    if PARITY_BACKEND in case.not_held_by:
+        pytest.skip(case.not_held_by[PARITY_BACKEND])
     pair = case.build()
 
     result = run_local(case.config, pair.source, pair.target)

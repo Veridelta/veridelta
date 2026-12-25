@@ -233,6 +233,7 @@ An `mssql://` URI cannot tell the three apart, so Veridelta writes one dialect f
 - `pad_zeros` and `cast_to: String` raise `ConfigError` on a `FLOAT` or `REAL` column. SQL Server writes a float as text with six significant digits, so two different numbers could become the same text. `veridelta validate` warns about both.
 - A value with a backslash before a line break, in `value_map` or `null_values`, raises `ConfigError`. Inside a string literal, SQL Server reads that pair as a line continuation and drops both.
 - ConnectorX reads every `DECIMAL` as `Decimal(38, 10)`, with or without `pushdown`, so `strict_types` cannot tell `DECIMAL(10, 2)` from `DECIMAL(12, 4)`. Turned into text by `pad_zeros` or `cast_to: String`, seven in a `DECIMAL(10, 2)` column is `7.00` with `pushdown` and `7.0000000000` without it. Two columns of different scales can then differ with `pushdown` and match without it, never the other way round.
+- A local read rounds each `DECIMAL` to ten decimal places, as ConnectorX reads it, while `pushdown` compares the stored values. Two values that differ only past the tenth place differ with `pushdown` and match without it.
 - A `DATETIMEOFFSET` value is compared at the instant it holds, with or without `pushdown`.
 - Primary keys and row samples come back through ConnectorX too, so a `DECIMAL` key arrives as `Decimal(38, 10)`.
 
