@@ -1664,6 +1664,11 @@ def _stays_as_read(diff: DiffConfig, dtype: pl.DataType, paired: str) -> bool:
     stops and names the `cast_to` that reads both sides, where a key read as
     text would pair no row with a date the other side writes another way.
 
+    A key whose rule casts it to `String` is read as text all the same. Both
+    sides are text after that cast, so nothing stops the run, and a date
+    written as `2026-02-01` would pair no row with the `01/02/2026` that both
+    files hold.
+
     A `datetime_format` reads text as a timestamp, which equals no time of
     day. So a time of day under one is read as text, and the format then
     reads both sides. Under a cast to a date alone it stays a time, which no
@@ -1675,7 +1680,9 @@ def _stays_as_read(diff: DiffConfig, dtype: pl.DataType, paired: str) -> bool:
     cast = rule is not None and rule.cast_to in ("Date", "Datetime")
     if isinstance(dtype, pl.Time):
         return cast and not _parsed_by_rule(diff, paired)
-    return cast or _parsed_by_rule(diff, paired) or paired in diff.primary_keys
+    if cast or _parsed_by_rule(diff, paired):
+        return True
+    return paired in diff.primary_keys and (rule is None or rule.cast_to != "String")
 
 
 def _text_on_the_other_side(diff: DiffConfig, side: _Side, other: _Side) -> list[str]:
@@ -1722,10 +1729,11 @@ def settle_csv_types(
     `schema_overrides` names is the user's, and stays. A date or a timestamp
     that `try_parse_dates` read stays only where `_stays_as_read` keeps it:
     under a rule that reads the other side's text as dates, with
-    `datetime_format` or a `cast_to`, and in a primary key. Read as text, it
-    no longer matches ISO 8601 text on the other side unless the file writes
-    that form, so a warning names each such column and the rule. A time of
-    day read as text has a warning of its own, which names no rule.
+    `datetime_format` or a `cast_to`, and in a primary key that no rule casts
+    to `String`. Read as text, it no longer matches ISO 8601 text on the other
+    side unless the file writes that form, so a warning names each such column
+    and the rule. A time of day read as text has a warning of its own, which
+    names no rule.
 
     A primary key of numbers read as text this way pairs rows only where
     both sides write the key with the same characters. Between two CSV files

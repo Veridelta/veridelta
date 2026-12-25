@@ -12,7 +12,7 @@ one side alone, a key of two types, and a key that differs only in case.
 import logging
 import warnings
 from collections.abc import Mapping
-from datetime import date, time
+from datetime import date, datetime, time
 
 import polars as pl
 import pytest
@@ -193,8 +193,53 @@ class TestAKeyOfTwoTypes:
         with pytest.raises(ConfigError) as caught:
             engine.run()
 
+        advised = f"Give each a rule with cast_to, such as {advice}, so both sides hold one type."
+        assert advised in str(caught.value)
+        assert str(caught.value).endswith(advised) is (advice != "cast_to: Date")
+
+    @pytest.mark.parametrize(
+        ("source", "target", "example"),
+        [
+            pytest.param([date(2026, 1, 5)], ["05/01/2026"], "2026-01-05", id="date"),
+            pytest.param(
+                ["05/01/2026 10:30"],
+                [datetime(2026, 1, 5, 10, 30)],
+                "2026-01-05T10:30:00",
+                id="timestamp",
+            ),
+        ],
+    )
+    def test_a_date_key_against_text_is_told_what_reads_text_in_another_form(
+        self, source: list[object], target: list[object], example: str
+    ) -> None:
+        """Ensure the error says which text the cast reads, and what reads any other.
+
+        A `cast_to` of a date reads ISO 8601 text alone, so on `05/01/2026`
+        the cast the error names first stops the run in its turn.
+        """
+        engine = _engine({"id": source, "v": [1]}, {"id": target, "v": [1]})
+
+        with pytest.raises(ConfigError) as caught:
+            engine.run()
+
         assert str(caught.value).endswith(
-            f"Give each a rule with cast_to, such as {advice}, so both sides hold one type."
+            f"so both sides hold one type. That cast reads text in ISO 8601 form alone, such as "
+            f"{example}. For text in another form, set datetime_format in the rule too. Or, "
+            "where a file's options read the key as dates, name it as String under "
+            "schema_overrides there, so both sides hold text."
+        )
+
+    def test_two_temporal_keys_are_told_of_the_cast_alone(self) -> None:
+        """Ensure a date key against a timestamp key, with no text to read, gets the short advice."""
+        engine = _engine(
+            {"id": [date(2026, 1, 5)], "v": [1]}, {"id": [datetime(2026, 1, 5)], "v": [1]}
+        )
+
+        with pytest.raises(ConfigError) as caught:
+            engine.run()
+
+        assert str(caught.value).endswith(
+            "Give each a rule with cast_to, such as cast_to: Date, so both sides hold one type."
         )
 
     def test_a_date_key_pairs_under_the_cast_the_error_names(self) -> None:
@@ -203,6 +248,31 @@ class TestAKeyOfTwoTypes:
             {"id": [date(2026, 1, 5)], "v": [1]},
             {"id": ["2026-01-05"], "v": [1]},
             rules=[{"column_names": ["id"], "cast_to": "Date"}],
+        )
+
+        assert engine.run().summary.is_match is True
+
+    @pytest.mark.parametrize(
+        ("held", "cast", "text", "fmt"),
+        [
+            pytest.param(date(2026, 1, 5), "Date", "05/01/2026", "%d/%m/%Y", id="date"),
+            pytest.param(
+                datetime(2026, 1, 5, 10, 30),
+                "Datetime",
+                "05/01/2026 10:30",
+                "%d/%m/%Y %H:%M",
+                id="timestamp",
+            ),
+        ],
+    )
+    def test_a_date_key_pairs_text_in_another_form_under_the_format_and_the_cast(
+        self, held: object, cast: str, text: str, fmt: str
+    ) -> None:
+        """Ensure following the advice for text that is not ISO 8601 pairs the rows."""
+        engine = _engine(
+            {"id": [held], "v": [1]},
+            {"id": [text], "v": [1]},
+            rules=[{"column_names": ["id"], "cast_to": cast, "datetime_format": fmt}],
         )
 
         assert engine.run().summary.is_match is True

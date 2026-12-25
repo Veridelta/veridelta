@@ -128,6 +128,10 @@ def uncastable_error(column: str, target: str, dtype: pl.DataType) -> ConfigErro
     )
 
 
+_ISO_EXAMPLES: Final = {"Date": "2026-01-05", "Datetime": "2026-01-05T10:30:00"}
+"""The text a `cast_to` of each temporal type reads, as the key error shows it."""
+
+
 def mixed_key_types_error(
     mixed: Sequence[tuple[str, pl.DataType, pl.DataType]],
 ) -> ConfigError:
@@ -150,6 +154,13 @@ def mixed_key_types_error(
         if name is None
         else f"Give each a rule with cast_to, such as cast_to: {name}, so both sides hold one type."
     )
+    if name in ("Date", "Datetime") and any(isinstance(dtype, pl.String) for dtype in mixed[0][1:]):
+        remedy += (
+            f" That cast reads text in ISO 8601 form alone, such as {_ISO_EXAMPLES[name]}. For "
+            "text in another form, set datetime_format in the rule too. Or, where a file's "
+            "options read the key as dates, name it as String under schema_overrides there, so "
+            "both sides hold text."
+        )
     return ConfigError(
         "Rows pair only on keys of one type, or of two integer or two float types, "
         f"and these primary keys hold two other types: {described}. {remedy}"

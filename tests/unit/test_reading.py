@@ -24,7 +24,7 @@ from veridelta._csv_types import HEAD_ROWS
 from veridelta.config import load_config
 from veridelta.connectors.base import driver_text
 from veridelta.engine import DiffEngine, LoaderFactory
-from veridelta.exceptions import ConfigError, ConnectorError
+from veridelta.exceptions import ConfigError, ConnectorError, DataIntegrityError
 from veridelta.models import CastTarget, DiffConfig, DiffRule, SourceConfig, SourceType
 
 pytestmark = [pytest.mark.unit, pytest.mark.fast]
@@ -855,6 +855,7 @@ class TestCsvTypesInAComparison:
         read = str(LoaderFactory.load(keyed).collect_schema()["day"])
         assert read.startswith(dtype)
         types = [read if side is keyed else "String" for side in sides]
+        example = "2026-01-05" if dtype == "Date" else "2026-01-05T10:30:00"
 
         with pytest.raises(ConfigError) as stopped:
             DiffEngine.run_from_configs(DiffConfig(primary_keys=["day"]), *sides)
@@ -863,7 +864,11 @@ class TestCsvTypesInAComparison:
             "Rows pair only on keys of one type, or of two integer or two float types, and "
             f"these primary keys hold two other types: 'day' ({types[0]} in the source, "
             f"{types[1]} in the target). Give each a rule with cast_to, such as cast_to: "
-            f"{dtype}, so both sides hold one type."
+            f"{dtype}, so both sides hold one type. That cast reads text in ISO 8601 form "
+            f"alone, such as {example}. "
+            "For text in another form, set datetime_format in the rule too. Or, where a file's "
+            "options read the key as dates, name it as String under schema_overrides there, so "
+            "both sides hold text."
         )
         cast = DiffConfig(
             primary_keys=["day"], rules=[DiffRule(column_names=["day"], cast_to=dtype)]
@@ -871,6 +876,127 @@ class TestCsvTypesInAComparison:
         summary = DiffEngine.run_from_configs(cast, *sides).summary
         assert (summary.added_count, summary.removed_count) == (0, 0)
         assert summary.column_mismatches == {"v": 1}
+
+    @pytest.mark.parametrize("csv_is", ["source", "target"])
+    def test_a_date_key_against_text_in_another_form_pairs_under_each_other_remedy(
+        self, tmp_path: Path, csv_is: str
+    ) -> None:
+        """Ensure the format with the cast, and the key named as text, pair rows the cast cannot.
+
+        Both files write `01/02/2026`. The `cast_to` the error names first
+        reads ISO 8601 text alone, so it stops on the side that holds text.
+        The test follows the two remedies the error names for such text.
+        """
+        rows = "day,v\n01/02/2026,a\n03/02/2026,{}\n"
+        read = _csv(tmp_path, rows.format("b"), "read.csv")
+        text = SourceConfig(path=_csv(tmp_path, rows.format("c"), "text.csv"))
+
+        def sides(**options: Any) -> tuple[SourceConfig, SourceConfig]:
+            keyed = SourceConfig(path=read, options={"try_parse_dates": True, **options})
+            return (keyed, text) if csv_is == "source" else (text, keyed)
+
+        def ruled(**settings: Any) -> DiffConfig:
+            return DiffConfig(
+                primary_keys=["day"], rules=[DiffRule(column_names=["day"], **settings)]
+            )
+
+        plain = DiffConfig(primary_keys=["day"])
+        with pytest.raises(ConfigError) as stopped:
+            DiffEngine.run_from_configs(plain, *sides())
+        assert str(stopped.value).endswith(
+            "Give each a rule with cast_to, such as cast_to: Date, so both sides hold one type. "
+            "That cast reads text in ISO 8601 form alone, such as 2026-01-05. For text in "
+            "another form, set datetime_format in the rule too. Or, where a file's options read "
+            "the key as dates, name it as String under schema_overrides there, so both sides "
+            "hold text."
+        )
+        other = "target" if csv_is == "source" else "source"
+        with pytest.raises(
+            DataIntegrityError, match=f"2 values do not convert to it in the {other} dataset"
+        ):
+            DiffEngine.run_from_configs(ruled(cast_to="Date"), *sides())
+        for config, pair in (
+            (ruled(cast_to="Date", datetime_format="%d/%m/%Y"), sides()),
+            (plain, sides(schema_overrides={"day": "String"})),
+        ):
+            summary = DiffEngine.run_from_configs(config, *pair).summary
+            assert (summary.added_count, summary.removed_count) == (0, 0)
+            assert summary.column_mismatches == {"v": 1}
+
+    @pytest.mark.parametrize("csv_is", ["source", "target"])
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [
+            pytest.param("01/02/2026", "03/02/2026", id="date"),
+            pytest.param("2026-02-01T10:00:00", "2026-02-03T10:00:00", id="timestamp"),
+        ],
+    )
+    def test_a_date_key_cast_to_text_pairs_on_the_text_both_files_hold(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        csv_is: str,
+        first: str,
+        second: str,
+    ) -> None:
+        """Ensure two files of the same rows match on a key `try_parse_dates` read, cast to text.
+
+        Kept as a date, the key came out of the cast as `2026-02-01`, which
+        pairs no row with the `01/02/2026` the other file holds. Both sides
+        were text by then, so nothing stopped the run, and it reported every
+        row as added and as removed. Read as text, the key pairs each row,
+        and the run warns that it compares the file's own text.
+        """
+        rows = f"day,v\n{first},a\n{second},b\n"
+        keyed = SourceConfig(
+            path=_csv(tmp_path, rows, "keyed.csv"), options={"try_parse_dates": True}
+        )
+        text = SourceConfig(path=_csv(tmp_path, rows, "text.csv"))
+        sides = (keyed, text) if csv_is == "source" else (text, keyed)
+        assert LoaderFactory.load(keyed).collect_schema()["day"].is_temporal()
+        config = DiffConfig(
+            primary_keys=["day"], rules=[DiffRule(column_names=["day"], cast_to="String")]
+        )
+
+        summary = DiffEngine.run_from_configs(config, *sides).summary
+
+        assert summary.is_match is True
+        assert (summary.added_count, summary.removed_count) == (0, 0)
+        assert [message.partition(", since")[0] for message in caplog.messages] == [
+            f"Read 'day' of the csv file '{keyed.path}' as the text the file holds"
+        ]
+
+    def test_a_date_key_cast_to_text_pairs_no_row_with_text_in_another_form(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Ensure a key cast to text is compared as the file's own text, and the run says so.
+
+        The file writes `01/02/2026` and the other side `2026-02-01`. As
+        text the two pair no row, and the warning names the casts that
+        compare the key as dates. The test follows it, and the rows pair.
+        """
+        keyed = SourceConfig(
+            path=_csv(tmp_path, "day,v\n01/02/2026,a\n03/02/2026,b\n", "keyed.csv"),
+            options={"try_parse_dates": True},
+        )
+        text = SourceConfig(path=_csv(tmp_path, "day,v\n2026-02-01,a\n2026-02-03,b\n", "iso.csv"))
+
+        def ruled(cast: CastTarget) -> DiffConfig:
+            return DiffConfig(
+                primary_keys=["day"], rules=[DiffRule(column_names=["day"], cast_to=cast)]
+            )
+
+        summary = DiffEngine.run_from_configs(ruled("String"), keyed, text).summary
+
+        assert (summary.added_count, summary.removed_count) == (2, 2)
+        assert caplog.messages == [
+            f"Read 'day' of the csv file '{keyed.path}' as the text the file holds, since the "
+            "other side holds text there, though try_parse_dates reads a date or a time in it. "
+            "Text that writes a date another way then differs, as 2026-01-05 does from "
+            "05/01/2026. To compare the column as dates, give it a rule with cast_to, as Date or "
+            "Datetime, or with datetime_format."
+        ]
+        assert DiffEngine.run_from_configs(ruled("Date"), keyed, text).summary.is_match is True
 
     @pytest.mark.parametrize(
         ("rows", "options"),
