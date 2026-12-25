@@ -377,7 +377,7 @@ every Polars: before 2.0 the cast returned the dictionary codes, not the values.
 
 
 def cast_expr(
-    expr: pl.Expr, dtype: pl.DataType | None, target: pl.DataType, *, strict: bool = True
+    expr: pl.Expr, dtype: pl.DataType, target: pl.DataType, *, strict: bool = True
 ) -> pl.Expr:
     """Cast `expr`, a column holding `dtype`, to `target`.
 
@@ -386,9 +386,13 @@ def cast_expr(
     `str.to_datetime`, with the formats the cast took before 2.0: `2026-01-01`
     for a date, and `2026-01-01T10:30:00` with optional fractional seconds for
     a timestamp. A fixed format keeps a value such as `01/02/2026` from being
-    read as a date, which inferring the format would do. Every other pair goes
-    through `cast`. With `strict` off, a value that does not convert becomes
-    null instead of failing the run.
+    read as a date, which inferring the format would do.
+
+    A decimal reaches an integer toward zero, as a float does. Polars rounded
+    a decimal half to even before 2.0 and truncates it since, so the fraction
+    is dropped here first, and one configuration gives one verdict on every
+    release. Every other pair goes through `cast`. With `strict` off, a value
+    that does not convert becomes null instead of failing the run.
     """
     if isinstance(dtype, pl.String):
         if isinstance(target, pl.Date):
@@ -400,6 +404,8 @@ def cast_expr(
                 time_zone=target.time_zone,
                 strict=strict,
             )
+    if dtype.is_decimal() and target.is_integer():
+        expr = pl.when(expr < 0).then(expr.ceil()).otherwise(expr.floor())
     return expr.cast(target, strict=strict)
 
 

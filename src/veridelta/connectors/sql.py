@@ -2738,13 +2738,15 @@ class SQLPushdownCompiler:
         ):
             # Polars reads every nonzero number as true, NaN included, as `<> 0` does.
             return f"({expr} <> 0)"
-        if rule.cast_to == "Int64" and precast is not None and precast.is_float():
-            # Polars truncates a float toward zero on the way to an integer.
-            # Snowflake and DuckDB round instead, so 10.7 would compare as 11
-            # under pushdown and 10 locally. Truncate explicitly rather than
-            # inherit whichever behavior the warehouse happens to have. Only
-            # floats need this: `Decimal` rounds to integers in Polars exactly
-            # as SQL does.
+        if (
+            rule.cast_to == "Int64"
+            and precast is not None
+            and (precast.is_float() or precast.is_decimal())
+        ):
+            # The local engine truncates a float or a decimal toward zero on the
+            # way to an integer. Snowflake and DuckDB round instead, so 10.7 would
+            # compare as 11 under pushdown and 10 locally. Truncate explicitly
+            # rather than inherit whichever behavior the warehouse happens to have.
             ceiling = _CEIL_FUNCTIONS[self.dialect]
             expr = f"CASE WHEN {expr} < 0 THEN {ceiling}({expr}) ELSE FLOOR({expr}) END"
         return f"CAST({expr} AS {self._cast_keyword(rule.cast_to)})"

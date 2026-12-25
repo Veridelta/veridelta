@@ -3498,6 +3498,55 @@ _REFUSED_AHEAD_OF_POLARS: Final = {(pl.Categorical, "Int64")}
 """One value of each column type a cast could start from."""
 
 
+class TestDecimalCasts:
+    """Validate that `cast_to: Int64` truncates a decimal on every Polars."""
+
+    @pytest.mark.parametrize(
+        ("value", "whole"),
+        [
+            pytest.param("10.70", 10, id="above-half"),
+            pytest.param("-10.70", -10, id="negative"),
+            pytest.param("10.20", 10, id="below-half"),
+            pytest.param("10.50", 10, id="half-below-even"),
+            pytest.param("11.50", 11, id="half-below-odd"),
+            pytest.param("-0.50", 0, id="half-below-zero"),
+            pytest.param("12.00", 12, id="whole"),
+        ],
+    )
+    @pytest.mark.parametrize("swapped", [False, True], ids=["decimal-source", "decimal-target"])
+    def test_a_decimal_cast_to_an_integer_drops_its_fraction(
+        self, value: str, whole: int, swapped: bool
+    ) -> None:
+        """Ensure a decimal reaches `Int64` toward zero, as a float does.
+
+        Polars rounded a decimal half to even before 2.0 and truncates it
+        since, so one configuration gave two verdicts on two installs.
+        """
+        decimals = pl.DataFrame(
+            {"id": [1, 2], "n": pl.Series([Decimal(value), None], dtype=pl.Decimal(10, 2))}
+        )
+        integers = pl.DataFrame({"id": [1, 2], "n": [whole, None]})
+        src, tgt = (integers, decimals) if swapped else (decimals, integers)
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["n"], cast_to="Int64")]
+        )
+
+        assert DiffEngine(config, src.lazy(), tgt.lazy()).run().summary.is_perfect_match
+
+    def test_a_decimal_past_the_integers_stops_the_run(self) -> None:
+        """Ensure a decimal no `Int64` holds is counted as a value that does not convert."""
+        src = pl.DataFrame(
+            {"id": [1], "n": pl.Series([Decimal(10) ** 20], dtype=pl.Decimal(38, 2))}
+        )
+        tgt = pl.DataFrame({"id": [1], "n": [1]})
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["n"], cast_to="Int64")]
+        )
+
+        with pytest.raises(DataIntegrityError, match="1 value does not convert"):
+            DiffEngine(config, src.lazy(), tgt.lazy()).run()
+
+
 class TestTextCasts:
     """Validate that `cast_to` parses text into a date or a timestamp on every Polars."""
 

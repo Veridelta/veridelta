@@ -1389,6 +1389,25 @@ class TestCastCompilation:
 
         assert 'CASE WHEN "src"."n" < 0 THEN CEIL("src"."n") ELSE FLOOR("src"."n") END' in sql
 
+    def test_it_truncates_a_decimal_bound_for_an_integer(self) -> None:
+        """Ensure the decimal-to-integer cast truncates too, where a database rounds half up.
+
+        Polars rounded a decimal half to even before 2.0 and truncates it
+        since, so the local engine truncates on every release, and so must
+        the statement.
+        """
+        rule = DiffRule(column_names=["n"], cast_to="Int64")
+
+        sql = _snowflake().compile_column_predicate(
+            rule, "n", source_dtype=pl.Decimal(10, 2), target_dtype=pl.Int64()
+        )
+
+        assert (
+            'CAST(CASE WHEN "src"."n" < 0 THEN CEIL("src"."n") ELSE FLOOR("src"."n") END AS BIGINT)'
+            in sql
+        )
+        assert 'CAST("tgt"."n" AS BIGINT)' in sql
+
     def test_it_skips_truncation_when_an_earlier_stage_changed_the_type(self) -> None:
         """Ensure the float guard is dropped once stage 5 has stringified.
 
@@ -1404,7 +1423,7 @@ class TestCastCompilation:
         assert "FLOOR" not in sql
 
     def test_it_leaves_an_integer_cast_alone(self) -> None:
-        """Ensure a non-float source skips the truncation guard."""
+        """Ensure a source of whole numbers skips the truncation guard."""
         rule = DiffRule(column_names=["n"], cast_to="Int64")
 
         sql = _snowflake().compile_column_predicate(

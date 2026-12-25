@@ -316,6 +316,33 @@ class TestCastParity:
                 {"is_perfect_match": True},
                 id="float-to-integer-truncates",
             ),
+            # Polars rounded half to even before 2.0 and truncates since; a database rounds.
+            pytest.param(
+                pl.DataFrame(
+                    {"id": [1, 2, 3, 4, 5]},
+                ).with_columns(
+                    pl.Series(
+                        "n",
+                        [
+                            Decimal("10.70"),
+                            Decimal("-10.70"),
+                            Decimal("10.50"),
+                            Decimal("11.50"),
+                            Decimal("-0.50"),
+                        ],
+                        dtype=pl.Decimal(10, 2),
+                    )
+                ),
+                pl.DataFrame({"id": [1, 2, 3, 4, 5], "n": [10, -10, 10, 11, 0]}),
+                DiffRule(column_names=["n"], cast_to="Int64"),
+                {"is_perfect_match": True},
+                id="decimal-to-integer-truncates",
+                marks=pytest.mark.skip_on(
+                    "sqlserver",
+                    "synapse",
+                    reason="ConnectorX reads every SQL Server DECIMAL as Decimal(38, 10).",
+                ),
+            ),
             pytest.param(
                 pl.DataFrame({"id": [1, 2], "code": [7, -42]}),
                 pl.DataFrame({"id": [1, 2], "code": ["7", "-42"]}),

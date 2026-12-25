@@ -200,6 +200,7 @@ def _casts() -> Case:
             "id": pl.Int64(),
             "zip": pl.Int64(),
             "rounded": pl.Float64(),
+            "whole": pl.Decimal(12, 2),
             "ratio": pl.Int64(),
             "label": pl.Int64(),
             "flag": pl.Int64(),
@@ -212,6 +213,7 @@ def _casts() -> Case:
             "id": pl.Int64(),
             "zip": pl.String(),
             "rounded": pl.Int64(),
+            "whole": pl.Int64(),
             "ratio": pl.Float64(),
             "label": pl.String(),
             "flag": pl.Boolean(),
@@ -224,6 +226,7 @@ def _casts() -> Case:
         rules=[
             DiffRule(column_names=["zip"], pad_zeros=5),
             DiffRule(column_names=["rounded"], cast_to="Int64"),
+            DiffRule(column_names=["whole"], cast_to="Int64"),
             DiffRule(column_names=["ratio"], cast_to="Float64"),
             DiffRule(column_names=["label"], cast_to="String"),
             DiffRule(column_names=["flag"], cast_to="Boolean"),
