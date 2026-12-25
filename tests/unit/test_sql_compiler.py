@@ -1735,6 +1735,25 @@ class TestUnparsedQuery:
             assert query is not None
             assert "regexp" not in query.statement.lower()
 
+    def test_duckdb_counts_no_whitespace_a_format_asks_for(self) -> None:
+        """Ensure a format that ends in a space counts only what DuckDB's parse refuses.
+
+        Both parsers read whitespace after the date under such a format, so
+        counting it would stop a run that a local one completes.
+        """
+        rules = [DiffRule(column_names=["seen"], datetime_format="%Y-%m-%d ")]
+
+        query = _duckdb().compile_unparsed_query(
+            "s", ["id"], rules, is_source=True, types={"id": pl.Int64(), "seen": pl.String()}
+        )
+
+        assert query is not None
+        assert query.statement == (
+            'SELECT COALESCE(SUM(CASE WHEN "src"."seen" IS NOT NULL AND '
+            """try_strptime("src"."seen", '%Y-%m-%d ') IS NULL THEN 1 ELSE 0 END), 0) """
+            'AS "_veridelta_unparsed_0" FROM "s" AS "src"'
+        )
+
     def test_a_side_that_holds_timestamps_has_nothing_to_count(self) -> None:
         """Ensure a side the format does not parse gets no statement."""
         rules = [DiffRule(column_names=["seen"], datetime_format="%Y-%m-%d")]

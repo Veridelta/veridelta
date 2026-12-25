@@ -2378,7 +2378,8 @@ class SQLPushdownCompiler:
                 parsed = self._apply_datetime_format(text, rule, dtype)
                 misfit = f"{parsed} IS NULL"
                 past = _PARSED_PAST_THE_FORMAT.get(self.dialect)
-                if past is not None:
+                # Under a format that ends in a space, both parsers read whitespace there.
+                if past is not None and not str(rule.datetime_format).endswith(" "):
                     misfit = f"({misfit} OR {past.format(text)})"
                 unparsed.append(f"{text} IS NOT NULL AND {misfit}")
                 columns.append((target_column, str(rule.datetime_format)))

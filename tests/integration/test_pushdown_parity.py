@@ -841,12 +841,27 @@ class TestDatetimeFormatParity:
         assert str(pushdown.value) == expected
 
     @pytest.mark.only_on("duckdb", "motherduck", reason="It pins what DuckDB's own parser reads.")
+    def test_a_format_that_ends_in_a_space_reads_whitespace_after_a_date(self) -> None:
+        """Ensure whitespace the format itself asks for stops neither path."""
+        src = pl.DataFrame({"id": [1, 2, 3], "ts": ["05/01/2026 ", "01/03/2026\t", "02/03/2026  "]})
+        tgt = pl.DataFrame({"id": [1, 2, 3], "ts": ["05/01/2026 ", "01/03/2026 ", "03/03/2026 "]})
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["ts"], datetime_format="%d/%m/%Y ")]
+        )
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.changed_count == 1
+
+    @pytest.mark.only_on("duckdb", "motherduck", reason="It pins what DuckDB's own parser reads.")
     @pytest.mark.parametrize(
         ("value", "datetime_format"),
         [
             pytest.param("+2026-01-05", "%Y-%m-%d", id="a-sign-before-the-year"),
             pytest.param("2026- 01-05", "%Y-%m-%d", id="a-space-before-a-month"),
             pytest.param("2026-01-05 10:00:60", "%Y-%m-%d %H:%M:%S", id="the-second-60"),
+            pytest.param("2026-01-05", "%Y-%m-%d ", id="no-space-where-the-format-ends-in-one"),
+            pytest.param(" 2026-01-05", " %Y-%m-%d", id="a-format-that-starts-with-a-space"),
         ],
     )
     def test_duckdb_reads_less_text_than_a_local_parse(
