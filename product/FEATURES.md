@@ -36,7 +36,7 @@ Every feature Veridelta ships, and every item on [the roadmap](../docs/roadmap.m
 | Zero padding, date parsing with `datetime_format` and `timezone`, and `cast_to` | [UC-01](USERS.md#uc-01-a-first-verdict-on-two-files) | [Rules](../docs/rules.md) | [GR-02](metrics/GR-02.md) |
 | Absolute and relative tolerances, with defaults | [UC-01](USERS.md#uc-01-a-first-verdict-on-two-files) | [Rules](../docs/rules.md) | [GR-02](metrics/GR-02.md) |
 | Fuzzy text matching by edit distance or Jaro-Winkler similarity, with the `fuzzy` extra | [UC-01](USERS.md#uc-01-a-first-verdict-on-two-files) | [Rules](../docs/rules.md), [tutorial 6](../docs/examples/06_model_evaluation_runs.ipynb) | [GR-02](metrics/GR-02.md) |
-| Null equality, `strict_types`, and `schema_mode` for columns on one side only | [UC-01](USERS.md#uc-01-a-first-verdict-on-two-files) | [Rules](../docs/rules.md), [Configuration](../docs/configuration.md) | [GR-02](metrics/GR-02.md) |
+| Null equality, `strict_types`, and `schema_mode`, which stops a run on a column only one side has unless the configuration allows it ([decision](../decisions/schema-mode-defaults-to-exact.md)) | [UC-01](USERS.md#uc-01-a-first-verdict-on-two-files) | [Rules](../docs/rules.md), [Configuration](../docs/configuration.md) | [GR-02](metrics/GR-02.md) |
 
 ### Comparing
 
@@ -53,6 +53,7 @@ Every feature Veridelta ships, and every item on [the roadmap](../docs/roadmap.m
 
 | Feature | Use case | Described in | Metric |
 | :--- | :--- | :--- | :--- |
+| What a verdict covers: the columns compared, the ones a rule ignores, and the ones on one side only, named in the text summary, `run --json`, the Markdown summary, the HTML report, and the MCP server's `run_comparison`, with `is_complete_match` for a match that left nothing out | [UC-03](USERS.md#uc-03-sign-off-from-the-report-alone), [UC-01](USERS.md#uc-01-a-first-verdict-on-two-files), [UC-04](USERS.md#uc-04-let-an-agent-run-the-comparison) | [Results](../docs/results.md), [Configuration](../docs/configuration.md) | [GR-02](metrics/GR-02.md) |
 | The JSON summary with `--json`, and one JSON object for a failure | [UC-04](USERS.md#uc-04-let-an-agent-run-the-comparison) | [Command line](../docs/cli.md), [Results](../docs/results.md) | [DR-02](metrics/DR-02.md) |
 | A published JSON Schema for what `run`, `validate`, `crosswalk`, and `suggest` print with `--json`, for the error object, and for a baseline file, printed by `veridelta schema NAME` | [UC-04](USERS.md#uc-04-let-an-agent-run-the-comparison) | [Command line](../docs/cli.md), [AI agents](../docs/agents.md) | [DR-02](metrics/DR-02.md) |
 | The HTML report, readable without JavaScript and by keyboard, checked with axe-core: the verdict in words first, then the rules each column ran under, as settings and counts, with how many values each forgave when `count_forgiven_values` asks, the patterns two or more mismatched values share, and each mismatched value with its difference, filtered by column, key, or pattern in a view a link can carry | [UC-03](USERS.md#uc-03-sign-off-from-the-report-alone) | [Results](../docs/results.md) | [GR-03](metrics/GR-03.md) |

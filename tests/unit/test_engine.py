@@ -64,6 +64,20 @@ from veridelta.models import (
 pytestmark = [pytest.mark.unit, pytest.mark.fast]
 
 
+_RENAME: Final = (
+    " If a source column holds a target column's data under another name, give it a rule "
+    "with rename_to."
+)
+"""What a schema refusal says of columns on both sides that share no spelling."""
+
+_PROCEED: Final = (
+    " To leave a column out, give it a rule with ignore: true. To compare only the columns "
+    "both sides have, set schema_mode to {modes} in the configuration, or pass --schema-mode "
+    "with two files. Either way the report names each column left out."
+)
+"""How a schema refusal ends: the ways to proceed, with the modes that admit the columns."""
+
+
 class TestLoaders:
     """Validate the loader factory and what each loader hands the engine."""
 
@@ -652,19 +666,31 @@ class TestStructuralAlignment:
         with pytest.raises(ConfigError) as info:
             DiffEngine(config, src.lazy(), tgt.lazy()).run()
 
-        assert str(info.value) == message
+        assert str(info.value) == message + _RENAME + _PROCEED.format(modes="intersection")
 
     @pytest.mark.parametrize(
-        ("source", "target", "message"),
+        ("source", "target", "message", "modes"),
         [
-            pytest.param(["id", "legacy"], ["id"], "only the source has 'legacy'", id="source"),
-            pytest.param(["id"], ["id", "extra"], "only the target has 'extra'", id="target"),
+            pytest.param(
+                ["id", "legacy"],
+                ["id"],
+                "only the source has 'legacy'",
+                "intersection or allow_removals",
+                id="source",
+            ),
+            pytest.param(
+                ["id"],
+                ["id", "extra"],
+                "only the target has 'extra'",
+                "intersection or allow_additions",
+                id="target",
+            ),
         ],
     )
     def test_it_names_only_the_side_that_breaks_an_exact_match(
-        self, source: list[str], target: list[str], message: str
+        self, source: list[str], target: list[str], message: str, modes: str
     ) -> None:
-        """Ensure an exact match broken by one side's columns names that side alone."""
+        """Ensure an exact match broken by one side names that side, and the modes that admit it."""
         src = pl.DataFrame({name: [1] for name in source})
         tgt = pl.DataFrame({name: [1] for name in target})
         config = DiffConfig(primary_keys=["id"], schema_mode="exact")
@@ -672,7 +698,46 @@ class TestStructuralAlignment:
         with pytest.raises(ConfigError) as info:
             DiffEngine(config, src.lazy(), tgt.lazy()).run()
 
-        assert str(info.value) == f"EXACT schema match failed: {message}."
+        assert str(info.value) == (
+            f"EXACT schema match failed: {message}." + _PROCEED.format(modes=modes)
+        )
+
+    def test_the_default_schema_mode_stops_a_run_on_a_column_one_side_lacks(self) -> None:
+        """Ensure a target that lost a column cannot pass with no word about it."""
+        src = pl.DataFrame({"id": [1], "amount": [5], "tax_code": ["A"]})
+        tgt = pl.DataFrame({"id": [1], "amount": [5]})
+
+        assert DiffConfig(primary_keys=["id"]).schema_mode == "exact"
+        with pytest.raises(ConfigError, match="only the source has 'tax_code'"):
+            DiffEngine(DiffConfig(primary_keys=["id"]), src.lazy(), tgt.lazy()).run()
+
+    def test_it_names_the_columns_that_differ_only_in_case_or_spacing(self) -> None:
+        """Ensure headers that differ in case point at `normalize_column_names`, not at a pass."""
+        src = pl.DataFrame({"id": [1], "Amount": [5], " Status": ["a"], "legacy": [1]})
+        tgt = pl.DataFrame({"id": [1], "AMOUNT": [500], "status": ["b"]})
+
+        with pytest.raises(ConfigError) as info:
+            DiffEngine(DiffConfig(primary_keys=["id"]), src.lazy(), tgt.lazy()).run()
+
+        assert str(info.value) == (
+            "EXACT schema match failed: only the source has ' Status', 'Amount', and 'legacy'; "
+            "only the target has 'AMOUNT' and 'status'. These would pair if case and spacing "
+            "were ignored: ' Status' with 'status', 'Amount' with 'AMOUNT'. Set "
+            "normalize_column_names: true to compare them, or give each of these source "
+            "columns a rule with rename_to." + _PROCEED.format(modes="intersection")
+        )
+
+    def test_headers_that_differ_only_in_case_compare_once_names_are_normalized(self) -> None:
+        """Ensure the setting the refusal names compares the columns it paired."""
+        src = pl.DataFrame({"id": [1, 2], "amount": [5, 6]})
+        tgt = pl.DataFrame({"id": [1, 2], "Amount": [500, 600]})
+        config = DiffConfig(primary_keys=["id"], normalize_column_names=True)
+
+        summary = DiffEngine(config, src.lazy(), tgt.lazy()).run().summary
+
+        assert summary.is_match is False
+        assert summary.compared_columns == ["amount"]
+        assert summary.column_mismatches == {"amount": 2}
 
     def test_it_names_what_each_side_read_when_a_schema_mode_refuses(self, tmp_path: Path) -> None:
         """Ensure a run from configurations says which files the columns came from."""
@@ -705,12 +770,13 @@ class TestStructuralAlignment:
 
     def test_schema_mode_allow_additions_passes_when_target_has_new_columns(self) -> None:
         """Ensure 'allow_additions' permits structural drift where target has extra columns."""
-        src = pl.DataFrame({"id": [1]})
-        tgt = pl.DataFrame({"id": [1], "new_modern_col": ["A"]})
+        src = pl.DataFrame({"id": [1], "shared": ["A"]})
+        tgt = pl.DataFrame({"id": [1], "shared": ["A"], "new_modern_col": ["A"]})
         config = DiffConfig(primary_keys=["id"], schema_mode="allow_additions")
 
         summary = DiffEngine(config, src.lazy(), tgt.lazy()).run().summary
         assert summary.is_match is True
+        assert summary.target_only_columns == ["new_modern_col"]
 
     def test_schema_mode_allow_additions_fails_when_target_is_missing_source_columns(self) -> None:
         """Ensure 'allow_additions' fails if the target drops any baseline source columns."""
@@ -723,12 +789,13 @@ class TestStructuralAlignment:
 
     def test_schema_mode_allow_removals_passes_when_target_drops_legacy_columns(self) -> None:
         """Ensure 'allow_removals' permits structural drift where legacy columns are deprecated."""
-        src = pl.DataFrame({"id": [1], "legacy_col": ["A"]})
-        tgt = pl.DataFrame({"id": [1]})
+        src = pl.DataFrame({"id": [1], "shared": ["A"], "legacy_col": ["A"]})
+        tgt = pl.DataFrame({"id": [1], "shared": ["A"]})
         config = DiffConfig(primary_keys=["id"], schema_mode="allow_removals")
 
         summary = DiffEngine(config, src.lazy(), tgt.lazy()).run().summary
         assert summary.is_match is True
+        assert summary.source_only_columns == ["legacy_col"]
 
     def test_schema_mode_allow_removals_fails_when_target_adds_unauthorized_columns(self) -> None:
         """Ensure 'allow_removals' fails if the target introduces net-new columns."""
@@ -749,6 +816,141 @@ class TestStructuralAlignment:
 
         assert summary.is_match is True
         assert summary.total_mismatches == 0
+
+    def test_the_summary_names_what_the_verdict_covers(self) -> None:
+        """Ensure each column is compared, or named with the reason it was not, in file order."""
+        src = pl.DataFrame(
+            {"id": [1], "amt": [5.0], "zip": ["1"], "old_b": [1], "note": ["x"], "old_a": [1]}
+        )
+        tgt = pl.DataFrame(
+            {"id": [1], "new": [2], "zip": ["1"], "amount": [5.0], "loaded_at": ["y"], "note": [0]}
+        )
+        config = DiffConfig(
+            primary_keys=["id"],
+            schema_mode="intersection",
+            rules=[
+                DiffRule(column_names=["amt"], rename_to="amount"),
+                DiffRule(column_names=["note", "loaded_at"], ignore=True),
+            ],
+        )
+
+        summary = DiffEngine(config, src.lazy(), tgt.lazy()).run().summary
+
+        assert summary.compared_columns == ["amount", "zip"]
+        assert summary.ignored_columns == ["note", "loaded_at"]
+        assert summary.source_only_columns == ["old_b", "old_a"]
+        assert summary.target_only_columns == ["new"]
+        assert summary.is_perfect_match is True
+        assert summary.is_complete_match is False
+
+    def test_an_ignored_column_renamed_from_the_source_is_named_once(self) -> None:
+        """Ensure a rule that renames and ignores a column lists it under its target name."""
+        src = pl.DataFrame({"id": [1], "upd": [1], "a": [1]})
+        tgt = pl.DataFrame({"id": [1], "updated_at": [2], "a": [1]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[DiffRule(column_names=["upd"], rename_to="updated_at", ignore=True)],
+        )
+
+        summary = DiffEngine(config, src.lazy(), tgt.lazy()).run().summary
+
+        assert summary.ignored_columns == ["updated_at"]
+        assert summary.compared_columns == ["a"]
+
+    def test_a_run_with_every_column_compared_is_a_complete_match(self) -> None:
+        """Ensure a match with nothing left out says so, and names what it compared."""
+        frame = pl.DataFrame({"id": [1, 2], "amount": [5, 6], "status": ["a", "b"]})
+
+        summary = DiffEngine(DiffConfig(primary_keys=["id"]), frame.lazy(), frame.lazy()).run()
+
+        assert summary.summary.is_complete_match is True
+        assert summary.summary.compared_columns == ["amount", "status"]
+        assert summary.summary.columns_not_compared == 0
+
+    @pytest.mark.parametrize("mode", ["intersection", "allow_additions", "allow_removals"])
+    def test_it_refuses_a_run_that_would_compare_nothing(self, mode: SchemaMode) -> None:
+        """Ensure two files with no value column in common never reach a verdict."""
+        columns = {
+            "intersection": (["id", "NAME", "AMOUNT"], ["id", "name", "amount"]),
+            "allow_additions": (["id"], ["id", "name"]),
+            "allow_removals": (["id", "NAME"], ["id"]),
+        }
+        source, target = columns[mode]
+        src = pl.DataFrame({name: [1] for name in source})
+        tgt = pl.DataFrame({name: [1] for name in target})
+        config = DiffConfig(primary_keys=["id"], schema_mode=mode)
+
+        with pytest.raises(ConfigError, match="No column would be compared"):
+            DiffEngine(config, src.lazy(), tgt.lazy()).run()
+        with pytest.raises(ConfigError, match="No column would be compared"):
+            DiffEngine.validate_rules(config, src.lazy(), tgt.lazy())
+
+    def test_a_run_that_would_compare_nothing_says_how_to_pair_the_columns(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure the refusal names each side's columns, the near pairs, and both ways on."""
+        pl.DataFrame({"id": [1], "NAME": ["a"], "old": [1]}).write_csv(tmp_path / "a.csv")
+        pl.DataFrame({"id": [1], "name": ["b"]}).write_csv(tmp_path / "b.csv")
+        config = DiffConfig(primary_keys=["id"], schema_mode="intersection")
+
+        with pytest.raises(ConfigError) as info:
+            DiffEngine.run_from_configs(
+                config,
+                SourceConfig(path=str(tmp_path / "a.csv")),
+                SourceConfig(path=str(tmp_path / "b.csv")),
+            )
+
+        assert str(info.value) == (
+            "No column would be compared: besides the primary keys, the two sides share no "
+            "column, since only the source has 'NAME' and 'old'; only the target has 'name'. "
+            "These would pair if case and spacing were ignored: 'NAME' with 'name'. Set "
+            "normalize_column_names: true to compare them, or give each of these source "
+            "columns a rule with rename_to. To compare the primary keys alone, give each of "
+            "these columns a rule with ignore: true. "
+            f"The source is `{tmp_path / 'a.csv'}` read as csv, "
+            f"and the target is `{tmp_path / 'b.csv'}` read as csv."
+        )
+
+    def test_a_run_that_would_compare_nothing_names_a_rename_for_unlike_names(self) -> None:
+        """Ensure columns on both sides that share no spelling point at `rename_to`."""
+        src = pl.DataFrame({"id": [1], "temp": [1.0]})
+        tgt = pl.DataFrame({"id": [1], "temperature_c": [1.0]})
+        config = DiffConfig(primary_keys=["id"], schema_mode="intersection")
+
+        with pytest.raises(ConfigError) as info:
+            DiffEngine(config, src.lazy(), tgt.lazy()).run()
+
+        assert str(info.value) == (
+            "No column would be compared: besides the primary keys, the two sides share no "
+            "column, since only the source has 'temp'; only the target has 'temperature_c'. "
+            "If a source column holds a target column's data under another name, give it a "
+            "rule with rename_to. To compare the primary keys alone, give each of these "
+            "columns a rule with ignore: true."
+        )
+
+    def test_tables_that_hold_their_keys_alone_still_compare(self) -> None:
+        """Ensure a comparison of keys is legal when no column is left out as one-sided."""
+        src = pl.DataFrame({"id": [1, 2]})
+        tgt = pl.DataFrame({"id": [2, 3]})
+
+        summary = DiffEngine(DiffConfig(primary_keys=["id"]), src.lazy(), tgt.lazy()).run().summary
+
+        assert (summary.added_count, summary.removed_count) == (1, 1)
+        assert summary.compared_columns == []
+
+    def test_keys_compare_alone_once_every_other_column_is_ignored(self) -> None:
+        """Ensure an `ignore` rule for each one-sided column is the stated way to compare keys."""
+        src = pl.DataFrame({"id": [1], "NAME": ["a"]})
+        tgt = pl.DataFrame({"id": [1], "name": ["b"]})
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["NAME", "name"], ignore=True)]
+        )
+
+        summary = DiffEngine(config, src.lazy(), tgt.lazy()).run().summary
+
+        assert summary.is_match is True
+        assert summary.ignored_columns == ["NAME", "name"]
+        assert summary.is_complete_match is False
 
 
 class TestHeaderNormalization:
@@ -2628,13 +2830,17 @@ def _propose(
     rules: list[DiffRule] | None = None,
     primary_keys: list[str] | None = None,
     strict_types: bool = False,
+    schema_mode: SchemaMode = "exact",
     min_confidence: float = 0.95,
     min_support: int = 5,
     sample_fraction: float = 1.0,
 ) -> list[ValueMapProposal]:
     """Propose value maps for two in-memory frames keyed on `id` by default."""
     config = DiffConfig(
-        primary_keys=primary_keys or ["id"], rules=rules or [], strict_types=strict_types
+        primary_keys=primary_keys or ["id"],
+        rules=rules or [],
+        strict_types=strict_types,
+        schema_mode=schema_mode,
     )
     return DiffEngine(config, source.lazy(), target.lazy()).propose_value_maps(
         min_confidence=min_confidence, min_support=min_support, sample_fraction=sample_fraction
@@ -2780,7 +2986,11 @@ class TestValueMapProposals:
         tgt = pl.DataFrame({"code": ["A", "B", "C", "D", "E"], "ignored": ["Male"] * 5})
         rules = [DiffRule(column_names=["ignored"], ignore=True)]
 
-        assert _propose(src, tgt, rules=rules, primary_keys=["code"]) == []
+        proposals = _propose(
+            src, tgt, rules=rules, primary_keys=["code"], schema_mode="intersection"
+        )
+
+        assert proposals == []
 
     @pytest.mark.parametrize(("strict_types", "expected"), [(False, {"Y": "1"}), (True, None)])
     def test_it_maps_text_onto_the_text_form_of_a_non_text_target(
@@ -3360,6 +3570,7 @@ class TestRuleDryRun:
         tgt = pl.DataFrame(schema={"id": pl.Int64, "amount": pl.Float64, "note": pl.String}).lazy()
         config = DiffConfig(
             primary_keys=["id"],
+            schema_mode="allow_removals",
             rules=[
                 DiffRule(column_names=["amt"], rename_to="amount"),
                 DiffRule(column_names=["note"], ignore=True),

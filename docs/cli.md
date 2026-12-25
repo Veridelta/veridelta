@@ -28,6 +28,7 @@ veridelta run -c veridelta.yaml --html report.html --markdown summary.md --otel 
 | `-c`, `--config PATH` | Configuration file. Default `veridelta.yaml`. |
 | `FILE FILE` | Two files to compare in place of a configuration file, the source and then the target. Needs `--key`, and refuses `-c`. See [Two files without a configuration](#two-files-without-a-configuration). |
 | `-k`, `--key COLUMN` | A primary key column of the two files. Repeat it for a key of several columns, such as `--key id --key day`. |
+| `--schema-mode MODE` | Which columns the two files must share: `exact`, the default, `allow_additions`, `allow_removals`, or `intersection`. See [Schema mode](configuration.md#schema-mode). Only with two files. |
 | `-v`, `--verbose` | Print each file opened, connection, read, and pushdown statement on stderr; see [Logging](#logging). |
 | `--json` | Print the [summary](results.md#summary) as JSON on stdout instead of the text report. |
 | `-q`, `--quiet` | Suppress progress messages on stderr. The report or the JSON still prints. |
@@ -44,11 +45,17 @@ Progress messages always go to stderr, so `veridelta run --json | jq` needs no f
 
 ### Two files without a configuration
 
-`veridelta run legacy.csv modern.csv --key id` runs what a file holding only `primary_keys: [id]` and the two paths would run, with the same summary and exit codes. Each file's format follows its suffix, as in a configuration. Rules, `threshold`, discrepancy files, and every other setting need a configuration file. The output flags, such as `--html` and `--json`, work the same either way.
+`veridelta run legacy.csv modern.csv --key id` runs what a file holding only `primary_keys: [id]` and the two paths would run, with the same summary and exit codes. Each file's format follows its suffix, as in a configuration. Rules, `threshold`, discrepancy files, and every other setting but `schema_mode` need a configuration file. The output flags, such as `--html` and `--json`, work the same either way.
 
-In this form, an error names the arguments rather than a configuration file. Two files without `--key`, `--key` without two files, or two files with `-c` exit `2`, as any invalid argument does.
+The two files must hold the same columns, as the default [`schema_mode`](configuration.md#schema-mode) asks. A column in one file only stops the run with exit code `3`, and the error names the column. `--schema-mode intersection` compares the columns both files have, and the summary names the ones left out:
 
-In Python, `files_config(source, target, primary_keys)` from `veridelta.config` returns what `load_config` returns for that file.
+```bash
+veridelta run legacy.csv modern.csv --key id --schema-mode intersection
+```
+
+In this form, an error names the arguments rather than a configuration file. Two files without `--key`, `--key` or `--schema-mode` without two files, or two files with `-c` exit `2`, as any invalid argument does.
+
+In Python, `files_config(source, target, primary_keys)` from `veridelta.config` returns what `load_config` returns for that file, and takes `schema_mode` as a keyword.
 
 ## Exit codes
 

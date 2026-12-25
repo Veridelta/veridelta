@@ -11,6 +11,7 @@ import runpy
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import get_args
 from unittest.mock import MagicMock
 from urllib.parse import quote
 
@@ -39,6 +40,7 @@ from veridelta.models import (
     DiffConfig,
     DiffRule,
     RunProvenance,
+    SchemaMode,
     ValueMapEntry,
     ValueMapProposal,
 )
@@ -80,6 +82,7 @@ class TestCommandLineInterface:
             config="dummy.yaml",
             files=[],
             key=None,
+            schema_mode=None,
             json=False,
             quiet=False,
             baseline=None,
@@ -843,6 +846,11 @@ class TestRunOnTwoFiles:
                 ["legacy.csv", "modern.csv", "--key", "id", "-c", "veridelta.yaml"],
                 "compare two FILE arguments or the configuration file -c names, not both",
             ),
+            (
+                ["--schema-mode", "intersection"],
+                "--schema-mode applies to two FILE arguments; a configuration file sets "
+                "schema_mode",
+            ),
         ],
     )
     def test_it_refuses_arguments_that_do_not_fit_together(
@@ -861,6 +869,95 @@ class TestRunOnTwoFiles:
         assert code == 2
         assert capsys.readouterr().err == f"veridelta run: error: {problem}\n"
         load.assert_not_called()
+
+    def test_headers_that_differ_only_in_case_stop_the_run(
+        self, files: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure two files that share only their key never print a match.
+
+        Before, the columns on one side only were dropped without a word, and
+        the run printed `PASSED (Perfect Match)` with every value different.
+        """
+        (files / "upper.csv").write_text("id,NAME,AMOUNT\n1,ann,5\n2,bob,6\n")
+        (files / "lower.csv").write_text("id,name,amount\n1,zed,500\n2,yan,600\n")
+
+        code = self._main(mocker, "upper.csv", "lower.csv", "--key", "id")
+        captured = capsys.readouterr()
+
+        assert code == 3
+        assert "PASSED" not in captured.out
+        assert "only the source has 'AMOUNT' and 'NAME'" in captured.err
+        assert "'AMOUNT' with 'amount', 'NAME' with 'name'" in captured.err
+        assert "normalize_column_names: true" in captured.err
+        assert "pass --schema-mode with two files" in captured.err
+
+    def test_no_schema_mode_passes_two_files_that_share_only_their_key(
+        self, files: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure `--schema-mode intersection` cannot turn a comparison of nothing into a match."""
+        (files / "upper.csv").write_text("id,NAME,AMOUNT\n1,ann,5\n2,bob,6\n")
+        (files / "lower.csv").write_text("id,name,amount\n1,zed,500\n2,yan,600\n")
+
+        code = self._main(
+            mocker, "upper.csv", "lower.csv", "--key", "id", "--schema-mode", "intersection"
+        )
+        captured = capsys.readouterr()
+
+        assert code == 3
+        assert "PASSED" not in captured.out
+        assert "No column would be compared" in captured.err
+
+    def test_a_column_one_file_lacks_stops_the_run_until_it_is_allowed(
+        self, files: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure a target that lost a column needs one option, and the summary then names it."""
+        (files / "wide.csv").write_text("id,status,tax_code\n1,open,A\n2,shipped,B\n3,open,A\n")
+
+        refused = self._main(mocker, "wide.csv", "legacy.csv", "--key", "id")
+        refusal = capsys.readouterr()
+        allowed = self._main(
+            mocker, "wide.csv", "legacy.csv", "--key", "id", "--schema-mode", "intersection"
+        )
+        out = capsys.readouterr().out
+
+        assert refused == 3
+        assert "only the source has 'tax_code'" in refusal.err
+        assert "set schema_mode to intersection or allow_removals" in refusal.err
+        assert allowed == 0
+        assert "Status:        PASSED (1 column not compared)\n" in out
+        assert "Compared:      1 (status)\n" in out
+        assert "Source Only:   1 (tax_code)\n" in out
+        assert "Perfect Match" not in out
+
+    def test_the_json_summary_names_what_was_compared_and_what_was_not(
+        self, files: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure a script reads the scope of the verdict without parsing the text report."""
+        (files / "wide.csv").write_text("id,status,tax_code\n1,open,A\n2,shipped,B\n3,open,A\n")
+
+        self._main(
+            mocker, "legacy.csv", "wide.csv", "-k", "id", "--schema-mode", "allow_additions",
+            "--json",
+        )  # fmt: skip
+        printed = json.loads(capsys.readouterr().out)
+
+        assert printed["compared_columns"] == ["status"]
+        assert printed["ignored_columns"] == []
+        assert printed["source_only_columns"] == []
+        assert printed["target_only_columns"] == ["tax_code"]
+        assert (printed["is_perfect_match"], printed["is_complete_match"]) == (True, False)
+
+    def test_it_refuses_a_schema_mode_it_does_not_know(
+        self, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure a mistyped mode exits 2 and lists the four modes."""
+        code = self._main(mocker, "a.csv", "b.csv", "--key", "id", "--schema-mode", "loose")
+
+        err = capsys.readouterr().err
+
+        assert code == 2
+        assert "--schema-mode: invalid choice: 'loose'" in err
+        assert all(mode in err for mode in get_args(SchemaMode))
 
     def test_it_still_reads_the_default_configuration_file(
         self, files: Path, mocker: MockerFixture

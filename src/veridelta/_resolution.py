@@ -10,7 +10,7 @@ this module sits below the other private modules and imports none of them.
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from typing import Final, TypedDict, TypeGuard
+from typing import Final, NamedTuple, TypedDict, TypeGuard
 
 import polars as pl
 
@@ -175,6 +175,44 @@ def alignment_maps(
         elif aligned != column:
             rename_map[column] = aligned
     return rename_map, to_drop
+
+
+class ColumnScope(NamedTuple):
+    """The columns a run leaves out, named as the run sees them once source columns are renamed."""
+
+    ignored: list[str]
+    """Columns an `ignore` rule drops, on either side, source order first."""
+    source_only: list[str]
+    """Columns only the source has, in source order."""
+    target_only: list[str]
+    """Columns only the target has, in target order."""
+
+
+def column_scope(
+    rules: list[DiffRule], source_columns: Sequence[str], target_columns: Sequence[str]
+) -> ColumnScope:
+    """Say which of two sides' columns a run does not compare, and why.
+
+    The columns are read as `drop_and_rename` reads them: after
+    `normalize_column_names`, and before any rule applies.
+    """
+    renames, source_dropped = alignment_maps(rules, source_columns, rename=True)
+    _, target_dropped = alignment_maps(rules, target_columns, rename=False)
+    pairs = rename_pairs(rules)
+    ignored = [pairs.get(column, column) for column in source_columns if column in source_dropped]
+    ignored += [
+        column for column in target_columns if column in target_dropped and column not in ignored
+    ]
+    source = [
+        renames.get(column, column) for column in source_columns if column not in source_dropped
+    ]
+    target = [column for column in target_columns if column not in target_dropped]
+    in_source, in_target = set(source), set(target)
+    return ColumnScope(
+        ignored,
+        [column for column in source if column not in in_target],
+        [column for column in target if column not in in_source],
+    )
 
 
 def normalize_header_names(frame: pl.LazyFrame) -> pl.LazyFrame:
@@ -467,13 +505,88 @@ def missing_keys(
     )
 
 
+def _near_pairs(only_source: Sequence[str], only_target: Sequence[str]) -> list[tuple[str, str]]:
+    """Pair each source-only column with a target-only one that differs only in case or spacing."""
+    folded: dict[str, str] = {}
+    for name in only_target:
+        folded.setdefault(normalize_column_name(name), name)
+    return [
+        (name, folded[normalize_column_name(name)])
+        for name in only_source
+        if normalize_column_name(name) in folded
+    ]
+
+
+def _pairing_hint(only_source: Sequence[str], only_target: Sequence[str], *, in_place: bool) -> str:
+    """Say how to pair one-sided columns that may hold the same data under two names.
+
+    Columns that differ only in case or spacing are named pair by pair. A pair
+    compared where it is stored keeps its stored names, so there the way is a
+    `rename_to` rule, never `normalize_column_names`. With no such pair, a
+    column on each side still earns a word about `rename_to`.
+    """
+    if not (only_source and only_target):
+        return ""
+    pairs = _near_pairs(only_source, only_target)
+    if not pairs:
+        return (
+            " If a source column holds a target column's data under another name, give it "
+            "a rule with rename_to."
+        )
+    listed = ", ".join(f"{source!r} with {target!r}" for source, target in pairs)
+    if in_place:
+        way = (
+            "Pushdown reads names as they are stored, so give each of these source columns "
+            "a rule with rename_to."
+        )
+    else:
+        way = (
+            "Set normalize_column_names: true to compare them, or give each of these "
+            "source columns a rule with rename_to."
+        )
+    return f" These would pair if case and spacing were ignored: {listed}. {way}"
+
+
+def _ways_to_proceed(only_source: Sequence[str], only_target: Sequence[str]) -> str:
+    """Name the settings under which a run with these one-sided columns starts."""
+    modes = ["intersection"]
+    if not only_source:
+        modes.append("allow_additions")
+    if not only_target:
+        modes.append("allow_removals")
+    return (
+        " To leave a column out, give it a rule with ignore: true. To compare only the "
+        f"columns both sides have, set schema_mode to {' or '.join(modes)} in the "
+        "configuration, or pass --schema-mode with two files. Either way the report "
+        "names each column left out."
+    )
+
+
+def one_sided_columns(only_source: Sequence[str], only_target: Sequence[str]) -> str:
+    """Name the columns each side alone has, as `only the source has 'a'; only the target has 'b'`."""
+    parts: list[str] = []
+    if only_source:
+        parts.append(f"only the source has {quoted_list(only_source)}")
+    if only_target:
+        parts.append(f"only the target has {quoted_list(only_target)}")
+    return "; ".join(parts)
+
+
 def check_schema(
     config: DiffConfig,
     source: pl.LazyFrame,
     target: pl.LazyFrame,
     sides: Mapping[str, str] | None,
+    *,
+    in_place: bool = False,
 ) -> None:
-    """Enforce the primary keys and the configured `SchemaMode` on two aligned sides."""
+    """Enforce the primary keys and the configured `SchemaMode` on two aligned sides.
+
+    A refusal names the columns on each side, the ones that would pair if case
+    and spacing were ignored, and the settings under which the run starts.
+    `in_place` says the pair is compared where it is stored, which
+    `normalize_column_names` cannot rename.
+    """
     source_names = source.collect_schema().names()
     target_names = target.collect_schema().names()
     source_cols, target_cols = set(source_names), set(target_names)
@@ -488,27 +601,59 @@ def check_schema(
     only_target = sorted(target_cols - source_cols)
     mode = config.schema_mode
     if mode == "exact" and (only_source or only_target):
-        parts: list[str] = []
-        if only_source:
-            parts.append(f"only the source has {quoted_list(only_source)}")
-        if only_target:
-            parts.append(f"only the target has {quoted_list(only_target)}")
-        message = f"EXACT schema match failed: {'; '.join(parts)}."
+        message = f"EXACT schema match failed: {one_sided_columns(only_source, only_target)}."
     elif mode == "allow_additions" and only_source:
         message = f"Target is missing required source columns: {quoted_list(only_source)}."
     elif mode == "allow_removals" and only_target:
         message = f"Target contains unauthorized additional columns: {quoted_list(only_target)}."
     else:
         return
+    message += _pairing_hint(only_source, only_target, in_place=in_place)
+    message += _ways_to_proceed(only_source, only_target)
+    if sides is not None:
+        message += f" The source is {sides['source']}, and the target is {sides['target']}."
+    raise ConfigError(message)
+
+
+def refuse_nothing_compared(
+    compared: Sequence[object],
+    scope: ColumnScope,
+    sides: Mapping[str, str] | None,
+    *,
+    in_place: bool = False,
+) -> None:
+    """Refuse a run that leaves a one-sided column out and compares nothing besides the keys.
+
+    Two tables that hold their keys alone still compare, and so does a pair
+    whose other columns each have an `ignore` rule: neither leaves a column out
+    that the configuration does not name.
+
+    Raises:
+        ConfigError: If no column is compared and at least one is on one side only.
+    """
+    if compared or not (scope.source_only or scope.target_only):
+        return
+    message = (
+        "No column would be compared: besides the primary keys, the two sides share no "
+        f"column, since {one_sided_columns(scope.source_only, scope.target_only)}."
+    )
+    message += _pairing_hint(scope.source_only, scope.target_only, in_place=in_place)
+    message += (
+        " To compare the primary keys alone, give each of these columns a rule with ignore: true."
+    )
     if sides is not None:
         message += f" The source is {sides['source']}, and the target is {sides['target']}."
     raise ConfigError(message)
 
 
 def validate_probe_schemas(config: DiffConfig, source: pl.LazyFrame, target: pl.LazyFrame) -> None:
-    """Align two column probes and enforce `schema_mode`, as `DiffEngine.validate_schemas` does."""
+    """Align two column probes and enforce `schema_mode`, as `DiffEngine.validate_schemas` does.
+
+    The probes come from a pair compared where it is stored, so a refusal
+    names `rename_to` for columns that differ only in case or spacing.
+    """
     if config.normalize_column_names:
         source = normalize_header_names(source)
         target = normalize_header_names(target)
     source, target = drop_and_rename(config.rules, source, target)
-    check_schema(config, source, target, None)
+    check_schema(config, source, target, None, in_place=True)

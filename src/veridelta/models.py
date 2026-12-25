@@ -182,10 +182,14 @@ SchemaMode = Literal[
 ]
 """How strictly the two datasets' columns must agree.
 
-- `exact`: both sides have the same columns, in any order.
+- `exact`, the default: both sides have the same columns, in any order, once
+  ignored columns are left out.
 - `allow_additions`: the target may add columns, but keeps every source column.
 - `allow_removals`: the target may drop columns, but adds none.
-- `intersection`, the default: compare only the columns on both sides.
+- `intersection`: compare only the columns on both sides.
+
+Whatever the mode, a run that leaves a column out as one-sided compares at
+least one column besides the primary keys, or it stops.
 """
 
 SentinelValue = str | int | float | bool
@@ -577,7 +581,8 @@ class DiffConfig(BaseModel):
         primary_keys (list[str]): Columns that join the datasets. At least one is
             required, and together they must be unique in each dataset.
         schema_mode (SchemaMode): How strictly the two sides' columns must agree.
-            Defaults to `intersection`.
+            Defaults to `exact`, so a column on one side only stops the run
+            unless a rule ignores it.
         strict_types (bool): Whether a column stored as different types on the two
             sides fails every row. Defaults to False, which compares such a column
             anyway: two numeric types compare by value, so an integer `10` and a
@@ -624,8 +629,12 @@ class DiffConfig(BaseModel):
     )
 
     schema_mode: SchemaMode = Field(
-        default="intersection",
-        description="Schema enforcement mode: 'exact', 'allow_additions', 'allow_removals', or 'intersection'.",
+        default="exact",
+        description=(
+            "Which columns the two sides must share: 'exact', 'allow_additions', "
+            "'allow_removals', or 'intersection'. Under 'exact', a column on one side only "
+            "stops the run unless a rule ignores it."
+        ),
     )
     strict_types: bool = Field(
         default=False,
@@ -837,12 +846,26 @@ class DiffSummary(BaseModel):
             match.
         accepted_count (int): Rows of drift a baseline accepted, which the counts
             above leave out. Zero without `--baseline`.
+        compared_columns (list[str]): The columns the run compared, in source
+            order, under their target names. The primary keys pair the rows
+            and are not among them.
+        ignored_columns (list[str]): The columns an `ignore` rule left out, on
+            either side, under their target names.
+        source_only_columns (list[str]): The columns only the source has, which
+            `schema_mode` let the run leave out.
+        target_only_columns (list[str]): The columns only the target has, which
+            `schema_mode` let the run leave out.
         provenance (RunProvenance | None): What the run read and where it ran.
             `veridelta run` fills it, and a run from Python leaves it None.
         total_mismatches (int): Added, removed, and changed rows together.
         mismatch_ratio (float): `total_mismatches` divided by the source row count.
         match_rate_percentage (float): Match rate as a percentage, such as `99.98`.
-        is_perfect_match (bool): Whether nothing mismatched.
+        is_perfect_match (bool): Whether nothing mismatched in what the run
+            compared, once accepted drift is left out.
+        is_complete_match (bool): Whether nothing mismatched, no column was left
+            out or ignored, and no baseline accepted drift.
+        columns_not_compared (int): How many columns the run left out: the
+            ignored ones and those on one side only. Left out of JSON.
         volume_shift (int): Target rows minus source rows.
         report_summary (str): Plain-text report for CI logs.
         report_limit (int): Most columns `report_summary` lists. Left out of JSON.
@@ -862,6 +885,22 @@ class DiffSummary(BaseModel):
     is_match: bool
     threshold: float = Field(default=0.0, ge=0.0, le=1.0)
     accepted_count: int = Field(default=0, ge=0)
+    compared_columns: list[str] = Field(
+        default_factory=list[str],
+        description="The columns compared, in source order, under their target names.",
+    )
+    ignored_columns: list[str] = Field(
+        default_factory=list[str],
+        description="The columns an `ignore` rule left out, on either side.",
+    )
+    source_only_columns: list[str] = Field(
+        default_factory=list[str],
+        description="The columns only the source has, which were not compared.",
+    )
+    target_only_columns: list[str] = Field(
+        default_factory=list[str],
+        description="The columns only the target has, which were not compared.",
+    )
     provenance: RunProvenance | None = None
 
     report_limit: int = Field(default=5, exclude=True)
@@ -894,22 +933,53 @@ class DiffSummary(BaseModel):
 
         The mismatch ratio counts added and removed rows over the source rows,
         so it can pass 1 when most keys miss. The rate then stays at 0 and
-        the counts say how far apart the two sides are.
+        the counts say how far apart the two sides are. A run with any
+        mismatch reads at most `99.99`, so rounding never shows `100.0`
+        beside a row that differs.
 
         Returns:
             float: The percentage, rounded to two decimal places, such as `99.98`.
         """
-        return round(max(0.0, 1.0 - self.mismatch_ratio) * 100.0, 2)
+        rate = round(max(0.0, 1.0 - self.mismatch_ratio) * 100.0, 2)
+        return min(rate, 99.99) if self.total_mismatches else rate
 
     @computed_field
     @property
     def is_perfect_match(self) -> bool:
         """Return whether nothing mismatched under the configured rules.
 
+        It speaks for what the run compared: columns left out and drift a
+        baseline accepted do not count against it. `is_complete_match` does
+        count them.
+
         Returns:
             bool: Whether `total_mismatches` is zero.
         """
         return self.total_mismatches == 0
+
+    @property
+    def columns_not_compared(self) -> int:
+        """Count the columns the run left out: ignored, or on one side only.
+
+        Returns:
+            int: The ignored, source-only, and target-only columns together.
+        """
+        return (
+            len(self.ignored_columns)
+            + len(self.source_only_columns)
+            + len(self.target_only_columns)
+        )
+
+    @computed_field
+    @property
+    def is_complete_match(self) -> bool:
+        """Return whether the two datasets match with nothing set aside.
+
+        Returns:
+            bool: Whether nothing mismatched, every column on either side was
+                compared, and no baseline accepted drift.
+        """
+        return self.is_perfect_match and self.columns_not_compared == 0 and self.accepted_count == 0
 
     @computed_field
     @property
@@ -929,14 +999,14 @@ class DiffSummary(BaseModel):
         Returns:
             str: The report.
         """
-        status_icon = "PASSED" if self.is_match else "FAILED"
-        perfect_tag = " (Perfect Match)" if self.is_perfect_match else ""
-
+        issues = f"{self.total_mismatches:,} {_noun(self.total_mismatches, 'issue', 'issues')}"
         base_report = (
             f"Veridelta Execution Summary\n"
             f"===========================\n"
-            f"Status:        {status_icon}{perfect_tag}\n"
-            f"Match Rate:    {self.match_rate_percentage}%\n"
+            f"Status:        {verdict_words(self)}\n"
+            f"Match Rate:    {self.match_rate_percentage}% "
+            f"({issues} over {self.total_rows_source:,} source "
+            f"{_noun(self.total_rows_source, 'row', 'rows')})\n"
             f"Source Rows:   {self.total_rows_source:,}\n"
             f"Target Rows:   {self.total_rows_target:,}\n"
             f"Volume Shift:  {self.volume_shift:+,} {_noun(self.volume_shift, 'row', 'rows')}\n"
@@ -949,6 +1019,16 @@ class DiffSummary(BaseModel):
         )
         if self.accepted_count:
             base_report += f"Accepted:      {self.accepted_count:,}\n"
+
+        named = self.report_limit > 0
+        base_report += (
+            f"\nColumns:\n"
+            f"---------------------------\n"
+            f"Compared:      {_counted_names(self.compared_columns, named=named)}\n"
+            f"Ignored:       {_counted_names(self.ignored_columns, named=named)}\n"
+            f"Source Only:   {_counted_names(self.source_only_columns, named=named)}\n"
+            f"Target Only:   {_counted_names(self.target_only_columns, named=named)}\n"
+        )
 
         if not self.column_mismatches or self.report_limit == 0:
             return base_report
@@ -967,6 +1047,48 @@ class DiffSummary(BaseModel):
 def _noun(count: int, one: str, many: str) -> str:
     """Pick the singular for a count of one or minus one, and the plural for any other."""
     return one if abs(count) == 1 else many
+
+
+_NAMES_SHOWN: Final = 10
+"""Column names `report_summary` writes after a count, before it says how many more there are."""
+
+
+def _counted_names(names: Sequence[str], *, named: bool) -> str:
+    """Write how many columns a list holds, then its first names, as a terminal can print them."""
+    if not names or not named:
+        return f"{len(names):,}"
+    shown = ", ".join(printable(name) for name in names[:_NAMES_SHOWN])
+    if len(names) > _NAMES_SHOWN:
+        shown += f", and {len(names) - _NAMES_SHOWN:,} more"
+    return f"{len(names):,} ({shown})"
+
+
+def verdict_words(summary: DiffSummary) -> str:
+    """Write the verdict as the text and Markdown summaries head it, with what qualifies it.
+
+    `(Perfect Match)` follows only a complete match. A run where nothing
+    mismatched but drift was accepted, or a column was left out, says so in
+    its place, so the verdict never claims more than the run checked.
+
+    Args:
+        summary (DiffSummary): The run's counts and scope.
+
+    Returns:
+        str: `PASSED` or `FAILED`, then a note in parentheses when nothing mismatched.
+    """
+    verdict = "PASSED" if summary.is_match else "FAILED"
+    if not summary.is_perfect_match:
+        return verdict
+    if summary.is_complete_match:
+        return f"{verdict} (Perfect Match)"
+    notes: list[str] = []
+    if summary.accepted_count:
+        rows = _noun(summary.accepted_count, "row", "rows")
+        notes.append(f"{summary.accepted_count:,} {rows} of drift accepted")
+    left_out = summary.columns_not_compared
+    if left_out:
+        notes.append(f"{left_out:,} {_noun(left_out, 'column', 'columns')} not compared")
+    return f"{verdict} ({', '.join(notes)})"
 
 
 class ColumnRules(BaseModel):

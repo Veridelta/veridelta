@@ -67,6 +67,8 @@ Two files that need no rules need no configuration file either. Name them and th
 veridelta run legacy.csv modern.csv --key id
 ```
 
+The two files must hold the same columns. A column in one file only stops the run, and the error names the column and [the ways to go on](https://veridelta.github.io/veridelta/configuration/#schema-mode).
+
 Rules say what counts as a match, column by column. This file forgives one percent on a total and compares phone numbers on their digits alone:
 
 ```yaml

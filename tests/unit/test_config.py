@@ -990,6 +990,25 @@ class TestFilesConfig:
 
         assert source.path == "${UNSET_VD_VARIABLE}.csv"
 
+    def test_it_holds_the_schema_mode_a_file_would_set(self, tmp_path: Path) -> None:
+        """Ensure `--schema-mode` builds what the file with that one more setting loads."""
+        path = tmp_path / "veridelta.yaml"
+        path.write_text(
+            "primary_keys: [id]\nsource:\n  path: a.csv\ntarget:\n  path: b.csv\n"
+            "schema_mode: allow_removals\n"
+        )
+
+        built = files_config("a.csv", "b.csv", ["id"], schema_mode="allow_removals")
+
+        assert built == load_config(path)
+        assert built[0].schema_mode == "allow_removals"
+
+    def test_two_files_must_hold_the_same_columns_unless_told(self) -> None:
+        """Ensure the form with no configuration file takes the default a file takes."""
+        diff, _, _ = files_config("a.csv", "b.csv", ["id"])
+
+        assert diff.schema_mode == "exact"
+
     def test_it_refuses_no_keys(self) -> None:
         """Ensure an empty key list fails as an empty `primary_keys` in a file does."""
         with pytest.raises(ConfigError, match=r"\[primary_keys\]"):

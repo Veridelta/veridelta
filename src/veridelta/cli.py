@@ -21,7 +21,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 from polars.exceptions import PanicException
 
@@ -37,7 +37,7 @@ from veridelta.engine import (
 )
 from veridelta.exceptions import ConfigError, VerideltaError
 from veridelta.mcp_server import DEFAULT_ROW_CAP, Settings, allowed_host, serve
-from veridelta.models import Baseline
+from veridelta.models import Baseline, SchemaMode
 from veridelta.outputs import OUTPUTS, error_report, output_json_schema, validation_report
 from veridelta.report import DEFAULT_MAX_ROWS, write_html, write_markdown
 from veridelta.telemetry import send_otlp_metrics, write_otlp_metrics
@@ -211,6 +211,8 @@ def _file_arguments_problem(args: argparse.Namespace) -> str | None:
         return "compare two FILE arguments or the configuration file -c names, not both"
     if keys and not files:
         return "--key names the key of two FILE arguments; a configuration file sets primary_keys"
+    if args.schema_mode and not files:
+        return "--schema-mode applies to two FILE arguments; a configuration file sets schema_mode"
     if files and len(files) != 2:
         return f"name two files, the source and then the target, not {len(files)}"
     if files and not keys:
@@ -227,7 +229,7 @@ def _run_configs(
     """
     if args.files:
         source, target = args.files
-        return (None, *files_config(source, target, args.key))
+        return (None, *files_config(source, target, args.key, schema_mode=args.schema_mode))
     path = str(args.config or DEFAULT_CONFIG)
     _progress(f"Loading configuration from {path}...", quiet=quiet)
     return (path, *load_config(path))
@@ -656,6 +658,14 @@ def _add_run_arguments(run_parser: argparse.ArgumentParser) -> None:
         metavar="COLUMN",
         help="A primary key column of the two FILE arguments. Repeat it for a key of "
         "several columns.",
+    )
+    run_parser.add_argument(
+        "--schema-mode",
+        choices=get_args(SchemaMode),
+        metavar="MODE",
+        help="Which columns the two FILE arguments must share: exact (the default), "
+        "allow_additions, allow_removals, or intersection, which compares the columns "
+        "both files have and reports the rest.",
     )
     _add_output_flags(
         run_parser,

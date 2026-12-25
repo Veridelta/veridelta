@@ -37,16 +37,66 @@ result.to_pandas()
 | `column_mismatches` | For each column with at least one mismatch, the number of changed rows where it differs. |
 | `total_mismatches` | Added, removed, and changed rows together. |
 | `mismatch_ratio` | `total_mismatches` over `total_rows_source`. |
-| `match_rate_percentage` | One minus `mismatch_ratio`, as a percentage rounded to two places, and never below 0. |
+| `match_rate_percentage` | One minus `mismatch_ratio`, as a percentage rounded to two places. It is never below 0, and never above `99.99` while any row differs. |
 | `is_match` | Whether `mismatch_ratio` is at most `threshold`. |
 | `threshold` | The configuration's [`threshold`](configuration.md#settings), the largest `mismatch_ratio` that counts as a match. `0.0` without one. |
 | `accepted_count` | Rows of drift a [baseline](cli.md#accepting-drift) accepted, which the counts above leave out. `0` without one. |
-| `is_perfect_match` | Whether nothing differs. |
+| `compared_columns` | The columns the run compared, under the names the target gives them. The primary keys pair the rows and are not listed. |
+| `ignored_columns` | The columns a rule with `ignore: true` left out. |
+| `source_only_columns` | The columns only the source has. No value in them is compared. |
+| `target_only_columns` | The columns only the target has. No value in them is compared. |
+| `is_perfect_match` | Whether no row was added, removed, or changed in what the run compared. Columns left out and drift a baseline accepted do not count against it. |
+| `is_complete_match` | Whether `is_perfect_match` holds, no column was ignored or on one side only, and no baseline accepted drift. |
 | `volume_shift` | `total_rows_target` minus `total_rows_source`. |
-| `report_summary` | A plain-text report of these counts and the most drifting columns. A column name a terminal or a CI runner could act on appears as Python's `repr` writes it, as [Text from the data](cli.md#text-from-the-data) says. |
+| `report_summary` | A plain-text report of these counts, the columns compared and left out, and the most drifting columns. A column name a terminal or a CI runner could act on appears as Python's `repr` writes it, as [Text from the data](cli.md#text-from-the-data) says. |
 | `provenance` | The [run record](#run-record): what the run read and where it ran. `veridelta run` fills it, and a run from Python leaves it `null` unless given one. |
 
 [`schema/run.schema.json`](schema/run.schema.json) is the JSON Schema of this object, and `veridelta schema run` prints it; see [Printing the schema](cli.md#printing-the-schema).
+
+### What a verdict covers
+
+A verdict speaks for the columns the run compared, so every output names them. It also names each column the run left out, with the reason: a rule ignores it, or only one side has it. The four lists use a column's name after the renames, and each keeps the order of its file. A pushdown run fills them too. The text report shows them under `Columns`, with the first ten names of each list:
+
+```text
+Veridelta Execution Summary
+===========================
+Status:        PASSED (2 columns not compared)
+Match Rate:    100.0% (0 issues over 3 source rows)
+Source Rows:   3
+Target Rows:   3
+Volume Shift:  +0 rows
+
+Row-Level Discrepancies:
+---------------------------
+Added:         0
+Removed:       0
+Changed:       0
+Total Issues:  0
+
+Columns:
+---------------------------
+Compared:      2 (status, amount)
+Ignored:       1 (updated_at)
+Source Only:   1 (tax_code)
+Target Only:   0
+```
+
+The words follow the facts:
+
+| Output | Says | When |
+| :--- | :--- | :--- |
+| Text report and Markdown title | `PASSED (Perfect Match)` | `is_complete_match` is true. |
+| Text report and Markdown title | `PASSED (2 columns not compared)`, `PASSED (4 rows of drift accepted)`, or both | Nothing mismatched, and a column was left out or a baseline accepted drift. |
+| Text report and Markdown title | `PASSED` or `FAILED` | Rows differ, within `threshold` or above it. |
+| HTML report and Markdown sentence | `Every row matches.` | `is_complete_match` is true. |
+| HTML report and Markdown sentence | `Every compared value matches. 2 columns were not compared.` | Nothing mismatched, and a column was left out. |
+| HTML report and Markdown sentence | `No row differs outside the 4 rows of drift the baseline accepts.` | Nothing mismatched, and a baseline accepted drift. |
+
+A script that needs "the two datasets are the same" reads `is_complete_match`. `is_perfect_match` is true for each row of the table but the third.
+
+The match rate is one minus `mismatch_ratio`, and the text report prints the two counts behind it, such as `66.67% (1 issue over 3 source rows)`. Rows only in the target count as issues too, so the issues can outnumber the source rows. The rate then reads `0.0`, and the report's sentence says `more than the 3 source rows` in place of a share above 100%. A rate that would round to `100.0` while a row differs reads `99.99`.
+
+With `report_top_columns_limit: 0`, the text report and the Markdown summary keep each count and name no column.
 
 ### Run record
 
@@ -101,7 +151,7 @@ A run with `pushdown_sample_rows` set also carries `changed_sample`: up to that 
 ![The top of an HTML report from a comparison of 120 orders: a FAILED banner that says 15 rows differ, 12.5% of the 120 source rows, above the threshold of 0%, and 2 columns drift, with a meter under it; a bar of the rows, 108 matched, 10 changed, 2 removed, and 3 added; a columns table where status, compared exactly, mismatches in 6 rows, 60% of the changed rows, with 6 changed to cancelled, and amount, under an absolute tolerance of 0.01, mismatches in 4, 40%, with 4 that rose by 1.00; and tabs for the changed, added, and removed rows, open on the changed rows.](assets/report-light.png#only-light)
 ![The top of an HTML report from a comparison of 120 orders: a FAILED banner that says 15 rows differ, 12.5% of the 120 source rows, above the threshold of 0%, and 2 columns drift, with a meter under it; a bar of the rows, 108 matched, 10 changed, 2 removed, and 3 added; a columns table where status, compared exactly, mismatches in 6 rows, 60% of the changed rows, with 6 changed to cancelled, and amount, under an absolute tolerance of 0.01, mismatches in 4, 40%, with 4 that rose by 1.00; and tabs for the changed, added, and removed rows, open on the changed rows.](assets/report-dark.png#only-dark)
 
-`write_html` writes the standalone report that `veridelta run` writes with `--html`. It embeds its own styles and script, so it opens offline. It opens on the verdict in words, with a sentence that says how many rows differ, their share of the source rows, and the `threshold` that share was held to, and a meter that draws the two. The title line names when the report was generated and, for a run with a [run record](#run-record), the version, the configuration file, and the commit. The whole record sits at the foot of the page. The rows section draws every key on either side as one bar: the rows that matched, changed, were removed, were accepted by a baseline, and were added, each with a count that links to its rows. The columns table lists each column that drifts or runs under a rule: what it was compared with, such as `exactly`, `absolute tolerance 0.01`, or `value map of 3 entries`, how many changed rows it differs in and their share, and its most common change. With `count_forgiven_values`, it also shows how many values each column's rules forgave. Columns compared exactly that match in every row are counted in one line. The changed, added, and removed rows sit behind tabs, and the rows a [baseline](cli.md#accepting-drift) accepted behind a fourth, by kind, key, and column. Without JavaScript, the sections follow one another. The report follows the system's light or dark theme, and a control in its title line picks one, which the browser remembers.
+`write_html` writes the standalone report that `veridelta run` writes with `--html`. It embeds its own styles and script, so it opens offline. It opens on the verdict in words, with a sentence that says how many rows differ, their share of the source rows, and the `threshold` that share was held to, and a meter that draws the two. The title line names when the report was generated and, for a run with a [run record](#run-record), the version, the configuration file, and the commit. The whole record sits at the foot of the page. The rows section draws every key on either side as one bar: the rows that matched, changed, were removed, were accepted by a baseline, and were added, each with a count that links to its rows. The columns table lists each column that drifts or runs under a rule: what it was compared with, such as `exactly`, `absolute tolerance 0.01`, or `value map of 3 entries`, how many changed rows it differs in and their share, and its most common change. With `count_forgiven_values`, it also shows how many values each column's rules forgave. Columns compared exactly that match in every row are counted in one line. Under the table, "What the verdict covers" names every compared column and every column left out, under the reason it was left out, and writes `none` for a reason with no column. The changed, added, and removed rows sit behind tabs, and the rows a [baseline](cli.md#accepting-drift) accepted behind a fourth, by kind, key, and column. Without JavaScript, the sections follow one another. The report follows the system's light or dark theme, and a control in its title line picks one, which the browser remembers.
 
 The changed rows open on their patterns: changes that two or more mismatched values share, such as six statuses that changed to `cancelled`, or four amounts that each rose by `1.00`. With JavaScript, each is a chip that filters the list to it, and without, a sentence that names its first keys. Patterns come from the values the report lists, so a capped list says so. Under them, the mismatched values follow, one row per value that differs: the primary keys, the column, the source and target values as compared after the rules, and the difference. A difference is target minus source for numbers, as decimals of the values shown, and for dates and times. Filters by column and by text in the key narrow the list, and a filtered view's address carries them in its fragment, such as `report.html#column=amount`, so a link opens the same view. `--html-max-rows` caps the values listed, and the report says when it stops short. The changed rows side by side sit in a disclosure under the list, which opens without JavaScript: one row per changed row, both values in each cell that differs, and the columns that differ named last. A value a rule made match, such as `10.0` and `10.004` within a tolerance, shows both values with no mismatch sign. A pushdown run lists the values of its sample, and without one, its keys. Every row it shows is in the page itself, and the script splits long tables into pages of 25 rows. `max_rows` caps every table, as `--html-max-rows` does:
 
@@ -114,7 +164,7 @@ write_markdown(result, "reports/summary.md")
 
 ## Markdown summary
 
-`write_markdown` writes the short summary that CI posts to a job summary or a pull request, and `render_markdown` returns it as text. It holds the verdict, the report's sentence on how many rows differ against the `threshold`, a table of counts, a line naming the [run record](#run-record)'s hashes, commit, and CI run, and the drifting columns, up to `report_top_columns_limit`. Column names are written as code, so a name from the data cannot break the table or the page it lands on. A control character in a name, such as an escape sequence, is written as its escape, such as `\x1b`, since a CI job can print the summary to its log, where a terminal would act on it.
+`write_markdown` writes the short summary that CI posts to a job summary or a pull request, and `render_markdown` returns it as text. It holds the verdict, the report's sentence on how many rows differ against the `threshold`, a table of counts, a line naming the [run record](#run-record)'s hashes, commit, and CI run, the columns [compared and left out](#what-a-verdict-covers), and the drifting columns, up to `report_top_columns_limit`. Each list of columns names its first 20 and counts the rest. Column names are written as code, so a name from the data cannot break the table or the page it lands on. A control character in a name, such as an escape sequence, is written as its escape, such as `\x1b`, since a CI job can print the summary to its log, where a terminal would act on it.
 
 The summary ends with the same counts as JSON, inside an HTML comment that GitHub and GitLab hide from readers. Its first line names the [run schema](schema/run.schema.json) the JSON follows:
 
@@ -124,7 +174,7 @@ The summary ends with the same counts as JSON, inside an HTML comment that GitHu
 -->
 ```
 
-The JSON is what `veridelta run --json` prints, except that `column_mismatches` holds only the columns the drift table lists, and is left out when `report_top_columns_limit` is `0`. A column name's `<`, `>`, and `&` are written as the JSON escapes `\u003c`, `\u003e`, and `\u0026`, so a name cannot close the comment, and a JSON parser reads them back as the same name. A script, or an agent that reads a pull request comment through the API, parses the line after the marker:
+The JSON is what `veridelta run --json` prints, with three exceptions. `column_mismatches` holds only the columns the drift table lists. It and the four lists of column names are left out when `report_top_columns_limit` is `0`. The four lists are also left out when they would take more than 20,000 bytes, so a wide table cannot push a comment past GitHub's limit. A column name's `<`, `>`, and `&` are written as the JSON escapes `\u003c`, `\u003e`, and `\u0026`, so a name cannot close the comment, and a JSON parser reads them back as the same name. A script, or an agent that reads a pull request comment through the API, parses the line after the marker:
 
 ```python
 import json

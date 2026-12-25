@@ -244,8 +244,8 @@ class TestHTMLReport:
         assert '<p class="verdict fail" id="verdict">FAILED</p>' in banner
         assert '<span class="glyph" aria-hidden="true">&#10005;</span>' in banner
         assert (
-            '<p class="headline">3 rows differ, 150% of the 2 source rows, above the threshold '
-            "of 0%. 1 column drifts.</p>"
+            '<p class="headline">3 rows differ, more than the 2 source rows, since rows only '
+            "in the target count too, above the threshold of 0%. 1 column drifts.</p>"
         ) in banner
 
     @pytest.mark.parametrize(
@@ -286,6 +286,18 @@ class TestHTMLReport:
                 "2 columns drift. 1 more row was accepted by the baseline.",
                 id="one-accepted",
             ),
+            pytest.param(
+                {"ignored_columns": ["updated_at"], "target_only_columns": ["loaded_at"]},
+                "10 rows differ, 1% of the 1,000 source rows, above the threshold of 0%. "
+                "2 columns drift. 2 columns were not compared.",
+                id="columns-left-out",
+            ),
+            pytest.param(
+                {"total_rows_source": 1, "total_rows_target": 9},
+                "10 rows differ, more than the 1 source row, since rows only in the target "
+                "count too, above the threshold of 0%. 2 columns drift.",
+                id="more-than-the-source",
+            ),
         ],
     )
     def test_its_headline_says_how_much_differs(
@@ -295,6 +307,47 @@ class TestHTMLReport:
         document = render_html(_with_summary(_summary(**overrides)))
 
         assert f'<p class="headline">{headline}</p>' in document
+
+    @pytest.mark.parametrize(
+        ("scope", "headline"),
+        [
+            pytest.param(
+                {"accepted_count": 4},
+                "No row differs outside the 4 rows of drift the baseline accepts.",
+                id="accepted",
+            ),
+            pytest.param(
+                {"accepted_count": 1, "source_only_columns": ["legacy"]},
+                "No row differs outside the 1 row of drift the baseline accepts. "
+                "1 column was not compared.",
+                id="accepted-and-left-out",
+            ),
+            pytest.param(
+                {"ignored_columns": ["email"], "source_only_columns": ["internal_note"]},
+                "Every compared value matches. 2 columns were not compared.",
+                id="left-out",
+            ),
+        ],
+    )
+    def test_every_row_matches_is_said_only_of_a_complete_match(
+        self, scope: dict[str, object], headline: str
+    ) -> None:
+        """Ensure a run that set drift or columns aside says so where it would claim a match.
+
+        The headline is what a reviewer pastes into a checklist, so it claims
+        no more than the run checked, in the report and in the Markdown summary.
+        """
+        clean = {"added_count": 0, "removed_count": 0, "changed_count": 0, "column_mismatches": {}}
+        result = _with_summary(_summary(**clean, is_match=True, **scope))
+
+        page = render_html(result)
+        summary = render_markdown(result)
+
+        assert f'<p class="headline">{headline}</p>' in page
+        assert "Every row matches" not in page
+        assert f"\n\n{headline}\n\n" in summary
+        assert "Perfect Match" not in summary
+        assert "Every row matches" not in summary
 
     def test_it_marks_a_pass_with_a_check(self) -> None:
         """Ensure a passing run shows its own glyph, beside the word."""
@@ -668,7 +721,8 @@ class TestHTMLReport:
         assert f"commit <code>{_COMMIT_SHA[:7]}</code>" in header
         assert _COMMIT_SHA not in header
         assert '<a href="#run-record">Run record</a>' in header
-        record = page[page.index('id="run-record"') : page.index("</dl>")]
+        record = page[page.index('id="run-record"') :]
+        record = record[: record.index("</dl>")]
         assert page.index('class="kinds"') < page.index('id="run-record"')
         assert "veridelta.yaml" in record
         assert _CONFIG_SHA256 in record
@@ -864,7 +918,7 @@ class TestMarkdownSummary:
 
         assert "| `col_7` | 7 |" in document
         assert "| `col_5` | 5 |" in document
-        assert "col_4" not in document
+        assert "| `col_4` |" not in document
         assert "Showing the top 3 of 7 columns with drift." in document
 
     def test_it_leaves_out_the_drift_section_when_the_limit_is_zero(self) -> None:
@@ -1680,6 +1734,192 @@ def _with_baseline(baseline: Baseline) -> DiffResult:
     )
 
 
+def _scoped() -> DiffResult:
+    """Run the sign-off reproduction: a dropped column, an ignored one, and one compared."""
+    src = pl.DataFrame(
+        {"id": [1, 2], "amount": [5, 6], "email": ["a@x", "b@x"], "internal_note": ["n", "m"]}
+    )
+    tgt = pl.DataFrame(
+        {"id": [1, 2], "amount": [5, 6], "email": ["c@y", "d@y"], "loaded_at": ["t", "u"]}
+    )
+    config = DiffConfig(
+        primary_keys=["id"],
+        schema_mode="intersection",
+        rules=[DiffRule(column_names=["email"], ignore=True)],
+    )
+    return DiffEngine(config, src.lazy(), tgt.lazy()).run()
+
+
+class TestScope:
+    """Validate that each output says what the verdict covers, and claims no more."""
+
+    def test_the_report_names_each_column_left_out_with_its_reason(self) -> None:
+        """Ensure a reviewer reads, from the report alone, which columns no value was compared in."""
+        page = render_html(_scoped())
+
+        scope = page[page.index("<h3 id='scope'>") :]
+        scope = scope[: scope.index("</dl>")]
+        assert "<h3 id='scope'>What the verdict covers</h3>" in scope
+        assert "<dt>Compared</dt><dd><code>amount</code></dd>" in scope
+        assert "<dt>Not compared: ignored by a rule</dt><dd><code>email</code></dd>" in scope
+        assert (
+            "<dt>Not compared: only in the source</dt><dd><code>internal_note</code></dd>" in scope
+        )
+        assert "<dt>Not compared: only in the target</dt><dd><code>loaded_at</code></dd>" in scope
+        assert "<p class='hint'>1 column compared, 0 drift, 3 not compared.</p>" in page
+        assert (
+            '<p class="headline">Every compared value matches. 3 columns were not compared.</p>'
+            in page
+        )
+
+    def test_the_scope_follows_the_columns_heading_it_belongs_to(self) -> None:
+        """Ensure the headings stay in order: the scope is a third-level heading under Columns."""
+        page = render_html(_scoped())
+
+        assert page.index("<h2 id='columns'>") < page.index("<h3 id='scope'>")
+        assert page.index("<h3 id='scope'>") < page.index('class="kinds"')
+
+    def test_the_report_says_when_nothing_was_left_out(self) -> None:
+        """Ensure an empty group reads `none`, so a reader need not infer it from a missing line."""
+        page = render_html(_result())
+
+        assert "<dt>Compared</dt><dd><code>val</code></dd>" in page
+        assert "<dt>Not compared: ignored by a rule</dt><dd>none</dd>" in page
+        assert "<dt>Not compared: only in the source</dt><dd>none</dd>" in page
+        assert "<dt>Not compared: only in the target</dt><dd>none</dd>" in page
+        assert "<p class='hint'>1 column compared, 1 drifts.</p>" in page
+
+    def test_the_report_says_when_only_keys_were_compared(self) -> None:
+        """Ensure a comparison of keys alone does not read as a comparison of values."""
+        frame = pl.DataFrame({"id": [1, 2]})
+        result = DiffEngine(DiffConfig(primary_keys=["id"]), frame.lazy(), frame.lazy()).run()
+
+        page = render_html(result)
+
+        assert "<dt>Compared</dt><dd>no column besides the primary keys</dd>" in page
+
+    def test_the_report_escapes_a_column_name_in_the_scope(self) -> None:
+        """Ensure a header left out of the comparison still cannot inject markup."""
+        summary = _summary(source_only_columns=["<img src=x onerror=alert(1)>"])
+
+        page = render_html(_with_summary(summary))
+
+        assert "<img src=x" not in page
+        assert "<code>&lt;img src=x onerror=alert(1)&gt;</code>" in page
+
+    def test_the_report_keeps_rule_bodies_out_of_the_scope(self) -> None:
+        """Ensure naming the ignored columns shows no value map entry, pattern, or sentinel."""
+        src = pl.DataFrame({"id": [1], "status": ["closed"], "email": ["a@x"]})
+        tgt = pl.DataFrame({"id": [1], "status": ["cancelled"], "email": ["b@y"]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[
+                DiffRule(column_names=["email"], ignore=True),
+                DiffRule(
+                    column_names=["status"],
+                    value_map={"closed": "cancelled"},
+                    regex_replace={"SECRET-PATTERN": "x"},
+                    null_values=["SENTINEL-9"],
+                ),
+            ],
+        )
+        result = DiffEngine(config, src.lazy(), tgt.lazy()).run()
+
+        outputs = render_html(result) + render_markdown(result) + result.summary.report_summary
+
+        assert "email" in outputs
+        for body in ("closed", "SECRET-PATTERN", "SENTINEL-9"):
+            assert body not in outputs
+
+    def test_the_markdown_summary_lists_the_scope_under_the_counts(self) -> None:
+        """Ensure the pull request comment names what was compared and what was not, and why."""
+        document = render_markdown(_scoped())
+
+        assert document.startswith(
+            "### Veridelta: PASSED (3 columns not compared)\n"
+            "\n"
+            "Every compared value matches. 3 columns were not compared.\n"
+        )
+        assert (
+            "\n#### Columns\n"
+            "\n"
+            "- Compared: 1 column: `amount`\n"
+            "- Not compared, ignored by a rule: 1 column: `email`\n"
+            "- Not compared, only in the source: 1 column: `internal_note`\n"
+            "- Not compared, only in the target: 1 column: `loaded_at`\n"
+        ) in document
+
+    def test_the_markdown_json_carries_the_scope(self) -> None:
+        """Ensure a script reads the scope from the comment, and tells the cases apart by a field."""
+        printed = _comment_json(render_markdown(_scoped()))
+
+        assert printed["compared_columns"] == ["amount"]
+        assert printed["ignored_columns"] == ["email"]
+        assert printed["source_only_columns"] == ["internal_note"]
+        assert printed["target_only_columns"] == ["loaded_at"]
+        assert printed["is_perfect_match"] is True
+        assert printed["is_complete_match"] is False
+        jsonschema.Draft202012Validator(output_json_schema("run")).validate(printed)
+
+    def test_the_markdown_summary_counts_the_scope_when_the_limit_hides_names(self) -> None:
+        """Ensure `report_top_columns_limit: 0` keeps every column name out, and the counts in."""
+        result = _scoped()
+        hidden = replace(result, summary=result.summary.model_copy(update={"report_limit": 0}))
+
+        document = render_markdown(hidden)
+
+        assert (
+            "- Compared: 1 column\n"
+            "- Not compared, ignored by a rule: 1 column\n"
+            "- Not compared, only in the source: 1 column\n"
+            "- Not compared, only in the target: 1 column\n"
+        ) in document
+        for name in ("amount", "email", "internal_note", "loaded_at"):
+            assert name not in document
+        printed = _comment_json(document)
+        assert "compared_columns" not in printed
+        assert "source_only_columns" not in printed
+        jsonschema.Draft202012Validator(output_json_schema("run")).validate(printed)
+
+    def test_the_markdown_summary_names_twenty_columns_and_counts_the_rest(self) -> None:
+        """Ensure a wide table's scope stays short where a reader sees it, and whole in the JSON."""
+        columns = [f"c{number}" for number in range(25)]
+        frame = pl.DataFrame({"id": [1], **{column: [0] for column in columns}})
+        result = DiffEngine(DiffConfig(primary_keys=["id"]), frame.lazy(), frame.lazy()).run()
+
+        document = render_markdown(result)
+
+        assert "- Compared: 25 columns: `c0`, `c1`, " in document
+        assert "`c19`, and 5 more\n" in document
+        assert "`c20`" not in _visible(document)
+        assert "- Not compared, ignored by a rule: none\n" in document
+        assert _comment_json(document)["compared_columns"] == columns
+
+    def test_the_markdown_json_leaves_out_lists_too_long_for_a_comment(self) -> None:
+        """Ensure thousands of column names cannot push the summary past GitHub's comment limit."""
+        columns = [f"a_long_column_name_{number:05d}" for number in range(3_000)]
+        summary = _summary(compared_columns=columns, column_mismatches={columns[0]: 1})
+        result = replace(_with_summary(summary), compared_columns=tuple(columns))
+
+        document = render_markdown(result)
+
+        printed = _comment_json(document)
+        assert len(document.encode()) <= 60_000
+        assert "compared_columns" not in printed
+        assert "ignored_columns" not in printed
+        assert printed["column_mismatches"] == {columns[0]: 1}
+        assert "- Compared: 3,000 columns: `a_long_column_name_00000`" in document
+        jsonschema.Draft202012Validator(output_json_schema("run")).validate(printed)
+
+    def test_a_scope_column_cannot_break_the_markdown(self) -> None:
+        """Ensure a name left out of the comparison is written as code, like a drifting one."""
+        summary = _summary(target_only_columns=["a|b`c\n<!-- x -->"])
+
+        document = render_markdown(_with_summary(summary))
+
+        assert "- Not compared, only in the target: 1 column: ``a\\|b`c <!-- x -->``\n" in document
+
+
 class TestLedger:
     """Validate the row ledger: one bar of every key on either side, and a legend of counts."""
 
@@ -1947,7 +2187,7 @@ class TestMarkdownVerdict:
         assert (
             "10 rows differ, 1% of the 1,000 source rows, above the threshold of 0%.\n" in document
         )
-        assert "column" not in _visible(document).lower().replace("| column |", "")
+        assert "drift" not in _visible(document).lower()
 
     def test_it_says_every_row_matches(self) -> None:
         """Ensure a clean run reads as one sentence."""

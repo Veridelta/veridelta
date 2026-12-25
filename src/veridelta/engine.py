@@ -57,9 +57,11 @@ from veridelta._reading import (
 from veridelta._resolution import (
     CAST_TARGETS,
     UNCASTABLE,
+    ColumnScope,
     EffectiveRule,
     cast_expr,
     check_schema,
+    column_scope,
     drop_and_rename,
     duplicate_keys_error,
     fold_rule_defaults,
@@ -68,6 +70,7 @@ from veridelta._resolution import (
     mixed_key_types_error,
     normalize_header_names,
     polars_datetime_format,
+    refuse_nothing_compared,
     reject_unzoned_timezone,
     rewrites_values,
     rules_applied,
@@ -253,6 +256,8 @@ class DiffEngine:
         # For each side with a `cast_to`, a query that counts the values each cast
         # cannot convert. It runs only once a collect fails.
         self._cast_checks: dict[str, pl.LazyFrame] = {}
+        # The columns alignment leaves out, which the summary names.
+        self._scope = ColumnScope([], [], [])
 
     @classmethod
     def _on_sources(cls, diff: DiffConfig, source: SourceRef, target: SourceRef) -> "DiffEngine":
@@ -1079,6 +1084,11 @@ class DiffEngine:
         if self.config.normalize_column_names:
             self.source = normalize_header_names(self.source)
             self.target = normalize_header_names(self.target)
+        self._scope = column_scope(
+            self.config.rules,
+            self.source.collect_schema().names(),
+            self.target.collect_schema().names(),
+        )
         self.source, self.target = drop_and_rename(self.config.rules, self.source, self.target)
 
     def _validate_schema(self) -> None:
@@ -1163,7 +1173,9 @@ class DiffEngine:
         self._validate_schema()
         self._counted_columns = self._keep_original_values()
         self._normalize_sides()
-        return self._match_expressions()
+        compared, expressions = self._match_expressions()
+        refuse_nothing_compared(compared, self._scope, self._sides)
+        return compared, expressions
 
     def _keep_original_values(self) -> list[str]:
         """Hash each original value a rule rewrites, when counts are asked for.
@@ -1308,6 +1320,8 @@ class DiffEngine:
                 column_mismatches,
                 artifacts_written,
                 accepted_count,
+                compared_columns=compared_columns,
+                scope=self._scope,
             ),
             added=added_df,
             removed=removed_df,

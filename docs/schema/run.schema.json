@@ -161,6 +161,38 @@
       "title": "Accepted Count",
       "type": "integer"
     },
+    "compared_columns": {
+      "description": "The columns compared, in source order, under their target names.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Compared Columns",
+      "type": "array"
+    },
+    "ignored_columns": {
+      "description": "The columns an `ignore` rule left out, on either side.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Ignored Columns",
+      "type": "array"
+    },
+    "source_only_columns": {
+      "description": "The columns only the source has, which were not compared.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Source Only Columns",
+      "type": "array"
+    },
+    "target_only_columns": {
+      "description": "The columns only the target has, which were not compared.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Target Only Columns",
+      "type": "array"
+    },
     "provenance": {
       "anyOf": [
         {
@@ -185,15 +217,21 @@
       "type": "number"
     },
     "match_rate_percentage": {
-      "description": "Express the match rate as a percentage, never below zero.\n\nThe mismatch ratio counts added and removed rows over the source rows,\nso it can pass 1 when most keys miss. The rate then stays at 0 and\nthe counts say how far apart the two sides are.\n\nReturns:\n    float: The percentage, rounded to two decimal places, such as `99.98`.",
+      "description": "Express the match rate as a percentage, never below zero.\n\nThe mismatch ratio counts added and removed rows over the source rows,\nso it can pass 1 when most keys miss. The rate then stays at 0 and\nthe counts say how far apart the two sides are. A run with any\nmismatch reads at most `99.99`, so rounding never shows `100.0`\nbeside a row that differs.\n\nReturns:\n    float: The percentage, rounded to two decimal places, such as `99.98`.",
       "readOnly": true,
       "title": "Match Rate Percentage",
       "type": "number"
     },
     "is_perfect_match": {
-      "description": "Return whether nothing mismatched under the configured rules.\n\nReturns:\n    bool: Whether `total_mismatches` is zero.",
+      "description": "Return whether nothing mismatched under the configured rules.\n\nIt speaks for what the run compared: columns left out and drift a\nbaseline accepted do not count against it. `is_complete_match` does\ncount them.\n\nReturns:\n    bool: Whether `total_mismatches` is zero.",
       "readOnly": true,
       "title": "Is Perfect Match",
+      "type": "boolean"
+    },
+    "is_complete_match": {
+      "description": "Return whether the two datasets match with nothing set aside.\n\nReturns:\n    bool: Whether nothing mismatched, every column on either side was\n        compared, and no baseline accepted drift.",
+      "readOnly": true,
+      "title": "Is Complete Match",
       "type": "boolean"
     },
     "volume_shift": {
@@ -220,6 +258,7 @@
     "mismatch_ratio",
     "match_rate_percentage",
     "is_perfect_match",
+    "is_complete_match",
     "volume_shift",
     "report_summary"
   ],

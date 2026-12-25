@@ -35,9 +35,9 @@ The duplicate key check costs one grouped scan of each table over its normalized
 
 ## Columns
 
-The column probes check `schema_mode` and the primary keys before any comparison runs, and raise `ConfigError` on a violation. Rules that select columns by `pattern` match against the probed names before any SQL is compiled.
+The column probes check [`schema_mode`](configuration.md#schema-mode) and the primary keys before any comparison runs, and raise `ConfigError` on a violation. The default mode, `exact`, stops a run when a column is on one table only. A looser mode stops it when the two tables share no column besides the primary keys. Rules that select columns by `pattern` match against the probed names before any SQL is compiled. The summary names the columns compared and the ones left out, as [a local run's does](results.md#what-a-verdict-covers).
 
-Probed names are compared exactly as the compiler quotes them, with no case folding. Write names in the case the warehouse stores them; Snowflake stores unquoted names in uppercase. `normalize_column_names` cannot change that: pushdown raises `ConfigError` if the setting would rename a stored column.
+Probed names are compared exactly as the compiler quotes them, with no case folding. Write names in the case the warehouse stores them; Snowflake stores unquoted names in uppercase. `normalize_column_names` cannot change that: pushdown raises `ConfigError` if the setting would rename a stored column. For two columns that differ only in case, the schema error names the pair, and a rule with `rename_to` on the source column compares them.
 
 ## Rules in SQL
 

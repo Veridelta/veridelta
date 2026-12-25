@@ -721,11 +721,16 @@ class RunReport(TypedDict):
     is_match: bool
     threshold: float
     accepted_count: int
+    compared_columns: list[str]
+    ignored_columns: list[str]
+    source_only_columns: list[str]
+    target_only_columns: list[str]
     provenance: None
     total_mismatches: int
     mismatch_ratio: float
     match_rate_percentage: float
     is_perfect_match: bool
+    is_complete_match: bool
     volume_shift: int
     report_summary: str
     artifacts_written: bool

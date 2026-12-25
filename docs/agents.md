@@ -29,7 +29,7 @@ An AI agent, such as a coding assistant, runs Veridelta through its command line
 
     Read `type` before acting on `message`. A `ConfigError` means the configuration file needs a fix, and [Exit codes](cli.md#exit-codes) says what the other types mean. Any type that is not a Veridelta error, such as one from a driver, is worth reporting to the user as a possible bug.
 
-4. Report counts and column names, which is all the summary holds. Leave row values out of a reply unless the user asks for them.
+4. Report counts and column names, which is all the summary holds. Say which columns the run did not compare: `ignored_columns`, `source_only_columns`, and `target_only_columns` name them, and `is_complete_match` is true only when a match left none out. Leave row values out of a reply unless the user asks for them.
 
 5. When two columns hold the same values in different encodings, such as `Y` and `true`, propose a `value_map` from the data:
 
@@ -292,7 +292,7 @@ A pair compared in place, such as two warehouse tables, brings back counts and p
 
 `veridelta schema run` prints the JSON Schema of what `veridelta run --json` prints. `veridelta schema validate`, `crosswalk`, `suggest`, `baseline`, and `error` print the others. The docs site serves the same files; see [Printing the schema](cli.md#printing-the-schema). A script or an agent can check what it parses against them.
 
-On a pull request, the comment the [GitHub Action](ci.md#github-actions) keeps ends with the run's summary as JSON, in an HTML comment that readers never see. It holds counts and the column names the comment shows, never a value, and [Markdown summary](results.md#markdown-summary) shows how to parse it.
+On a pull request, the comment the [GitHub Action](ci.md#github-actions) keeps ends with the run's summary as JSON, in an HTML comment that readers never see. It holds counts and column names, never a value, and [Markdown summary](results.md#markdown-summary) shows how to parse it and which names it leaves out.
 
 ## Fixing drift in a loop
 
@@ -300,7 +300,7 @@ An agent that changes a pipeline can check its own work against the data the pip
 
 1. Change the pipeline. Push the change to the pull request, or run the pipeline locally.
 2. Let the comparison run: the [GitHub Action](ci.md#github-actions) on the pull request, or `veridelta run --json` locally.
-3. Read the result and its exit code. On the pull request, parse the JSON at the end of the Action's comment, as [Markdown summary](results.md#markdown-summary) shows. Locally, read what `run --json` prints. Both hold `added_count`, `removed_count`, and `changed_count`. `column_mismatches` holds every drifting column in `run --json`, and in the comment the ones its table lists.
+3. Read the result and its exit code. On the pull request, parse the JSON at the end of the Action's comment, as [Markdown summary](results.md#markdown-summary) shows. Locally, read what `run --json` prints. Both hold `added_count`, `removed_count`, and `changed_count`. `column_mismatches` holds every drifting column in `run --json`, and in the comment the ones its table lists. Both name [the columns compared and the ones left out](results.md#what-a-verdict-covers), which a fix must not grow.
 4. Find the cause in the change, not in the data. The columns that drift, and how many rows each one changes, point to the code that writes them. With the MCP server started with `--allow-row-values`, `read_discrepancies` returns the rows that differ.
 5. Fix the change, and go back to step 1.
 

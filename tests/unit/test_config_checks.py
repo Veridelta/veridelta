@@ -575,10 +575,39 @@ class TestLiveSchemaChecks:
         drifted = pl.DataFrame({"id": [1], "amount": [10], "name": ["a"], "extra": [1]})
         source, target = _parquet_pair(tmp_path, drifted)
 
-        [(severity, message)] = _check(source, target, schemas=True, schema_mode="exact")
+        [(severity, message)] = _check(source, target, schemas=True)
 
         assert severity == "error"
-        assert "EXACT schema match failed" in message
+        assert message.startswith(
+            "EXACT schema match failed: only the target has 'extra'. To leave a column out, "
+            "give it a rule with ignore: true. To compare only the columns both sides have, set "
+            "schema_mode to intersection or allow_additions in the configuration"
+        )
+
+    def test_it_names_columns_that_differ_only_in_case(self, tmp_path: Path) -> None:
+        """Ensure the check says which headers would pair, and the setting that pairs them."""
+        drifted = pl.DataFrame({"id": [1], "Amount": [10], "name": ["a"]})
+        source, target = _parquet_pair(tmp_path, drifted)
+
+        [(severity, message)] = _check(source, target, schemas=True)
+
+        assert severity == "error"
+        assert (
+            "These would pair if case and spacing were ignored: 'amount' with 'Amount'. "
+            "Set normalize_column_names: true to compare them"
+        ) in message
+
+    def test_it_reports_a_run_that_would_compare_nothing(self, tmp_path: Path) -> None:
+        """Ensure a looser mode cannot pass the check on two sides that share only their key."""
+        source, target = _parquet_pair(tmp_path, pl.DataFrame({"id": [1], "total": [10]}))
+
+        [(severity, message)] = _check(source, target, schemas=True, schema_mode="intersection")
+
+        assert severity == "error"
+        assert message.startswith(
+            "No column would be compared: besides the primary keys, the two sides share no "
+            "column, since only the source has 'amount' and 'name'; only the target has 'total'."
+        )
 
     def test_it_names_what_a_side_read_when_a_key_is_missing(self, tmp_path: Path) -> None:
         """Ensure the schema check names a file and its format, as a run does."""

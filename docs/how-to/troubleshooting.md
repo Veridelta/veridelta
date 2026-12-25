@@ -88,6 +88,28 @@ If the side without a zone holds local time, export it with its zone. Where it i
 
 [Databases](../sources.md#databases) lists how each declared type arrives.
 
+## A column is on one side only
+
+```text
+EXACT schema match failed: only the source has 'Amount' and 'tax_code'; only the target has 'amount'. These would pair if case and spacing were ignored: 'Amount' with 'amount'. Set normalize_column_names: true to compare them, or give each of these source columns a rule with rename_to. To leave a column out, give it a rule with ignore: true. To compare only the columns both sides have, set schema_mode to intersection in the configuration, or pass --schema-mode with two files. Either way the report names each column left out.
+```
+
+The default [`schema_mode`](../configuration.md#schema-mode), `exact`, stops a run when a column is on one side only, since no value in such a column can be compared. Decide for each column the error names:
+
+- **The same data under two names.** For names that differ only in case or spacing, set `normalize_column_names: true`. For any other pair, give the source column a rule with `rename_to`.
+- **A column the comparison does not need**, such as a load timestamp. Give it a rule with `ignore: true`.
+- **A column the migration adds or drops on purpose.** Set `schema_mode` to `allow_additions`, `allow_removals`, or `intersection`. With two files and `--key`, pass `--schema-mode`.
+
+The summary and every report then name each column left out, under [What a verdict covers](../results.md#what-a-verdict-covers).
+
+## No column would be compared
+
+```text
+No column would be compared: besides the primary keys, the two sides share no column, since only the source has 'AMOUNT' and 'NAME'; only the target has 'amount' and 'name'.
+```
+
+A looser `schema_mode` leaves out each column on one side only. Here that leaves only the primary keys, so a run would pass without comparing a value. The usual cause is headers that differ in case or spacing, which the error names pair by pair and `normalize_column_names: true` pairs. To compare the keys alone on purpose, give each column the error names a rule with `ignore: true`.
+
 ## A rule does nothing
 
 ```text

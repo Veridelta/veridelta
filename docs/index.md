@@ -52,6 +52,8 @@ Two files that need no rules need no configuration file either. Name them and th
 veridelta run legacy.csv modern.csv --key id
 ```
 
+The two files must hold the same columns. A column in one file only stops the run, and the error names the column and [the ways to go on](configuration.md#schema-mode).
+
 [Configuration](configuration.md) lists every setting, and [Rules](rules.md) says what counts as a match, column by column.
 
 ## Where to start

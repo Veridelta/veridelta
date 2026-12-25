@@ -770,6 +770,61 @@ class TestRunConfiguration:
             1,
         )
 
+    def test_it_names_what_the_verdict_covers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ensure an agent reads which columns were compared and which were left out, and why."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "a.csv").write_text("id,amount,updated_at,tax_code\n1,5,x,A\n2,6,y,B\n")
+        (tmp_path / "b.csv").write_text("id,amount,updated_at,loaded_by\n1,5,p,etl\n2,6,q,etl\n")
+        _write(
+            tmp_path,
+            "source: {path: a.csv}\ntarget: {path: b.csv}\nprimary_keys: [id]\n"
+            "schema_mode: intersection\n"
+            "rules:\n  - column_names: [updated_at]\n    ignore: true\n",
+        )
+
+        report = run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+
+        assert report["verdict"] == "match"
+        assert report["compared_columns"] == ["amount"]
+        assert report["ignored_columns"] == ["updated_at"]
+        assert report["source_only_columns"] == ["tax_code"]
+        assert report["target_only_columns"] == ["loaded_by"]
+        assert (report["is_perfect_match"], report["is_complete_match"]) == (True, False)
+
+    def test_a_column_one_side_lacks_stops_the_run_and_names_the_column(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ensure the default schema mode reaches an agent as an error it can act on."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "a.csv").write_text("id,amount,tax_code\n1,5,A\n")
+        (tmp_path / "b.csv").write_text("id,amount\n1,5\n")
+        _write(tmp_path, _VALID)
+
+        with pytest.raises(ConfigError, match="only the source has 'tax_code'"):
+            run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+
+    @pytest.mark.parametrize("mode", ["exact", "intersection"])
+    def test_it_names_no_left_out_column_that_could_be_a_value(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+    ) -> None:
+        """Ensure a row read as a header reaches neither the scope nor the schema refusal.
+
+        The file's names are held to the server's own test before a run reads
+        them, so a one-sided name that could be a value never leaves.
+        """
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "a.csv").write_text("id,amount,078-05-1120\n1,5,x\n")
+        (tmp_path / "b.csv").write_text("id,amount\n1,5\n")
+        _write(tmp_path, _VALID + f"schema_mode: {mode}\n")
+
+        with pytest.raises(ConfigError) as info:
+            run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+
+        assert "may hold a row of its data where its column names should be" in str(info.value)
+        assert "078-05-1120" not in str(info.value)
+
     def test_it_writes_the_rows_that_differ_under_a_root(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

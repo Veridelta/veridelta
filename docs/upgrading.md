@@ -21,6 +21,18 @@ veridelta validate -c veridelta.yaml
 
 Then run a comparison whose verdict you already know, and confirm the new release agrees. In CI, move the GitHub Action's `@v` ref, and the tag in the GitLab template's `remote` URL, to the new release, as [CI integrations](ci.md) shows.
 
+## 0.45.0
+
+<!-- merge: count sentence -->
+
+- `schema_mode` defaults to `exact`. Before, it defaulted to `intersection`, and a run left out every column on one side only without saying so. Two files whose headers differed only in case, such as `Amount` and `amount`, printed `PASSED (Perfect Match)` with no value compared. A run with a column on one side only now stops with a `ConfigError` and exit code 3, and `validate --schemas` reports the same error. The error names the columns on each side, the pairs that differ only in case or spacing, and the ways to go on. Set `normalize_column_names: true` or a rule with `rename_to` to pair two names, or a rule with `ignore: true` to leave a column out. To compare as before, set `schema_mode: intersection`, or pass `--schema-mode intersection` to `veridelta run` with two files. [Schema mode](configuration.md#schema-mode) has the table.
+- A schema error says more. It still opens with `EXACT schema match failed`, `Target is missing required source columns`, or `Target contains unauthorized additional columns`, and then names the ways to go on. A script that matched the whole message needs the new text.
+- A run that would compare nothing stops. Under `intersection`, `allow_additions`, or `allow_removals`, a run with a column on one side only and no shared column besides the primary keys raises `ConfigError`: `No column would be compared`. Before, it passed. To compare the keys alone, give each column the error names a rule with `ignore: true`. Two tables that hold only their keys compare as before.
+- `DiffSummary` carries `compared_columns`, `ignored_columns`, `source_only_columns`, `target_only_columns`, and `is_complete_match`. `veridelta run --json` and the MCP server's `run_comparison` print five more keys, and the Markdown summary's JSON comment holds them too. A script that rejects unknown keys needs the new [run schema](schema/run.schema.json). `is_perfect_match` means what it meant: no row was added, removed, or changed. A script that took it for "the two datasets are the same" reads `is_complete_match`, which is false when a column was left out or a baseline accepted drift.
+- The text report gains a `Columns` section, and its `Match Rate` line ends with the counts behind the rate, such as `66.67% (1 issue over 3 source rows)`. A script that reads the report's lines by position needs a change, and `--json` is the output to parse. The Markdown summary gains a `Columns` section too, and the HTML report a list under its columns table.
+- `(Perfect Match)` follows `PASSED` only when `is_complete_match` is true. A run where nothing mismatched, with a column left out or drift accepted by a baseline, prints `PASSED (2 columns not compared)` or `PASSED (4 rows of drift accepted)`. The HTML report and the Markdown summary say `Every row matches.` under the same condition, and otherwise `Every compared value matches.` with the count of columns left out. [What a verdict covers](results.md#what-a-verdict-covers) lists each wording.
+- `match_rate_percentage` is at most `99.99` while any row differs. Before, one row in a million rounded to `100.0` beside a `FAILED` status. When rows only in the target push the issues past the source rows, the reports say `more than the 3 source rows` in place of a share above 100%.
+
 ## 0.44.0
 
 Seven things change:

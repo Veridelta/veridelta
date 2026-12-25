@@ -31,7 +31,7 @@ Every setting except `primary_keys` is optional:
 | Setting | Default | Description |
 | :--- | :--- | :--- |
 | `primary_keys` | required | Columns that pair rows. See [Primary keys](#primary-keys). |
-| `schema_mode` | `intersection` | Which columns both sides must have. See [Schema mode](#schema-mode). |
+| `schema_mode` | `exact` | Which columns both sides must have. See [Schema mode](#schema-mode). |
 | `strict_types` | `false` | Whether a column stored as two different types fails. See [Column types](#column-types). |
 | `normalize_column_names` | `false` | Whether to strip and lowercase column names before the sides are aligned. See [Column names](#column-names). |
 | `threshold` | `0.0` | Largest mismatch ratio, from 0.0 to 1.0, that still counts as a match. The ratio is added, removed, and changed rows over source rows. |
@@ -64,16 +64,25 @@ output_format: parquet
 
 ### Schema mode
 
-`schema_mode` sets which columns the two sides must share. Every mode compares only the columns both sides have, and every mode requires the primary keys on both sides.
+`schema_mode` sets which columns the two sides must share. Every mode compares only the columns both sides have, and every mode requires the primary keys on both sides. The check runs after the renames, and a column that a rule ignores takes no part in it.
 
 | Mode | Passes when |
 | :--- | :--- |
-| `intersection` | Always. Columns on one side only are left out. |
-| `exact` | Both sides have the same set of columns. Column order is not compared. |
+| `exact` | Both sides have the same set of columns. Column order is not compared. The default. |
 | `allow_additions` | The target has every source column. It may add more. |
 | `allow_removals` | The target adds no column. It may drop source columns. |
+| `intersection` | Either side may have columns the other lacks. |
 
-A violation raises `ConfigError` before any rows are read.
+A violation raises `ConfigError` before any rows are read. The error names the columns on each side and the ways to go on:
+
+- A rule with `ignore: true` leaves a column out and keeps the mode.
+- A rule with `rename_to` pairs a source column with a target column of another name.
+- `normalize_column_names: true` pairs columns that differ only in case or spacing, such as `Amount` and `amount`. The error names such pairs.
+- A looser mode compares the columns both sides have and leaves the rest out.
+
+A run never leaves a column out without a word. The [summary](results.md#summary) names each column compared, each one a rule ignores, and each one on a single side, and so does every report.
+
+A looser mode still needs something to compare. When a column is on one side only and the two sides share no column besides the primary keys, the run stops with `No column would be compared`. Two tables that hold only their keys still compare, and so does a run whose rules ignore every other column.
 
 ### Column types
 

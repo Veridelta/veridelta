@@ -18,7 +18,7 @@ import yaml
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 from veridelta.exceptions import ConfigError, ConfigLocation
-from veridelta.models import DiffConfig, SourceConfig, SourceRef
+from veridelta.models import DiffConfig, SchemaMode, SourceConfig, SourceRef
 
 __all__ = [
     "SCHEMA_URL",
@@ -509,7 +509,11 @@ def load_config_with_hook(
 
 
 def files_config(
-    source: str | Path, target: str | Path, primary_keys: Sequence[str]
+    source: str | Path,
+    target: str | Path,
+    primary_keys: Sequence[str],
+    *,
+    schema_mode: SchemaMode | None = None,
 ) -> tuple[DiffConfig, SourceConfig, SourceConfig]:
     """Build the configuration that compares two files on their primary keys.
 
@@ -522,6 +526,8 @@ def files_config(
         source (str | Path): The source file.
         target (str | Path): The target file.
         primary_keys (Sequence[str]): The columns that identify a row on both sides.
+        schema_mode (SchemaMode | None): Which columns the two files must share,
+            as `schema_mode` sets it in a file. None keeps the default, `exact`.
 
     Returns:
         tuple[DiffConfig, SourceConfig, SourceConfig]: The comparison settings, then
@@ -537,7 +543,10 @@ def files_config(
     """
     sides = [SourceConfig.model_validate({"path": str(path)}) for path in (source, target)]
     try:
-        diff = DiffConfig.model_validate({"primary_keys": list(primary_keys)})
+        settings: dict[str, object] = {"primary_keys": list(primary_keys)}
+        if schema_mode is not None:
+            settings["schema_mode"] = schema_mode
+        diff = DiffConfig.model_validate(settings)
     except ValidationError as e:
         raise _validation_failure(e) from None
     return diff, sides[0], sides[1]

@@ -1093,6 +1093,78 @@ class TestEdgeCaseParity:
             run_pushdown(config, frame, frame)
 
 
+class TestScopeParity:
+    """Both paths state the same scope, and refuse the same pairs that would compare too little."""
+
+    def test_it_agrees_on_what_the_verdict_covers(self) -> None:
+        """Ensure a column left out is named with the same reason on both paths."""
+        src = pl.DataFrame({"id": [1, 2], "amt": [1, 2], "audit": ["x", "y"], "legacy": [0, 0]})
+        tgt = pl.DataFrame({"id": [1, 2], "amount": [1, 3], "audit": ["p", "q"], "added": [9, 9]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            schema_mode="intersection",
+            rules=[
+                DiffRule(column_names=["amt"], rename_to="amount"),
+                DiffRule(column_names=["audit"], ignore=True),
+            ],
+        )
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.compared_columns == ["amount"]
+        assert summary.ignored_columns == ["audit"]
+        assert summary.source_only_columns == ["legacy"]
+        assert summary.target_only_columns == ["added"]
+        assert summary.is_complete_match is False
+
+    def test_columns_that_differ_only_in_case_stop_both_paths_by_default(self) -> None:
+        """Ensure a pair that shares only its key never passes, and pushdown names `rename_to`."""
+        src = pl.DataFrame({"id": [1, 2], "Amount": [5, 6], "Status": ["a", "b"]})
+        tgt = pl.DataFrame({"id": [1, 2], "AMOUNT": [500, 600], "STATUS": ["x", "y"]})
+        config = DiffConfig(primary_keys=["id"])
+
+        with pytest.raises(ConfigError, match="normalize_column_names: true"):
+            run_local(config, src, tgt)
+        with pytest.raises(ConfigError) as info:
+            run_pushdown(config, src, tgt)
+
+        message = str(info.value)
+        assert message.startswith(
+            "EXACT schema match failed: only the source has 'Amount' and 'Status'; "
+            "only the target has 'AMOUNT' and 'STATUS'. These would pair if case and spacing "
+            "were ignored: 'Amount' with 'AMOUNT', 'Status' with 'STATUS'. Pushdown reads "
+            "names as they are stored, so give each of these source columns a rule with "
+            "rename_to."
+        )
+        assert "normalize_column_names" not in message
+
+    def test_both_paths_refuse_a_pair_that_would_compare_nothing(self) -> None:
+        """Ensure `intersection` cannot turn a pair with no shared column into a match."""
+        src = pl.DataFrame({"id": [1, 2], "Amount": [5, 6]})
+        tgt = pl.DataFrame({"id": [1, 2], "AMOUNT": [500, 600]})
+        config = DiffConfig(primary_keys=["id"], schema_mode="intersection")
+
+        with pytest.raises(ConfigError, match="No column would be compared"):
+            run_local(config, src, tgt)
+        with pytest.raises(ConfigError, match=r"No column would be compared.*rename_to") as info:
+            run_pushdown(config, src, tgt)
+
+        assert "normalize_column_names" not in str(info.value)
+
+    def test_the_renames_the_refusal_names_compare_the_columns(self) -> None:
+        """Ensure the `rename_to` rules a pushdown refusal asks for find the drift."""
+        src = pl.DataFrame({"id": [1, 2], "Amount": [5, 6]})
+        tgt = pl.DataFrame({"id": [1, 2], "AMOUNT": [5, 600]})
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["Amount"], rename_to="AMOUNT")]
+        )
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.column_mismatches == {"AMOUNT": 1}
+        assert summary.compared_columns == ["AMOUNT"]
+
+
 class TestKeyNormalizationParity:
     """Validate that primary keys pass through stages 1-7 on both paths.
 

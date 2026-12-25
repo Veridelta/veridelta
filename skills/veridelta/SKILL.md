@@ -2,7 +2,7 @@
 name: veridelta
 description: Compares two datasets with the Veridelta command line and reports what differs, keeping row values out of the reply. Use when a task compares two tables or files, checks a data migration or pipeline change, or writes or fixes a veridelta.yaml file.
 metadata:
-  version: "1.19.0"
+  version: "1.20.0"
 ---
 
 # Compare two datasets with Veridelta
@@ -27,9 +27,11 @@ Veridelta compares two datasets, such as two files or two warehouse tables, unde
 
     Two files that need no rules need no configuration file: `veridelta run legacy.csv modern.csv --key id --json`.
 
+    A column on one side only stops the run with a `ConfigError` that names it. Ask the user which way to go on before choosing one: a rule with `rename_to` or `ignore: true`, `normalize_column_names: true`, or a looser `schema_mode`. Each one changes what the verdict covers.
+
 3. Read the exit code before the output. `0` is a match within `threshold`, and `1` is drift: both print the summary on stdout. `3` is a run that could not finish: stdout holds one object, `{"error": {"type": ..., "message": ...}}`, and stderr explains it too. A `ConfigError` means the configuration needs a fix. `2` is an invalid command line.
 
-4. Report the counts, and the columns in `column_mismatches`, which is all the summary holds. Leave row values out of a reply unless the user asks for them. The discrepancy files, the HTML report, a Markdown summary that lists values, the proposals of `veridelta crosswalk`, and the example keys of `veridelta suggest` all hold row values.
+4. Report the counts, and the columns in `column_mismatches`, which is all the summary holds. Report the columns the run did not compare too, from `ignored_columns`, `source_only_columns`, and `target_only_columns`. Call a match complete only when `is_complete_match` is true. Leave row values out of a reply unless the user asks for them. The discrepancy files, the HTML report, a Markdown summary that lists values, the proposals of `veridelta crosswalk`, and the example keys of `veridelta suggest` all hold row values.
 
 5. When two columns hold the same values in different encodings, such as `Y` and `true`, propose a `value_map` from the data:
 

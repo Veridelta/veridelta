@@ -936,8 +936,8 @@
       "type": "array"
     },
     "schema_mode": {
-      "default": "intersection",
-      "description": "Schema enforcement mode: 'exact', 'allow_additions', 'allow_removals', or 'intersection'.",
+      "default": "exact",
+      "description": "Which columns the two sides must share: 'exact', 'allow_additions', 'allow_removals', or 'intersection'. Under 'exact', a column on one side only stops the run unless a rule ignores it.",
       "enum": [
         "exact",
         "allow_additions",

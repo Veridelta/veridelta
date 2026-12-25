@@ -15,13 +15,16 @@ import polars as pl
 
 from veridelta._matching import pairable
 from veridelta._resolution import (
+    ColumnScope,
     EffectiveRule,
+    column_scope,
     duplicate_keys_error,
     fold_rule_defaults,
     match_rule,
     mixed_key_types_error,
     normalized_dtype,
     parsed_dtype,
+    refuse_nothing_compared,
     reject_unzoned_timezone,
     rename_pairs,
     rules_applied,
@@ -421,6 +424,17 @@ def _with_declared_types(schema: pl.Schema, declared: Mapping[str, pl.DataType])
     return pl.Schema({name: declared.get(name, dtype) for name, dtype in schema.items()})
 
 
+def _pushdown_scope(
+    diff: DiffConfig, source_schema: pl.Schema, target_schema: pl.Schema
+) -> ColumnScope:
+    """Say which stored columns a warehouse run leaves out, as a local run's summary names them.
+
+    The names are the stored ones: `normalize_column_names` is refused where
+    it would rename a column.
+    """
+    return column_scope(diff.rules, source_schema.names(), target_schema.names())
+
+
 class _PushdownPlan(NamedTuple):
     """What a warehouse run learns before it reads a row."""
 
@@ -440,6 +454,9 @@ def plan_pushdown(
     # Keys first, as a local run pairs rows before it compares a column.
     key_rules = resolve_pushdown_keys(diff, source_schema, target_schema)
     rules = resolve_pushdown_rules(diff, source_schema, target_schema)
+    refuse_nothing_compared(
+        rules, _pushdown_scope(diff, source_schema, target_schema), None, in_place=True
+    )
     refuse_mixed_pushdown_types(diff, rules, source_schema, target_schema)
     return _PushdownPlan(source_schema, target_schema, key_rules, rules)
 
@@ -717,6 +734,8 @@ def collect_pushdown_summary(
             kept.column_mismatches,
             artifacts_written,
             kept.accepted_count,
+            compared_columns=compared_columns,
+            scope=_pushdown_scope(diff, plan.source_schema, plan.target_schema),
         ),
         added=kept.added,
         removed=kept.removed,
