@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from decimal import Decimal
+from urllib.parse import quote
 
 import polars as pl
 import psycopg
@@ -24,7 +25,7 @@ from tests.integration.duckdb_harness import PARITY_BACKEND
 from tests.integration.postgres_harness import database_source, loaded_tables
 from veridelta.engine import DiffEngine, LoaderFactory
 from veridelta.exceptions import ConnectorError, DataIntegrityError
-from veridelta.models import DatabaseConfig, DiffConfig, DiffResult, DiffRule
+from veridelta.models import CastTarget, DatabaseConfig, DiffConfig, DiffResult, DiffRule
 
 pytestmark = [
     pytest.mark.integration,
@@ -88,24 +89,40 @@ def _typed_tables(source: _Table, target: _Table) -> Iterator[tuple[str, str]]:
                 connection.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(sql.Identifier(name)))
 
 
+def _in_session(source: DatabaseConfig, options: str) -> DatabaseConfig:
+    """Return a source whose every connection opens with the session settings given.
+
+    A role or a database sets such a default for a whole server. The `options`
+    parameter of the URI sets it for one connection, so no test changes the
+    server the others share.
+    """
+    joiner = "&" if "?" in source.uri else "?"
+    return source.model_copy(update={"uri": f"{source.uri}{joiner}options={quote(options)}"})
+
+
 def _typed_settings(
-    config: DiffConfig, source: _Table, target: _Table
+    config: DiffConfig, source: _Table, target: _Table, *, options: str | None = None
 ) -> tuple[DiffResult, DiffResult]:
     """Compare two tables of the column types given with `pushdown` on, then off.
+
+    Args:
+        config (DiffConfig): The comparison.
+        source (_Table): The source table's columns and rows.
+        target (_Table): The target table's columns and rows.
+        options (str | None): Session settings every connection opens with,
+            as `-c name=value` pairs.
 
     Returns:
         tuple[DiffResult, DiffResult]: The pushdown result, then the local one.
     """
-    with _typed_tables(source, target) as (source_table, target_table):
-        pushdown = DiffEngine.run_from_configs(
-            config,
-            database_source(source_table, pushdown=True),
-            database_source(target_table, pushdown=True),
-        )
-        local = DiffEngine.run_from_configs(
-            config, database_source(source_table), database_source(target_table)
-        )
-    return pushdown, local
+    with _typed_tables(source, target) as names:
+        results: list[DiffResult] = []
+        for pushdown in (True, False):
+            sides = [database_source(name, pushdown=pushdown) for name in names]
+            if options is not None:
+                sides = [_in_session(side, options) for side in sides]
+            results.append(DiffEngine.run_from_configs(config, sides[0], sides[1]))
+    return results[0], results[1]
 
 
 def _counts(result: DiffResult) -> tuple[int, int, int, dict[str, int]]:
@@ -343,6 +360,123 @@ class TestPostgresTextCasts:
                 )
 
         assert local.summary.is_match is True
+
+
+_NEW_YORK = "-c TimeZone=America/New_York"
+
+
+class TestPostgresSessionSettings:
+    """Validate that a session default of the role or the database changes no verdict.
+
+    Each statement opens its own connection, which takes the defaults a role
+    or a database sets. Before the change, a time zone other than UTC moved the
+    day a `timestamptz` falls on, so a pair matched in place that a local run
+    reports, and `extra_float_digits` at 0 wrote `0.1 + 0.2` as `0.3`.
+    """
+
+    @pytest.mark.parametrize(
+        ("source", "target", "cast_to", "expected"),
+        [
+            pytest.param(
+                ("id int, v timestamptz", "(1, '2024-01-05 02:00:00+00')"),
+                ("id int, v timestamptz", "(1, '2024-01-04 23:00:00+00')"),
+                "Date",
+                (0, 0, 1, {"v": 1}),
+                id="two-days-in-utc-that-are-one-day-in-new-york",
+            ),
+            pytest.param(
+                ("id int, v timestamptz", "(1, '2024-01-05 02:00:00+00')"),
+                ("id int, v timestamp", "(1, '2024-01-05 02:00:00')"),
+                "Datetime",
+                (0, 0, 0, {}),
+                id="a-zone-against-none",
+            ),
+            pytest.param(
+                ("id int, v text", "(1, '2024-01-05T02:00:00')"),
+                ("id int, v timestamptz", "(1, '2024-01-05 02:00:00+00')"),
+                "Datetime",
+                (0, 0, 0, {}),
+                id="text-against-a-zone",
+            ),
+            pytest.param(
+                ("id int, v timestamptz", "(1, '2024-11-03 05:30:00+00')"),
+                ("id int, v timestamptz", "(1, '2024-11-03 06:30:00+00')"),
+                "Datetime",
+                (0, 0, 1, {"v": 1}),
+                id="one-hour-that-new-york-repeats",
+            ),
+            pytest.param(
+                ("id int, v timestamptz", "(1, '2024-11-03 05:30:00+00')"),
+                ("id int, v timestamptz", "(1, '2024-11-03 06:30:00+00')"),
+                "String",
+                (0, 0, 1, {"v": 1}),
+                id="that-hour-written-as-text",
+            ),
+            pytest.param(
+                ("id int, v timestamptz", "(1, '2024-01-05 02:00:00+00')"),
+                ("id int, v timestamptz", "(1, '2024-01-04 21:00:00-05')"),
+                "String",
+                (0, 0, 0, {}),
+                id="one-moment-written-as-text",
+            ),
+        ],
+    )
+    def test_a_time_zone_other_than_utc_reaches_the_local_verdict(
+        self, source: _Table, target: _Table, cast_to: CastTarget, expected: object
+    ) -> None:
+        """Ensure a cast of a `timestamptz` reads UTC whatever zone the session is in."""
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["v"], cast_to=cast_to)]
+        )
+
+        pushdown, local = _typed_settings(config, source, target, options=_NEW_YORK)
+
+        assert _counts(local) == expected
+        assert _counts(pushdown) == expected
+
+    @pytest.mark.parametrize(
+        "rule",
+        [
+            pytest.param(DiffRule(column_names=["v"], cast_to="String"), id="cast-to-text"),
+            pytest.param(DiffRule(column_names=["v"], pad_zeros=3), id="padded"),
+            pytest.param(DiffRule(column_names=["v"]), id="no-rule-that-writes-text"),
+        ],
+    )
+    def test_a_session_that_rounds_floats_as_text_is_refused(self, rule: DiffRule) -> None:
+        """Ensure `0.1 + 0.2` never matches `0.3` because the session wrote both as `0.3`."""
+        config = DiffConfig(primary_keys=["id"], rules=[rule])
+        table = ("id int, v float8", "(1, 0.1::float8 + 0.2::float8)")
+
+        with (
+            _typed_tables(table, ("id int, v float8", "(1, 0.3)")) as names,
+            pytest.raises(ConnectorError, match="extra_float_digits is 0 on Postgres"),
+        ):
+            DiffEngine.run_from_configs(
+                config,
+                *(
+                    _in_session(database_source(name, pushdown=True), "-c extra_float_digits=0")
+                    for name in names
+                ),
+            )
+
+    def test_a_session_that_writes_dates_in_another_style_is_refused(self) -> None:
+        """Ensure a date cast to text never reads `05.01.2024` beside a local `2024-01-05`."""
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["v"], cast_to="String")]
+        )
+        source = ("id int, v date", "(1, '2024-01-05')")
+
+        with (
+            _typed_tables(source, ("id int, v text", "(1, '2024-01-05')")) as names,
+            pytest.raises(ConnectorError, match="DateStyle is not ISO on Postgres"),
+        ):
+            DiffEngine.run_from_configs(
+                config,
+                *(
+                    _in_session(database_source(name, pushdown=True), "-c DateStyle=German")
+                    for name in names
+                ),
+            )
 
 
 class TestPostgresPushdownRouting:

@@ -69,7 +69,12 @@ connectorx: Any = optional_module("connectorx")
 _DATABASE_EXTRA = missing_extra("database", "Reading a database table")
 _UNCONNECTED = "Database connector is not connected. Call connect() first."
 _SQLITE_PREFIX = "sqlite://"
-_LITERAL_RULES = "SELECT current_setting('standard_conforming_strings') AS value"
+_SESSION_SETTINGS: Final = (
+    "SELECT current_setting('standard_conforming_strings') AS literals, "
+    "current_setting('extra_float_digits') AS float_digits, "
+    "current_setting('DateStyle') AS date_style"
+)
+"""The Postgres session settings that change what the compiled SQL means."""
 
 _URL_SCHEME: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*(?=:)")
 """A URI's scheme, as a URL parser reads it before the first `:`."""
@@ -401,10 +406,13 @@ class PostgresPushdownSession(_ConnectorXPushdownSession):
     connection and returns Arrow, so nothing is held between statements and
     `close()` only forgets the connection. Only counts and keys come back.
 
-    `connect()` checks that the server reads string literals by the SQL
-    standard, as the Postgres dialect writes them: with
+    `connect()` checks three settings of the session a statement runs in,
+    which a role or a database can set. The server must read string literals
+    by the SQL standard, as the Postgres dialect writes them: with
     `standard_conforming_strings` off, a backslash would escape the closing
-    quote of a value that ends in one.
+    quote of a value that ends in one. It must write a float as text with
+    every digit, and a date as `2026-01-05`, as a local run does. The session's
+    time zone is not checked, since no statement reads it.
     """
 
     _backend = "Postgres"
@@ -418,14 +426,26 @@ class PostgresPushdownSession(_ConnectorXPushdownSession):
         super().__init__(config, SQLDialect.POSTGRES)
 
     def _check_server(self, uri: str) -> None:
-        """Refuse a server that reads a backslash in a string literal as an escape."""
-        setting = self._read(_LITERAL_RULES, uri, query_type="settings")
-        if setting.item(0, 0) != "on":
+        """Refuse a session that reads a literal, or writes a float or a date, another way."""
+        settings = self._read(_SESSION_SETTINGS, uri, query_type="settings")
+        literals, float_digits, date_style = settings.row(0)
+        where = f"on Postgres at '{self._config.redacted_uri}'"
+        remedy = "for the role or database, or compare locally (pushdown: false)."
+        if literals != "on":
             raise ConnectorError(
-                f"standard_conforming_strings is off on Postgres at "
-                f"'{self._config.redacted_uri}', so it would read a backslash in a string "
-                "literal as an escape. Turn it on for the role or database, or compare "
-                "locally (pushdown: false)."
+                f"standard_conforming_strings is off {where}, so it would read a backslash "
+                f"in a string literal as an escape. Turn it on {remedy}"
+            )
+        if int(float_digits) < 1:
+            raise ConnectorError(
+                f"extra_float_digits is {int(float_digits)} {where}, so it would write two "
+                "different floats as one text, such as 0.1 + 0.2 and 0.3, and a rule that "
+                f"writes a float as text would match them. Set it to 1 {remedy}"
+            )
+        if not date_style.startswith("ISO"):
+            raise ConnectorError(
+                f"DateStyle is not ISO {where}, so it would write a date as text another "
+                f"way than a local run, which writes 2026-01-05. Set it to ISO {remedy}"
             )
 
     def declared_types(self, table: str) -> dict[str, pl.Decimal]:

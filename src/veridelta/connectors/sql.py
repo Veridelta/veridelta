@@ -3106,6 +3106,15 @@ class SQLPushdownCompiler:
             # Postgres casts a boolean to INTEGER and to no other number.
             expr = f"CAST({expr} AS INTEGER)"
         if (
+            self.dialect is SQLDialect.POSTGRES
+            and isinstance(precast, pl.Datetime)
+            and precast.time_zone is not None
+            and rule.cast_to in {"Date", "Datetime"}
+        ):
+            # Postgres reads the day and the hour of a `timestamptz` in the session's time
+            # zone, which a role or a database sets. A local run reads them in UTC.
+            expr = f"({expr} AT TIME ZONE 'UTC')"
+        if (
             rule.cast_to == "Boolean"
             and self.dialect in _ZERO_TEST_BOOLEANS
             and precast is not None

@@ -1513,9 +1513,13 @@ def _postgres_session(password: str | None = None) -> PostgresPushdownSession:
     )
 
 
-def _setting(value: str) -> pl.DataFrame:
-    """Return the one-row result of the literal-rules check."""
-    return pl.DataFrame({"value": [value]})
+def _setting(
+    literals: str, *, float_digits: str = "1", date_style: str = "ISO, MDY"
+) -> pl.DataFrame:
+    """Return the one-row result of the session check, as a default server answers it."""
+    return pl.DataFrame(
+        {"literals": [literals], "float_digits": [float_digits], "date_style": [date_style]}
+    )
 
 
 _TSQL_URI = "mssql://analyst@db.internal:1433/sales?encrypt=true"
@@ -1755,7 +1759,10 @@ class TestPostgresPushdownSession:
         _postgres_session().connect()
 
         read.assert_called_once_with(
-            "SELECT current_setting('standard_conforming_strings') AS value", _POSTGRES_URI
+            "SELECT current_setting('standard_conforming_strings') AS literals, "
+            "current_setting('extra_float_digits') AS float_digits, "
+            "current_setting('DateStyle') AS date_style",
+            _POSTGRES_URI,
         )
 
     def test_it_refuses_a_server_that_reads_backslashes_as_escapes(
@@ -1771,6 +1778,45 @@ class TestPostgresPushdownSession:
 
         with pytest.raises(ConnectorError, match="standard_conforming_strings is off"):
             _postgres_session().connect()
+
+    @pytest.mark.parametrize("digits", ["0", "-15"])
+    def test_it_refuses_a_session_that_rounds_a_float_written_as_text(
+        self, mocker: MockerFixture, digits: str
+    ) -> None:
+        """Ensure two floats can never become one text under `cast_to: String` or `pad_zeros`.
+
+        With `extra_float_digits` at 0, Postgres writes `0.1 + 0.2` as `0.3`,
+        so the pair matched in place where a local run reports it.
+        """
+        _read_database(mocker, return_value=_setting("on", float_digits=digits))
+
+        with pytest.raises(ConnectorError, match=f"extra_float_digits is {digits} on Postgres"):
+            _postgres_session().connect()
+
+    @pytest.mark.parametrize("digits", ["1", "3"])
+    def test_it_takes_a_session_that_writes_every_digit_of_a_float(
+        self, mocker: MockerFixture, digits: str
+    ) -> None:
+        """Ensure the default and any higher setting pass the check."""
+        _read_database(mocker, return_value=_setting("on", float_digits=digits))
+
+        _postgres_session().connect()
+
+    @pytest.mark.parametrize("style", ["German, DMY", "SQL, MDY", "Postgres, DMY"])
+    def test_it_refuses_a_session_that_writes_dates_in_another_style(
+        self, mocker: MockerFixture, style: str
+    ) -> None:
+        """Ensure a date written as text reads `2026-01-05`, as a local run writes it."""
+        _read_database(mocker, return_value=_setting("on", date_style=style))
+
+        with pytest.raises(ConnectorError, match="DateStyle is not ISO on Postgres"):
+            _postgres_session().connect()
+
+    def test_it_takes_the_iso_style_in_any_field_order(self, mocker: MockerFixture) -> None:
+        """Ensure the day and month order, which ISO output ignores, does not fail the check."""
+        _read_database(mocker, return_value=_setting("on", date_style="ISO, DMY"))
+
+        _postgres_session().connect()
 
     def test_it_runs_each_statement_as_one_read(self, mocker: MockerFixture) -> None:
         """Ensure a statement reaches ConnectorX as written and returns its rows lazily."""

@@ -1167,7 +1167,9 @@ class TestPostgresPushdownRouting:
 
         def _answer(statement: str, uri: str) -> pl.DataFrame:
             if statement.startswith("SELECT current_setting"):
-                return pl.DataFrame({"value": ["on"]})
+                return pl.DataFrame(
+                    {"literals": ["on"], "float_digits": ["1"], "date_style": ["ISO, MDY"]}
+                )
             if statement.startswith("SELECT attname"):
                 typmod = next(m for table, m in typmods.items() if table in statement)
                 return pl.DataFrame(

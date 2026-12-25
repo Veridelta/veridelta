@@ -1476,6 +1476,57 @@ class TestCastCompilation:
 
         assert 'CAST("src"."n" AS BIGINT)' in _snowflake().compile_column_predicate(rule, "n")
 
+    @pytest.mark.parametrize(("target", "keyword"), [("Date", "DATE"), ("Datetime", "TIMESTAMP")])
+    def test_postgres_reads_a_timestamp_with_a_zone_in_utc_before_a_cast(
+        self, target: CastTarget, keyword: str
+    ) -> None:
+        """Ensure the day a timestamp falls on never follows the session's time zone.
+
+        Postgres casts a `timestamptz` to a date in the session's zone, so
+        02:00 UTC on the 5th became the 4th under `America/New_York` and matched
+        23:00 UTC on the 4th. A local run reads the day in UTC.
+        """
+        rule = DiffRule(column_names=["at"], cast_to=target)
+        aware = pl.Datetime("us", "UTC")
+
+        sql = SQLPushdownCompiler(SQLDialect.POSTGRES).compile_column_predicate(
+            rule, "at", source_dtype=aware, target_dtype=aware
+        )
+
+        assert f"""CAST(("src"."at" AT TIME ZONE 'UTC') AS {keyword})""" in sql
+        assert f"""CAST(("tgt"."at" AT TIME ZONE 'UTC') AS {keyword})""" in sql
+
+    def test_postgres_leaves_a_timestamp_without_a_zone_as_stored(self) -> None:
+        """Ensure only a timestamp that carries a zone is moved to UTC."""
+        rule = DiffRule(column_names=["at"], cast_to="Date")
+        naive = pl.Datetime("us")
+
+        sql = SQLPushdownCompiler(SQLDialect.POSTGRES).compile_column_predicate(
+            rule, "at", source_dtype=naive, target_dtype=naive
+        )
+
+        assert 'CAST("src"."at" AS DATE)' in sql
+
+    def test_postgres_writes_a_timestamp_with_a_zone_as_text_as_stored(self) -> None:
+        """Ensure a cast to text, which both sides write in one zone, is left alone."""
+        rule = DiffRule(column_names=["at"], cast_to="String")
+        aware = pl.Datetime("us", "UTC")
+
+        sql = SQLPushdownCompiler(SQLDialect.POSTGRES).compile_column_predicate(
+            rule, "at", source_dtype=aware, target_dtype=aware
+        )
+
+        assert "AT TIME ZONE" not in sql
+
+    def test_duckdb_reads_a_timestamp_with_a_zone_as_its_session_holds_it(self) -> None:
+        """Ensure DuckDB, whose session is set to UTC, casts the column as stored."""
+        rule = DiffRule(column_names=["at"], cast_to="Date")
+        aware = pl.Datetime("us", "UTC")
+
+        sql = _duckdb().compile_column_predicate(rule, "at", source_dtype=aware, target_dtype=aware)
+
+        assert 'CAST("src"."at" AS DATE)' in sql
+
     @pytest.mark.parametrize(
         ("target", "keyword"), [("Int64", "BIGINT"), ("Float64", "DOUBLE PRECISION")]
     )
