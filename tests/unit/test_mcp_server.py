@@ -1270,6 +1270,31 @@ class TestEnumCategories:
         assert described.structured_content["columns"]["diagnosis"] == str(pl.Enum(_CATEGORIES))
 
 
+class TestTwoEnumTypes:
+    """Validate that a refusal over two Enum types tells them apart without a category."""
+
+    def test_keys_of_two_enum_types_are_named_apart(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ensure the message says the target's Enum type holds other categories."""
+        monkeypatch.chdir(tmp_path)
+        for name, other in (("source", "diabetes"), ("target", "cancer")):
+            categories = ["hiv positive", other]
+            pl.DataFrame({"d": categories}, schema={"d": pl.Enum(categories)}).write_parquet(
+                tmp_path / f"{name}.parquet"
+            )
+        _write(
+            tmp_path,
+            "source:\n  path: source.parquet\ntarget:\n  path: target.parquet\nprimary_keys: [d]\n",
+        )
+
+        run = _call(Settings((tmp_path,)), {"path": "veridelta.yaml"}, "run_comparison")
+
+        assert run.is_error is True
+        assert "'d' (Enum in the source, Enum (other categories) in the target)" in _text(run)
+        assert all(value not in _text(run) for value in ("hiv", "diabetes", "cancer"))
+
+
 class TestWithoutCategories:
     """Validate how a text loses the categories of each Enum type it names."""
 
@@ -1291,6 +1316,16 @@ class TestWithoutCategories:
         assert mcp_server._without_categories(text) == (
             "Column 'x' holds Enum, not a timestamp; "
             "'y' holds Struct({'a': List(Enum), 'b': Enum})."
+        )
+
+    def test_it_names_a_type_with_other_categories_apart(self) -> None:
+        """Ensure a type says so when its categories differ from those of the first one."""
+        first, other = pl.Enum(["open", "closed"]), pl.Enum(["open", "shut"])
+        text = f"'a' holds {first}, 'b' holds {other}, 'c' holds {first}, 'd' holds {pl.Enum([])}."
+
+        assert mcp_server._without_categories(text) == (
+            "'a' holds Enum, 'b' holds Enum (other categories), 'c' holds Enum, "
+            "'d' holds Enum (other categories)."
         )
 
     def test_it_keeps_a_text_that_names_no_enum(self) -> None:

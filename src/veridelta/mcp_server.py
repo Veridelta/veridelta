@@ -4849,14 +4849,28 @@ _ENUM_CUT: Final = "Enum, and what follows this type is left out"
 """What ends a text whose Enum type is not written as `_ENUM_TYPE` reads one."""
 
 
+_OTHER_ENUM: Final = "Enum (other categories)"
+"""How a text names an Enum type whose categories differ from those of the first it names."""
+
+
 def _without_categories(text: str) -> str:
     """Name each Enum type in a text as `Enum`, without the categories, which are values.
 
-    A type written some other way, such as one a message quotes again or one
-    a mask has cut, ends the text there, so no category passes for want of a
-    match.
+    A type whose categories differ from those of the first type in the text
+    reads `Enum (other categories)`, so a message that refuses two Enum types
+    as different still says why, and shows no category. A type written some
+    other way, such as one a message quotes again or one a mask has cut, ends
+    the text there, so no category passes for want of a match.
     """
-    text = _ENUM_TYPE.sub("Enum", text)
+    first: str | None = None
+
+    def named(found: re.Match[str]) -> str:
+        """Name one type, apart from the first when its categories differ."""
+        nonlocal first
+        first = found.group() if first is None else first
+        return "Enum" if found.group() == first else _OTHER_ENUM
+
+    text = _ENUM_TYPE.sub(named, text)
     cut = text.find(_ENUM_OPENS)
     return text if cut < 0 else f"{text[:cut]}{_ENUM_CUT}"
 
