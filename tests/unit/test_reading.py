@@ -1851,6 +1851,42 @@ class TestFieldsOfTwoKinds:
         )
         assert caught.value.__cause__ is None
 
+    @pytest.mark.parametrize(
+        ("one", "other"),
+        [
+            pytest.param('{"a": 5, "b": "x"}', '{"a": true, "b": "y"}', id="a-field-of-an-object"),
+            pytest.param('[{"a": 5}]', '[{"a": true}]', id="a-list-of-objects"),
+            pytest.param('{"a": [{"b": [1]}]}', '{"a": [{"b": [true]}]}', id="four-deep"),
+            pytest.param(
+                '{"a": 5}', f'{{"a": {{"b": "{_CANARY}"}}}}', id="an-object-among-numbers-inside"
+            ),
+        ],
+    )
+    def test_a_json_lines_field_of_two_kinds_inside_an_object_stops_the_run_by_name(
+        self, tmp_path: Path, one: str, other: str
+    ) -> None:
+        """Ensure a value of another kind inside an object or a list stops the run as one outside.
+
+        Polars 2 parses what a list or an object holds only as the
+        comparison reads it. The read that words the failure counted the
+        values and found nothing, so the run ended in an unexpected error.
+        """
+        for first, second in ((one, other), (other, one)):
+            lines = f'{{"id": 1, "v": {first}}}\n{{"id": 2, "v": {second}}}\n'
+            path = _csv(tmp_path, lines, "events.ndjson")
+
+            with pytest.raises(ConnectorError) as caught:
+                DiffEngine.run_from_configs(
+                    DiffConfig(primary_keys=["id"]),
+                    SourceConfig(path=path),
+                    SourceConfig(path=path),
+                )
+
+            assert (
+                str(caught.value)
+                == f"A record of the ndjson file '{path}' {_TWO_KINDS}{_NAME_THE_TYPE}"
+            )
+
     def test_naming_the_type_reads_the_field(self, tmp_path: Path) -> None:
         """Ensure the advice works: under `String`, a number and a boolean are both text."""
         frame = _load(

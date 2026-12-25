@@ -1483,7 +1483,9 @@ def reread_failure(config: SourceRef) -> ConnectorError | None:
     it, so a value its field's type cannot hold fails there, in Polars' words
     and with the value quoted. Reading every file through as it loads would
     cost each run a pass. So a run that fails calls this, which reads the
-    file once more and finds whether the file is the cause.
+    file once more and finds whether the file is the cause. It reads every
+    value, as the comparison does: Polars 2 counts the values of a list or
+    an object without parsing what is inside.
 
     Args:
         config (SourceRef): One side of the run that failed.
@@ -1495,7 +1497,7 @@ def reread_failure(config: SourceRef) -> ConnectorError | None:
     if not (isinstance(config, SourceConfig) and config.format == "ndjson"):
         return None
     try:
-        NDJSONLoader().load(config).select(pl.all().count()).collect()
+        NDJSONLoader().load(config).collect()
     except pl.exceptions.PolarsError as exc:
         return _read_failure(config, exc)
     return None
