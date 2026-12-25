@@ -4,7 +4,7 @@
 """Decide the type of each column of a CSV file, so that reading it loses no text.
 
 A CSV file holds text, and a reader that takes `007` for the number 7 has
-erased what tells it from `7` before any comparison runs. `scan_typed` reads
+erased what tells it from `7` before any comparison runs. `column_types` reads
 the whole file as text once and gives a column a number or a boolean type only
 when every value in it would come back from that type as the text the file
 holds, apart from the ways one number is written. `_reading.CSVLoader` calls it.
@@ -32,6 +32,15 @@ No program writes a float this way: each one that writes a capital `E` also
 writes a point before it or a sign after it. So the value is taken for a code,
 and its column stays text.
 """
+
+_EXACT_DECIMAL: Final = r"^-?(?:(?:0|[1-9][0-9]*)(?:[.][0-9]*)?|[.][0-9]+)$"
+"""A decimal number written with digits and a point alone, which a decimal type holds exactly."""
+
+_MINUS_ZERO: Final = r"^-[0.]*$"
+"""A zero with a minus sign, which a decimal type would write back without the sign."""
+
+DECIMAL_DIGITS: Final = 38
+"""The digits a Polars decimal holds, before and after its point together."""
 
 _BOOLEANS: Final = ("true", "false")
 """The words Polars reads as a boolean, in any case."""
@@ -161,13 +170,19 @@ def _odd_counts(text: pl.Expr, place: int, *, comma: bool) -> list[pl.Expr]:
     float nearest to it is also the float of other numbers. Digits around a
     capital `E` alone, such as `1E5`, are a code and no float.
 
+    A number of 20 digits is still a number, which a decimal type holds
+    exactly. So three more counts say whether one decimal type holds every
+    value of the column: how many values are digits and a point alone, the
+    most digits any holds before its point, and the most after it.
+
     Args:
         text (pl.Expr): The column, which holds text.
         place (int): The column's place in the frame, which labels its counts.
         comma (bool): Whether a comma is the decimal separator.
 
     Returns:
-        list[pl.Expr]: The two counts, labeled `wide` and `loose`.
+        list[pl.Expr]: The counts, labeled `wide`, `loose`, `decimal`,
+            `whole_digits`, and `scale`.
     """
     number = _number_text(text, comma=comma)
     odd = ~_is_whole(text) & ~_is_same(number)
@@ -179,7 +194,16 @@ def _odd_counts(text: pl.Expr, place: int, *, comma: bool) -> list[pl.Expr]:
         & ~other.str.contains(_CODE_WITH_AN_E)
         & (_digits(other) == _digits(_float_text(other)))
     )
-    return [wide.sum().alias(f"{place}:wide"), loose.sum().alias(f"{place}:loose")]
+    exact = number.str.contains(_EXACT_DECIMAL) & ~number.str.contains(_MINUS_ZERO)
+    whole_digits = number.str.replace(r"[.].*$", "").str.replace_all(r"[^0-9]", "")
+    scale = number.str.replace(r"^[^.]*[.]?", "")
+    return [
+        wide.sum().alias(f"{place}:wide"),
+        loose.sum().alias(f"{place}:loose"),
+        exact.sum().alias(f"{place}:decimal"),
+        whole_digits.str.len_chars().max().alias(f"{place}:whole_digits"),
+        scale.str.len_chars().max().alias(f"{place}:scale"),
+    ]
 
 
 def _decide(counted: Mapping[str, int], place: int) -> tuple[pl.DataType, bool]:
@@ -198,6 +222,12 @@ def _decide(counted: Mapping[str, int], place: int) -> tuple[pl.DataType, bool]:
         fitting = counted[f"{place}:exact"] + counted[f"{place}:same"]
         if fitting + counted.get(f"{place}:loose", 0) == values:
             return pl.Float64(), False
+        scale = counted[f"{place}:scale"]
+        if (
+            counted[f"{place}:decimal"] == values
+            and counted[f"{place}:whole_digits"] + scale <= DECIMAL_DIGITS
+        ):
+            return pl.Decimal(DECIMAL_DIGITS, scale), False
         return pl.String(), True
     if counted.get(f"{place}:booleans", 0) == values:
         return pl.Boolean(), False
@@ -263,9 +293,10 @@ def _typed(
     One pass counts every column. A second counts every kind of number in the
     columns that were counted for one kind alone and hold another. A third reads only
     the columns that hold a number written another way than Polars writes it,
-    which the counts before cannot settle. A column is read by its place in
-    the frame and never by its name, which Polars would take for a pattern
-    when it is written like one, such as `^b$` or `*`.
+    or one a float does not hold, which the counts before cannot settle. A
+    column is read by its place in the frame and never by its name, which
+    Polars would take for a pattern when it is written like one, such as
+    `^b$` or `*`.
     """
     stored = text.collect_schema().names()
     places = {name: stored.index(name) for name in checks}
@@ -296,9 +327,7 @@ def _typed(
             [
                 count
                 for place in places.values()
-                if counted[f"{place}:values"]
-                == counted.get(f"{place}:numeric", 0)
-                != counted.get(f"{place}:integers", 0) + counted.get(f"{place}:same", 0)
+                if _unsettled(counted, place)
                 for count in _odd_counts(pl.nth(place), place, comma=comma)
             ],
         )
@@ -307,6 +336,14 @@ def _typed(
         name: (*_decide(counted, place), counted[f"{place}:values"])
         for name, place in places.items()
     }
+
+
+def _unsettled(counted: Mapping[str, int], place: int) -> bool:
+    """Say whether a column of numbers holds one that neither a 64-bit integer nor a float holds."""
+    values = counted[f"{place}:values"]
+    if values != counted.get(f"{place}:numeric", 0) or values == counted[f"{place}:integers"]:
+        return False
+    return values != counted[f"{place}:exact"] + counted[f"{place}:same"]
 
 
 def given_types(overrides: Any, names: Sequence[str]) -> dict[str, Any]:

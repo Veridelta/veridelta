@@ -83,14 +83,15 @@ A CSV file holds text and no types, so the reader decides each column's type. Ve
 | `true` and `false`, in any case | `Boolean` |
 | A value with a leading zero before another digit, such as `00123` | Text |
 | A value with a leading plus sign, such as `+5` | Text |
-| A decimal with more digits than a 64-bit float holds, such as `0.12345678901234567891` | Text |
+| Numbers with more digits than a 64-bit float holds, such as `0.12345678901234567891`, each written with digits, a minus sign, and a point alone | `Decimal`, of up to 38 digits |
+| Such a number beside an exponent or a zero with a minus sign, or with more than 38 digits before and after the point together | Text |
 | A whole number past 128 bits, or a decimal past the range of a float, such as `1e400` | Text |
 | Digits around a capital `E` alone, such as the part number `1E5` | Text |
 | Anything else, in any one value | Text |
 
 An empty field is a missing value and decides nothing. A column with no value at all is text.
 
-A column kept as text is compared as text, so `00123` against `123` is a difference, and so is a twentieth digit. Two things stay as Polars reads them. Zeros after a decimal point are not kept: `10.50` and `10.5` are one number. The case of a boolean is not kept: `TRUE` and `true` are one value.
+A column kept as text is compared as text, so `00123` against `123` is a difference. A column read as a decimal is compared as the exact number, so a twentieth digit is a difference, and `162.590000000000000000` equals `162.59`. Two things stay as Polars reads them. Zeros after a decimal point are not kept: `10.50` and `10.5` are one number. The case of a boolean is not kept: `TRUE` and `true` are one value.
 
 An exponent is a way to write a number, so `1.5e3`, `1e5`, and `1.0E+5` are numbers. No program writes a float as digits around a capital `E` alone, so `1E5` is taken for a code, and its column stays text.
 

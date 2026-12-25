@@ -70,9 +70,10 @@ _KEPT_AS_TEXT: list[Any] = [
     pytest.param(["00", "0"], id="two-zeros"),
     pytest.param(["+5", "6"], id="plus-sign-on-an-integer"),
     pytest.param(["+0.5", "1.5"], id="plus-sign-on-a-decimal"),
-    pytest.param(["0.12345678901234567891", "0.5"], id="twenty-digits"),
-    pytest.param(["1234567890.123456789", "1.5"], id="nineteen-digits"),
-    pytest.param(["9007199254740993", "1.5"], id="integer-no-float-holds-among-decimals"),
+    pytest.param(["12345678901234567890.1234567890123456789", "0.5"], id="thirty-nine-digits"),
+    pytest.param(["0.12345678901234567891", "1e3"], id="exponent-among-twenty-digits"),
+    pytest.param(["0.12345678901234567891", "-0.0"], id="minus-zero-among-twenty-digits"),
+    pytest.param(["0.12345678901234567891", "+0.5"], id="plus-sign-among-twenty-digits"),
     pytest.param(["1234567890123456789012345678901234567890"], id="integer-past-128-bits"),
     pytest.param(["1e400", "1.5"], id="exponent-past-the-largest-float"),
     pytest.param(["1e-400", "1.5"], id="exponent-below-the-smallest-float"),
@@ -94,6 +95,18 @@ _READ_AS_NUMBERS: list[Any] = [
     pytest.param(["9007199254740992", "1.5"], pl.Float64, id="integer-a-float-holds"),
     pytest.param(["inf", "-inf", "NaN", "1.5"], pl.Float64, id="what-polars-writes-for-no-number"),
     pytest.param(["1.50000000000000000000"], pl.Float64, id="many-trailing-zeros"),
+    pytest.param(["0.12345678901234567891", "0.5"], pl.Decimal(38, 20), id="twenty-digits"),
+    pytest.param(["1234567890.123456789", "1.5", "-.5"], pl.Decimal(38, 9), id="nineteen-digits"),
+    pytest.param(
+        ["9007199254740993", "1.5", "5."],
+        pl.Decimal(38, 1),
+        id="integer-no-float-holds-among-decimals",
+    ),
+    pytest.param(
+        ["1234567890123456789.1234567890123456789", "7"],
+        pl.Decimal(38, 19),
+        id="thirty-eight-digits",
+    ),
     pytest.param(["TRUE", "false", "True"], pl.Boolean, id="booleans-in-any-case"),
 ]
 """Columns that lose nothing as a number or a boolean, and the type each is read as."""
@@ -126,11 +139,17 @@ class TestCsvTypes:
     def test_a_column_that_loses_nothing_is_read_as_its_type(
         self, tmp_path: Path, values: list[str], dtype: pl.DataType
     ) -> None:
-        """Ensure amounts stay numbers, so a tolerance applies, and that every value parses."""
+        """Ensure amounts stay numbers, so a tolerance applies, and that every value parses.
+
+        A number of more digits than a float holds is read as a decimal, which
+        holds each digit.
+        """
         column = _column(tmp_path, values)
 
         assert column.dtype == dtype
         assert column.null_count() == 0
+        if column.dtype.is_decimal():
+            assert column.to_list() == [Decimal(value) for value in values]
 
     @pytest.mark.parametrize("values", _PLAIN_TEXT)
     def test_a_column_with_other_text_is_text(self, tmp_path: Path, values: list[str]) -> None:
@@ -171,7 +190,7 @@ class TestCsvTypes:
             pytest.param("00150", pl.String, id="leading-zero"),
             pytest.param("1.5", pl.Float64, id="decimal"),
             pytest.param("9223372036854775808", pl.Int128, id="wide-integer"),
-            pytest.param("0.12345678901234567891", pl.String, id="twenty-digits"),
+            pytest.param("0.12345678901234567891", pl.Decimal(38, 20), id="twenty-digits"),
         ],
     )
     def test_a_value_past_the_first_rows_decides_the_type_too(
@@ -213,10 +232,11 @@ class TestCsvTypes:
             "a": pl.Float64,
             "b": pl.String,
             "c": pl.String,
-            "d": pl.String,
+            "d": pl.Decimal(38, 20),
             "e": pl.Int64,
         }
         assert frame["a"].to_list() == [1.5, 2.5]
+        assert frame["d"].to_list() == [Decimal("0.12345678901234567891"), Decimal("0.5")]
 
     def test_a_header_written_like_a_pattern_names_its_own_column(self, tmp_path: Path) -> None:
         """Ensure `^b$` is typed from its own values, and not from the column `b` it would match.
@@ -279,7 +299,9 @@ class TestCsvTypes:
         Python's own decimal arithmetic is the oracle. An integer column's
         values are written back as the same text. A float column's values are
         plain decimals, and the float Polars holds for each writes the same
-        number, so no two different numbers share a float.
+        number, so no two different numbers share a float. A decimal column's
+        values are digits and a point alone, and each is the number its text
+        writes, with its sign.
         """
         column = _column(tmp_path_factory.mktemp("types"), values)
 
@@ -289,6 +311,11 @@ class TestCsvTypes:
             for text, value in zip(values, column.to_list(), strict=True):
                 assert re.fullmatch(r"-?(0|[1-9][0-9]*)?(\.[0-9]*)?([eE][+-]?[0-9]+)?", text)
                 assert Decimal(text) == Decimal(repr(value))
+        elif column.dtype.is_decimal():
+            for text, value in zip(values, column.to_list(), strict=True):
+                assert re.fullmatch(r"-?((0|[1-9][0-9]*)(\.[0-9]*)?|\.[0-9]+)", text)
+                assert Decimal(text) == value
+                assert Decimal(text).is_signed() == value.is_signed()
         else:
             assert column.to_list() == values
             assert any(not _is_a_plain_number(text) for text in values)
@@ -330,7 +357,7 @@ class TestCsvTypesInAComparison:
         assert summary.column_mismatches == {"zip": 2, "acct": 2}
 
     def test_a_lost_digit_past_what_a_float_holds_is_reported(self, tmp_path: Path) -> None:
-        """Ensure two decimals of 20 digits that share a float are compared as text."""
+        """Ensure two decimals of 20 digits that share a float are compared digit by digit."""
         summary = self._run(
             tmp_path,
             "id,rate\n1,0.12345678901234567891\n",
@@ -338,6 +365,47 @@ class TestCsvTypesInAComparison:
         )
 
         assert summary.changed_count == 1
+
+    @pytest.mark.parametrize("long_side", ["source", "target"])
+    @pytest.mark.parametrize(
+        ("rules", "changed"),
+        [
+            pytest.param([], {"amt": 1}, id="no-rule"),
+            pytest.param(
+                [DiffRule(column_names=["amt"], absolute_tolerance=0.001)], {}, id="tolerance"
+            ),
+        ],
+    )
+    def test_amounts_beside_a_value_no_float_holds_compare_as_numbers(
+        self, tmp_path: Path, long_side: str, rules: list[DiffRule], changed: dict[str, int]
+    ) -> None:
+        """Ensure one value of 19 digits leaves the equal amounts beside it equal.
+
+        One file writes each amount as a float does, and the other with 18
+        decimals, one of which no float holds. That column is a decimal, so
+        `162.59` equals `162.590000000000000000`, the one cell that differs is
+        reported, and a tolerance forgives it. Read as text, as the column
+        once was in both files, every row differed and a tolerance did nothing.
+        """
+        short = "id,amt\n1,162.59\n2,0.5\n3,1.25\n"
+        long = "id,amt\n1,162.590000000000000000\n2,0.500000000000000000\n3,1.250000000000000001\n"
+        sides = (short, long) if long_side == "target" else (long, short)
+
+        summary = self._run(tmp_path, *sides, rules=rules)
+
+        assert {name: count for name, count in summary.column_mismatches.items() if count} == (
+            changed
+        )
+
+    def test_two_columns_of_decimals_compare_at_any_scale(self, tmp_path: Path) -> None:
+        """Ensure decimals written with 19 and with 21 places compare as the numbers they are."""
+        summary = self._run(
+            tmp_path,
+            "id,rate\n1,0.1234567890123456789\n2,7.0000000000000000001\n3,5\n",
+            "id,rate\n1,0.123456789012345678900\n2,7.000000000000000000101\n3,5.0\n",
+        )
+
+        assert summary.column_mismatches == {"rate": 1}
 
     def test_a_leading_zero_past_the_first_rows_is_reported(self, tmp_path: Path) -> None:
         """Ensure one `00150` on row 150 of 200 is found against `150`."""
