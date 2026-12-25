@@ -966,6 +966,55 @@ class TestPushdownFollows:
             with pytest.raises(ConfigError, match="only one of them carries a timezone"):
                 _refuse(config, source, target)
 
+    @pytest.mark.parametrize(
+        ("one", "other"),
+        [
+            pytest.param(pl.List(pl.Date()), pl.List(pl.String()), id="dates-against-text"),
+            pytest.param(
+                pl.Struct({"on": pl.Date()}), pl.Struct({"on": pl.String()}), id="a-struct"
+            ),
+            pytest.param(pl.List(pl.Int64()), pl.List(pl.Float64()), id="two-numbers"),
+            pytest.param(pl.Array(pl.Int32(), 2), pl.List(pl.Int64()), id="two-integers"),
+            pytest.param(pl.List(pl.Int64()), pl.List(pl.List(pl.Int64())), id="two-depths"),
+            pytest.param(pl.List(pl.Int64()), pl.String(), id="a-list-against-text"),
+        ],
+    )
+    def test_a_nested_column_whose_values_hold_two_types_is_refused(
+        self, one: pl.DataType, other: pl.DataType
+    ) -> None:
+        """Ensure pushdown compares no list or struct of two types, numbers included.
+
+        A local run compares each value inside by the rule its type follows.
+        DuckDB compared the lists whole, so `[9007199254740993]` matched the
+        float list `[9007199254740992.0]` in place and differed locally.
+        """
+        config = DiffConfig(primary_keys=["id"])
+
+        for source, target in (_schemas(one, other), _schemas(other, one)):
+            with pytest.raises(ConfigError) as caught:
+                _refuse(config, source, target)
+
+            message = str(caught.value)
+            assert "only when both are numeric" in message
+            assert "takes no cast_to" in message
+            assert "pushdown: false" in message
+
+    def test_a_flat_pair_is_refused_without_the_advice_for_a_nested_one(self) -> None:
+        """Ensure the refusal of text against a date names `cast_to` alone."""
+        with pytest.raises(ConfigError) as caught:
+            _refuse(DiffConfig(primary_keys=["id"]), *_schemas(pl.String(), pl.Date()))
+
+        assert str(caught.value).endswith("cast_to, or set strict_types: true.")
+
+    def test_a_list_against_an_array_of_one_type_passes(self) -> None:
+        """Ensure two sequences of one plain type reach the compiler, at any depth."""
+        config = DiffConfig(primary_keys=["id"])
+        lists = pl.List(pl.List(pl.Int64()))
+        arrays = pl.Array(pl.Int64(), (2, 2))
+
+        _refuse(config, *_schemas(lists, arrays))
+        _refuse(config, *_schemas(arrays, lists))
+
     def test_strict_types_leaves_a_zoned_pair_to_fail_as_type_drift(self) -> None:
         """Ensure `strict_types` fails the column instead, as a local run does."""
         config = DiffConfig(primary_keys=["id"], strict_types=True)

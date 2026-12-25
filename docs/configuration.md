@@ -105,7 +105,7 @@ A tolerance and a similarity limit follow the source's type. `absolute_tolerance
 
 Two NULLs still match under `treat_null_as_equal`, whatever the two types.
 
-Pushdown compares two different types only when both are numeric, and refuses any other pair. It also refuses a decimal against a float with no tolerance; see [Differences from a local run](pushdown.md#differences-from-a-local-run).
+Pushdown compares two different types only when both are numeric, and refuses any other pair. It also refuses a decimal against a float with no tolerance, and a list, an array, or a struct whose values hold two types, numbers included; see [Differences from a local run](pushdown.md#differences-from-a-local-run).
 
 With `strict_types: true`, a column whose two sides hold different types after normalization fails every row. A `cast_to` or `datetime_format` that brings both sides to one type keeps such a column comparable. Under `treat_null_as_equal`, two NULLs still match.
 

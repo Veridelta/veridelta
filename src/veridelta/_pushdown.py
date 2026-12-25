@@ -365,8 +365,23 @@ def type_drift_columns(
     return frozenset(drift)
 
 
+def _same_inside(source: object, target: object) -> bool:
+    """Whether two types hold one plain type at every depth, as a list and an array of it do."""
+    sequences = (pl.List, pl.Array)
+    if isinstance(source, sequences) and isinstance(target, sequences):
+        return _same_inside(source.inner, target.inner)
+    return source == target
+
+
 def _comparable_in_sql(source: pl.DataType, target: pl.DataType) -> bool:
-    """Whether a database compares the pair as a local run does: one type, or two numbers."""
+    """Whether a database compares the pair as a local run does: one type, or two numbers.
+
+    A list, an array, or a struct is one type only where the values inside
+    are, numbers included: a local run compares each value inside by the
+    rule its type follows, and a database converts the whole value.
+    """
+    if source.is_nested() or target.is_nested():
+        return _same_inside(source, target)
     if source.is_numeric() and target.is_numeric():
         return True
     return source.base_type() == target.base_type()
@@ -390,8 +405,10 @@ def refuse_mixed_pushdown_types(
     compare by value in both. A database rounds an integer or a decimal to
     compare it with a float, where a local run compares the two exactly, so
     the compiler writes that comparison for an integer `BIGINT` holds, and a
-    decimal or a wider integer needs a tolerance or a cast. `strict_types`
-    fails a pair of types in both.
+    decimal or a wider integer needs a tolerance or a cast. A list, an array,
+    or a struct is refused where a value inside holds two types, numbers
+    included, since the compiler writes no comparison of the values inside.
+    `strict_types` fails a pair of types in both.
 
     Raises:
         ConfigError: If a compared column holds two such types, or holds a
@@ -401,6 +418,7 @@ def refuse_mixed_pushdown_types(
         return
     mixed: list[str] = []
     rounded: list[str] = []
+    nested = False
     for rule in rules:
         source, target = _compared_dtypes(diff, rule, source_schema, target_schema)
         if source is None or target is None or source == target:
@@ -410,15 +428,24 @@ def refuse_mixed_pushdown_types(
         described = f"'{name}' ({source} in the source, {target} in the target)"
         if not _comparable_in_sql(source, target):
             mixed.append(described)
+            nested = nested or source.is_nested() or target.is_nested()
         elif not (rule.absolute_tolerance or rule.relative_tolerance) and _rounds(source, target):
             rounded.append(described)
     if mixed:
+        # No cast names a nested type, so such a column has one way less.
+        inside = (
+            " A list, an array, or a struct takes no cast_to, and counts as two types where "
+            "a value inside does, numbers included: compare such a column locally "
+            "(pushdown: false)."
+            if nested
+            else ""
+        )
         raise ConfigError(
             f"Pushdown compares two types only when both are numeric, and these columns "
             f"hold two other types: {', '.join(mixed)}. A database would convert one side "
             "by its own rules, where a local run converts the target to the source type "
             "and counts only a value that converts back to itself. Give each a rule with "
-            "cast_to, or set strict_types: true."
+            f"cast_to, or set strict_types: true.{inside}"
         )
     if rounded:
         raise ConfigError(

@@ -1093,6 +1093,31 @@ class TestMixedTypesParity:
         with pytest.raises(ConfigError, match=r"'val' \(.* in the source, .* in the target\)"):
             run_pushdown(DiffConfig(primary_keys=["id"]), src, tgt)
 
+    def test_it_refuses_a_list_whose_values_hold_two_types(self) -> None:
+        """Ensure a list of integers against a list of floats stops, where DuckDB compared it whole.
+
+        DuckDB rounds the integers to floats, so `9007199254740993` matched
+        the float `9007199254740992.0` in place, and a local run reports it.
+        """
+        src = pl.DataFrame({"id": [1, 2], "val": [[1], [9007199254740993]]})
+        tgt = pl.DataFrame({"id": [1, 2], "val": [[1.0], [9007199254740992.0]]})
+        config = DiffConfig(primary_keys=["id"])
+
+        assert DiffEngine(config, src.lazy(), tgt.lazy()).run().summary.changed_count == 1
+        with pytest.raises(ConfigError, match=r"takes no cast_to.*pushdown: false"):
+            run_pushdown(config, src, tgt)
+
+    def test_a_list_against_an_array_of_one_type_compares_by_value(self) -> None:
+        """Ensure two sequences of one plain type reach one verdict on both paths."""
+        src = pl.DataFrame({"id": [1, 2, 3], "val": [[1, 2], [3, 4], [5, 6]]})
+        tgt = src.with_columns(
+            pl.Series("val", [[1, 2], [3, 5], [5, 6]], dtype=pl.Array(pl.Int64, 2))
+        )
+
+        summary = assert_parity(DiffConfig(primary_keys=["id"]), src, tgt)
+
+        assert summary.column_mismatches == {"val": 1}
+
     def test_numbers_of_two_types_still_compare_by_value(self) -> None:
         """Ensure an integer and a float meet by value on both paths, as before."""
         src = pl.DataFrame({"id": [1, 2, 3], "val": [10, 20, 30]})
