@@ -401,7 +401,9 @@ class TestBigQueryConnector:
 
         assert "cell-1.5" not in str(info.value)
         assert info.value.quotes_data is False
-        assert info.value.__cause__ is failure
+        # Not chained: a traceback would print what the message leaves out.
+        assert info.value.__cause__ is None
+        assert info.value.__suppress_context__ is True
 
     def test_it_closes_once_and_then_refuses_work(self, mocker: MockerFixture) -> None:
         """Ensure close is idempotent and a closed connector says so."""

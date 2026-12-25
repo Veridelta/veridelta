@@ -94,7 +94,9 @@ def _run_arrow_query(
             query_type,
             time.perf_counter() - started,
         )
-        raise statement_failure(f"{backend} {query_type} statement", query_type, str(exc)) from exc
+        # Not chained: a traceback would print the driver's message, which the error leaves out.
+        failure = statement_failure(f"{backend} {query_type} statement", query_type, str(exc))
+        raise failure from None
     else:
         logger.info(
             "%s %s statement completed in %.3fs",
@@ -121,7 +123,8 @@ def _run_bigquery_query(client: Any, statement: str, job_config: Any, *, query_t
         logger.warning(
             "BigQuery %s statement failed after %.3fs", query_type, time.perf_counter() - started
         )
-        raise statement_failure(f"BigQuery {query_type} statement", query_type, str(exc)) from exc
+        failure = statement_failure(f"BigQuery {query_type} statement", query_type, str(exc))
+        raise failure from None
     logger.info(
         "BigQuery %s statement completed in %.3fs", query_type, time.perf_counter() - started
     )

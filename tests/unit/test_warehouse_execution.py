@@ -394,7 +394,10 @@ class TestSnowflakeExecution:
     def test_it_logs_a_warning_when_a_statement_fails(
         self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Ensure a driver failure is logged by round-trip and re-raised with its cause."""
+        """Ensure a driver failure is logged by round-trip and re-raised without its cause.
+
+        A traceback would print the driver's message, which the error leaves out.
+        """
         _session, cursor = _patch_snowflake_session(mocker, _arrow_table())
         failure = RuntimeError("SQL compilation error")
         cursor.execute.side_effect = failure
@@ -407,7 +410,8 @@ class TestSnowflakeExecution:
         ):
             connector.execute_pushdown("SELECT mismatch", query_type="mismatch")
 
-        assert info.value.__cause__ is failure
+        assert info.value.__cause__ is None
+        assert info.value.__suppress_context__ is True
 
         assert any(
             m.startswith("Snowflake mismatch statement failed after")
