@@ -128,5 +128,6 @@ Each of these choices has a record in `decisions/`, with what it was chosen over
 - [On Windows, the MCP server holds a MotherDuck connection with DuckDB's own settings](decisions/mcp-holds-motherduck-on-windows-with-duckdbs-own-settings.md)
 - [A soft cast counts only when it loses nothing](decisions/a-soft-cast-counts-only-when-it-loses-nothing.md)
 - [Pushdown casts only what a database converts as Polars does](decisions/pushdown-casts-only-what-a-database-converts-as-polars.md)
+- [Pushdown refuses the shorthand classes of a regular expression](decisions/pushdown-refuses-shorthand-regex-classes.md)
 
 Write a record with the `defend-decision` skill, in `.claude/skills/`, when a choice is non-obvious, likely to be questioned again, or made by an agent. A small choice needs none, and an old one is not backfilled.

@@ -31,6 +31,7 @@ from veridelta.connectors.sql import (
     VALUE_MAP_SOURCE_ALIAS,
     VALUE_MAP_TARGET_ALIAS,
     SampleQuery,
+    _dot_within_a_line,
     compile_database_partition_counts,
     compile_database_partition_range,
     compile_database_probe,
@@ -284,26 +285,26 @@ class TestStringLiteralEscaping:
         assert _read_literal(literal, dialect) == (value, "")
 
     def test_it_doubles_backslashes_for_warehouses_that_unescape_them(self) -> None:
-        r"""Ensure a regex class, a sentinel, and a map key reach the warehouse intact.
+        r"""Ensure a regex escape, a sentinel, and a map key reach the warehouse intact.
 
-        Unescaped, `\d` arrives in Snowflake or Databricks as `d`, and `\N`
+        Unescaped, `\.` arrives in Snowflake or Databricks as `.`, and `\N`
         as `N`, so the rule silently matches something else.
         """
         rule = DiffRule(
             column_names=["code"],
-            regex_replace={"\\d+": ""},
+            regex_replace={"\\.+": ""},
             null_values=["\\N"],
             value_map={"C:\\": "root"},
         )
 
         for compiler in (_snowflake(), _databricks()):
             sql = compiler.compile_column_predicate(rule, "code")
-            assert r"'\\d+'" in sql
+            assert r"'\\.+'" in sql
             assert r"'\\N'" in sql
             assert r"'C:\\'" in sql
 
         duckdb = _duckdb().compile_column_predicate(rule, "code")
-        assert r"'\d+'" in duckdb
+        assert r"'\.+'" in duckdb
         assert r"'\N'" in duckdb
         assert r"'C:\'" in duckdb
 
@@ -317,7 +318,7 @@ class TestStringLiteralEscaping:
         """
         rule = DiffRule(
             column_names=["code"],
-            regex_replace={"^\\$(\\d+)$": "$1", "(a)": "$${env:HOME}$1"},
+            regex_replace={"^\\$([0-9]+)$": "$1", "(a)": "$${env:HOME}$1"},
             null_values=["${system:user.name}"],
             value_map={"${spark.app.id}": "${env:HOME}"},
         )
@@ -329,7 +330,7 @@ class TestStringLiteralEscaping:
         assert "$" not in sql
         inner = "REGEXP_REPLACE(REGEXP_REPLACE(x, "
         pattern, rest = _read_literal(replace[len(inner) :], SQLDialect.DATABRICKS)
-        assert pattern == "^\\$(\\d+)$"
+        assert pattern == "^\\$([0-9]+)$"
         written, rest = _read_literal(rest[len(", ") :], SQLDialect.DATABRICKS)
         assert written == "$1"
         assert rest.startswith("), ")
@@ -2384,6 +2385,148 @@ _BACKSLASH_REFERENCE_DIALECTS = [SQLDialect.SNOWFLAKE, SQLDialect.DUCKDB, SQLDia
 r"""Dialects whose `REGEXP_REPLACE` reads a group reference as `\N`."""
 
 
+class TestRegexShorthandClasses:
+    r"""Validate that a class each engine reads its own way never reaches a statement.
+
+    Polars reads `\w`, `\d`, `\s`, and `\b` over every script, so `ü` is a
+    letter and a no-break space is a space. DuckDB reads them as ASCII, and
+    every other engine by its own rules, so one rule would give two verdicts.
+    """
+
+    @pytest.mark.parametrize(
+        ("pattern", "found", "written"),
+        [
+            pytest.param(r"\d+", r"\d", "[0-9]", id="digit"),
+            pytest.param(r"\D", r"\D", "[^0-9]", id="not-a-digit"),
+            pytest.param(r"^\w+@", r"\w", "[A-Za-z0-9_]", id="word"),
+            pytest.param(r"[\W_]+", r"\W", "[^A-Za-z0-9_]", id="not-a-word-inside-a-class"),
+            pytest.param(r"a\s*b", r"\s", r"[ \t\n\r\f\v]", id="space"),
+            pytest.param(r"\S+$", r"\S", r"[^ \t\n\r\f\v]", id="not-a-space"),
+            pytest.param(r"\\\d", r"\d", "[0-9]", id="after-an-escaped-backslash"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "dialect",
+        [dialect for dialect in SQLDialect if dialect is not SQLDialect.TSQL],
+        ids=str,
+    )
+    def test_a_shorthand_class_is_refused_with_the_class_to_write(
+        self, dialect: SQLDialect, pattern: str, found: str, written: str
+    ) -> None:
+        """Ensure the error names the class found and the explicit one that reads alike."""
+        rule = DiffRule(column_names=["name"], regex_replace={pattern: ""})
+
+        with pytest.raises(ConfigError) as caught:
+            SQLPushdownCompiler(dialect).compile_column_predicate(rule, "name")
+
+        message = str(caught.value)
+        assert message.startswith(f"regex_replace pattern {pattern!r} holds {found}, which")
+        assert f"Write the characters out, as in {written}," in message
+        assert message.endswith("or compare locally instead (pushdown: false).")
+
+    @pytest.mark.parametrize("pattern", [r"\bcat", r"cat\B"])
+    def test_a_word_boundary_is_refused_with_no_class_to_write(self, pattern: str) -> None:
+        """Ensure a boundary, which no class stands for, names what to match instead."""
+        rule = DiffRule(column_names=["name"], regex_replace={pattern: ""})
+
+        with pytest.raises(ConfigError, match="Match the characters beside the word instead"):
+            _duckdb().compile_column_predicate(rule, "name")
+
+    @pytest.mark.parametrize(
+        "pattern",
+        [
+            pytest.param(r"\\d", id="an-escaped-backslash-then-a-letter"),
+            pytest.param(r"[ \t\n]+", id="escapes-that-name-one-character"),
+            pytest.param(r"\$\.\(", id="escaped-punctuation"),
+            pytest.param("[0-9]+", id="an-explicit-class"),
+        ],
+    )
+    def test_any_other_escape_compiles(self, pattern: str) -> None:
+        """Ensure only the classes are refused, and a backslash that escapes one character stays."""
+        rule = DiffRule(column_names=["name"], regex_replace={pattern: ""})
+
+        assert "regexp_replace" in _duckdb().compile_column_predicate(rule, "name").lower()
+
+    def test_every_statement_that_rewrites_text_refuses_it(self) -> None:
+        """Ensure the counts and the value map proposals refuse the class, as the comparison does."""
+        rules = [DiffRule(column_names=["name"], regex_replace={r"\s+": " "}, cast_to="Int64")]
+        types = {"id": pl.Int64(), "name": pl.String()}
+
+        with pytest.raises(ConfigError, match="regex_replace pattern"):
+            _duckdb().compile_unparsed_query("s", ["id"], rules, is_source=True, types=types)
+        with pytest.raises(ConfigError, match="regex_replace pattern"):
+            _duckdb().compile_duplicate_key_query(
+                "s", ["name"], is_source=True, key_rules=rules, types=types
+            )
+
+    def test_sql_server_still_refuses_the_whole_rule_first(self) -> None:
+        """Ensure a dialect with no `REGEXP_REPLACE` gives its own reason."""
+        rule = DiffRule(column_names=["name"], regex_replace={r"\d": ""})
+
+        with pytest.raises(ConfigError, match="regex_replace cannot be pushed down to tsql"):
+            SQLPushdownCompiler(SQLDialect.TSQL).compile_column_predicate(rule, "name")
+
+
+class TestPostgresDot:
+    """Validate that `.` stops at a line break in Postgres, as it does in a local run.
+
+    Postgres reads `.` as any character, a line break included, where Polars
+    leaves the line break out. `^.*$` then emptied a value of two lines that a
+    local run keeps, so one rule gave two verdicts.
+    """
+
+    @pytest.mark.parametrize(
+        ("pattern", "written"),
+        [
+            pytest.param("^.*$", r"^[^\n]*$", id="a-dot"),
+            pytest.param("a.b.c", r"a[^\n]b[^\n]c", id="every-dot"),
+            pytest.param(r"a\.b", r"a\.b", id="an-escaped-dot-stays"),
+            pytest.param("[.]x.", r"[.]x[^\n]", id="a-dot-in-a-class-stays"),
+            pytest.param("[^.]+.", r"[^.]+[^\n]", id="a-dot-in-a-negated-class-stays"),
+            pytest.param("[].].", r"[].][^\n]", id="a-bracket-that-opens-a-class-is-text"),
+            pytest.param("[^].].", r"[^].][^\n]", id="a-bracket-after-a-caret-is-text"),
+            pytest.param("[[:alpha:].].", r"[[:alpha:].][^\n]", id="a-named-class-inside"),
+            pytest.param("[[:.]x.", r"[[:.]x[^\n]", id="a-named-class-left-open"),
+            pytest.param(r"[\].].", r"[\].][^\n]", id="an-escaped-bracket-in-a-class"),
+            pytest.param("(?s)a.b", "(?s)a.b", id="the-flag-that-lets-a-dot-cross-lines"),
+            pytest.param("(?is)a.b", "(?is)a.b", id="that-flag-among-others"),
+            pytest.param("(?i)a.b", r"(?i)a[^\n]b", id="another-flag"),
+            pytest.param("(?:a.)s.", r"(?:a[^\n])s[^\n]", id="a-group-that-sets-no-flag"),
+            pytest.param(r"\(?s.", r"\(?s[^\n]", id="an-escaped-parenthesis"),
+        ],
+    )
+    def test_a_dot_outside_a_class_leaves_out_the_line_break(
+        self, pattern: str, written: str
+    ) -> None:
+        r"""Ensure each `.` that Polars reads as any character is written as `[^\n]`."""
+        assert _dot_within_a_line(pattern) == written
+
+    def test_postgres_writes_the_pattern_that_way(self) -> None:
+        """Ensure the statement holds the rewritten pattern, as a literal Postgres reads as is."""
+        rule = DiffRule(column_names=["note"], regex_replace={"^.*$": ""})
+
+        sql = SQLPushdownCompiler(SQLDialect.POSTGRES).compile_column_predicate(rule, "note")
+
+        assert r""", '^[^\n]*$', '', 'g')""" in sql
+
+    @pytest.mark.parametrize(
+        "dialect",
+        [
+            dialect
+            for dialect in SQLDialect
+            if dialect not in {SQLDialect.POSTGRES, SQLDialect.TSQL}
+        ],
+        ids=str,
+    )
+    def test_the_other_dialects_keep_the_pattern(self, dialect: SQLDialect) -> None:
+        """Ensure only Postgres, whose `.` crosses lines, has its pattern rewritten."""
+        rule = DiffRule(column_names=["note"], regex_replace={"a.b": ""})
+
+        sql = SQLPushdownCompiler(dialect).compile_column_predicate(rule, "note")
+
+        assert "'a.b'" in sql
+
+
 class TestRegexReplacementReferences:
     r"""Validate that replacements are written the way each warehouse reads them.
 
@@ -2471,11 +2614,11 @@ class TestRegexReplacementReferences:
         literal rules, so a backslash doubled for the literal is undone first.
         """
         compiler = SQLPushdownCompiler(dialect)
-        rule = DiffRule(column_names=["phone"], regex_replace={r"(\d{3})-(\d{4})": "$1$2"})
+        rule = DiffRule(column_names=["phone"], regex_replace={r"([0-9]{3})\.([0-9]{4})": "$1$2"})
 
         sql = compiler._apply_regex_replace("x", rule)  # pyright: ignore[reportPrivateUsage]
 
-        pattern = compiler._literal(r"(\d{3})-(\d{4})")  # pyright: ignore[reportPrivateUsage]
+        pattern = compiler._literal(r"([0-9]{3})\.([0-9]{4})")  # pyright: ignore[reportPrivateUsage]
         prefix = f"REGEXP_REPLACE(x, {pattern}, "
         assert sql.startswith(prefix)
         replacement, rest = _read_literal(sql[len(prefix) :], dialect)

@@ -147,6 +147,8 @@ rules:
 
 Patterns use the regular expression syntax of Polars, which has no look-around and no backreferences, unlike Python's `re`.
 
+`\d`, `\w`, `\s`, and `\b` read every script in a local run: `ü` is a word character and a no-break space is a space. Pushdown refuses these four and their capital forms, since each database reads them over other characters. Write the characters out, as in `[0-9]` or `[A-Za-z0-9_]`, in a rule that both paths run; see [Text in SQL](pushdown.md#text-in-sql).
+
 A replacement refers to capture groups as Polars does: `$1` or `${1}`, with `$0` for the whole match and `$$` for a dollar sign. `$1a` refers to a group named `1a`; write `${1}a` for group 1 followed by `a`. A backslash in a replacement is plain text. Pushdown rewrites each reference for the warehouse's SQL; see [Rules in SQL](pushdown.md#rules-in-sql).
 
 ## Whitespace and case

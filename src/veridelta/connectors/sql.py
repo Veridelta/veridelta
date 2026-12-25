@@ -509,6 +509,88 @@ def _group_number(pattern: str, replacement: str, name: str) -> int:
     return number
 
 
+_SHORTHAND_CLASSES: Final[dict[str, str | None]] = {
+    "d": "[0-9]",
+    "D": "[^0-9]",
+    "w": "[A-Za-z0-9_]",
+    "W": "[^A-Za-z0-9_]",
+    "s": r"[ \t\n\r\f\v]",
+    "S": r"[^ \t\n\r\f\v]",
+    "b": None,
+    "B": None,
+}
+r"""Each shorthand class a pattern can hold after a backslash, and the characters to write instead.
+
+Polars reads `\d`, `\w`, `\s`, and the word boundary `\b` over every script:
+a full-width digit is a digit, `ü` is a letter, and a no-break space is a
+space. DuckDB reads each as ASCII, Postgres reads some by the database's
+locale, and no run has shown what the other engines read. The explicit class
+names its characters, so every engine and a local run read it alike. No class
+stands for a boundary.
+"""
+
+
+def _shorthand_class(pattern: str) -> str | None:
+    r"""Return the letter of the first shorthand class a pattern holds, or None.
+
+    A backslash escapes the character after it, so `\\d` is a backslash and
+    the letter `d`, and holds no class.
+    """
+    index = 0
+    while index < len(pattern) - 1:
+        if pattern[index] != "\\":
+            index += 1
+            continue
+        if pattern[index + 1] in _SHORTHAND_CLASSES:
+            return pattern[index + 1]
+        index += 2
+    return None
+
+
+_FLAG_GROUP: Final = re.compile(r"\(\?([A-Za-z]+)")
+"""The flags a group such as `(?is)` sets, at the parenthesis that opens it."""
+
+
+def _dot_within_a_line(pattern: str) -> str:
+    r"""Write each `.` of a Polars pattern so that Postgres stops it at a line break.
+
+    Polars reads `.` as any character but a line break, and Postgres as any
+    character. `[^\n]` reads in Postgres what `.` reads in Polars. A `.`
+    inside a class or after a backslash is text and stays, and so does every
+    `.` of a pattern that sets the `s` flag, which lets it cross lines in both.
+    """
+    written: list[str] = []
+    index = 0
+    in_class = False
+    while index < len(pattern):
+        char = pattern[index]
+        end = index + 1
+        if char == "\\":
+            end = index + 2
+        elif in_class:
+            named = pattern.find(":]", index + 2) if pattern.startswith("[:", index) else -1
+            if named != -1:
+                end = named + 2
+            elif char == "]":
+                in_class = False
+        elif char == "[":
+            in_class = True
+            # A `]` that opens a class, or follows its `^`, is text and does not close it.
+            end += pattern.startswith("^", end)
+            end += pattern.startswith("]", end)
+        elif char == ".":
+            written.append("[^\\n]")
+            index = end
+            continue
+        else:
+            flags = _FLAG_GROUP.match(pattern, index)
+            if flags is not None and "s" in flags.group(1):
+                return pattern
+        written.append(pattern[index:end])
+        index = end
+    return "".join(written)
+
+
 # Zero-width spaces and byte-order marks are not whitespace to Polars, so they stay out.
 _WHITESPACE_CHARACTERS: Final = (
     "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
@@ -2758,12 +2840,41 @@ class SQLPushdownCompiler:
             )
         wrapped = expr
         for pattern, replacement in rule.regex_replace.items():
+            self._refuse_shorthand(pattern)
             written = self._regex_replacement(pattern, replacement)
+            if self.dialect is SQLDialect.POSTGRES:
+                pattern = _dot_within_a_line(pattern)
             wrapped = (
                 f"REGEXP_REPLACE({wrapped}, {self._literal(pattern)}, "
                 f"{self._literal(written)}{flags})"
             )
         return wrapped
+
+    @staticmethod
+    def _refuse_shorthand(pattern: str) -> None:
+        """Refuse a pattern that holds a class each engine reads over other characters.
+
+        Raises:
+            ConfigError: If the pattern holds a shorthand class or a word
+                boundary. The error names the explicit class to write.
+        """
+        letter = _shorthand_class(pattern)
+        if letter is None:
+            return
+        explicit = _SHORTHAND_CLASSES[letter]
+        remedy = (
+            "Match the characters beside the word instead, such as a space or the start of "
+            "the text,"
+            if explicit is None
+            else f"Write the characters out, as in {explicit},"
+        )
+        raise ConfigError(
+            f"regex_replace pattern {pattern!r} holds \\{letter}, which SQL pushdown cannot "
+            "read as a local run does: a local run reads it over every script, so that a "
+            "letter such as 'ü' is a word character, and each database reads it by its own "
+            f"rules. {remedy} which both read alike, or compare locally instead "
+            "(pushdown: false)."
+        )
 
     def _regex_replacement(self, pattern: str, replacement: str) -> str:
         """Rewrite a Polars replacement in the dialect's replacement syntax.

@@ -176,7 +176,7 @@ def _regex_plain() -> Case:
         primary_keys=["id"],
         rules=[
             DiffRule(column_names=["sku"], regex_replace={"-": "", "[^A-Za-z0-9]": ""}),
-            DiffRule(column_names=["phone"], regex_replace={"\\(|\\)": "", "\\s+": " "}),
+            DiffRule(column_names=["phone"], regex_replace={"\\(|\\)": "", "[ \\t]+": " "}),
         ],
     )
     return Case("regex_plain", diff, source, target)

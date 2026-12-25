@@ -1459,9 +1459,151 @@ class TestEdgeCaseParity:
         assert summary.changed_count == expected_changed
 
     @pytest.mark.parametrize(
+        ("pattern", "source", "target", "expected_changed"),
+        [
+            pytest.param("^.*$", "a\nb", "", 1, id="a-dot-stops-at-a-line-break"),
+            pytest.param("^.*$", "ab", "", 0, id="a-dot-reads-one-line"),
+            pytest.param("b.c", "ab\ncd", "ad", 1, id="a-dot-between-two-lines"),
+            pytest.param("(?s)b.c", "ab\ncd", "ad", 0, id="a-dot-told-to-cross-lines"),
+            pytest.param("[^a]", "a\nb", "a", 0, id="a-negated-class-reads-a-line-break"),
+            pytest.param("\\.", "a.b\nc", "ab\nc", 0, id="an-escaped-dot"),
+            pytest.param("[.]", "a.b\nc", "ab\nc", 0, id="a-dot-in-a-class"),
+            pytest.param("b$", "ab\n", "a\n", 1, id="an-end-anchor-is-the-end-of-the-text"),
+            pytest.param("^b", "a\nb", "a\n", 1, id="a-start-anchor-is-the-start-of-the-text"),
+        ],
+    )
+    def test_it_agrees_on_patterns_over_text_of_several_lines(
+        self, pattern: str, source: str, target: str, expected_changed: int
+    ) -> None:
+        """Ensure a `.` and an anchor read a line break in a database as in a local run.
+
+        Postgres read `.` as any character, a line break included, so `^.*$`
+        emptied a value of two lines and matched an empty target, where a local
+        run keeps the value and reports the row.
+        """
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [target]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[DiffRule(column_names=["value"], regex_replace={pattern: ""})],
+        )
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.changed_count == expected_changed
+
+    @pytest.mark.parametrize(
+        ("pattern", "source"),
+        [
+            pytest.param("(?i)é", "É", id="an-accented-letter"),
+            pytest.param("(?i)straße", "STRAßE", id="a-word"),
+        ],
+    )
+    def test_it_agrees_on_a_pattern_that_ignores_case(self, pattern: str, source: str) -> None:
+        """Ensure `(?i)` pairs a letter with its other case in a database as in a local run."""
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [""]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[DiffRule(column_names=["value"], regex_replace={pattern: ""})],
+        )
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.changed_count == 0
+
+    @pytest.mark.only_on("postgres", reason="It pins how Postgres itself folds case.")
+    def test_postgres_folds_a_letter_to_one_other_case_where_polars_folds_by_unicode(self) -> None:
+        """Ensure the one known difference under `(?i)` stays as the pushdown guide says.
+
+        Polars folds case as Unicode does, so `k` also reads the Kelvin sign.
+        Postgres pairs a letter only with its upper and lower case.
+        """
+        src = pl.DataFrame({"id": [1], "value": ["\u212a"]})
+        tgt = pl.DataFrame({"id": [1], "value": [""]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[DiffRule(column_names=["value"], regex_replace={"(?i)k": ""})],
+        )
+
+        local = run_local(config, src, tgt)
+        pushdown, _ = run_pushdown(config, src, tgt)
+
+        assert local.summary.changed_count == 0
+        assert pushdown.summary.changed_count == 1
+
+    @pytest.mark.parametrize(
+        ("pattern", "source", "target", "expected_changed"),
+        [
+            pytest.param("[^A-Za-z0-9_]", "Müller", "M?ller", 0, id="a-letter-outside-ascii"),
+            pytest.param("[^A-Za-z0-9_]+", "São Paulo", "S Paulo", 1, id="a-run-outside-ascii"),
+            pytest.param("[^0-9]", "a\uff11b2", "2", 0, id="a-full-width-digit-is-no-digit"),
+            pytest.param("[0-9]", "\u06612", "\u0661", 0, id="an-arabic-digit-stays"),
+            pytest.param(
+                "[^ \\t\\n\\r\\f\\v]+", "a\u00a0b c", " ", 0, id="a-no-break-space-is-no-space"
+            ),
+            pytest.param(
+                "[ \\t\\n\\r\\f\\v]", "a\u00a0b c", "a\u00a0bc", 0, id="only-ascii-spaces-go"
+            ),
+            pytest.param("[üé]", "Müller é", "Mller ", 0, id="letters-named-in-a-class"),
+            pytest.param("^.", "éa", "xa", 0, id="a-dot-is-one-character"),
+            pytest.param("é+$", "caféé", "caf", 0, id="a-repeated-letter"),
+        ],
+    )
+    def test_it_agrees_on_explicit_classes_over_text_outside_ascii(
+        self, pattern: str, source: str, target: str, expected_changed: int
+    ) -> None:
+        r"""Ensure a class that names its characters reads the same text in both engines.
+
+        This is the class the refusal of `\w`, `\d`, and `\s` tells a user to
+        write. Accented letters, digits of other scripts, and a no-break
+        space are the text those shorthand classes read two ways.
+        """
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [target]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[DiffRule(column_names=["value"], regex_replace={pattern: ""})],
+        )
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.changed_count == expected_changed
+
+    @pytest.mark.parametrize(
+        ("pattern", "source", "target", "local_changed"),
+        [
+            pytest.param("\\W", "Müller", "M?ller", 1, id="word"),
+            pytest.param("\\D", "\uff11", "", 1, id="digit"),
+            pytest.param("\\s", "a\u00a0b", "ab", 0, id="space"),
+            pytest.param("\\bx", "éx", "éx", 0, id="boundary"),
+        ],
+    )
+    def test_pushdown_refuses_a_shorthand_class_that_a_local_run_reads(
+        self, pattern: str, source: str, target: str, local_changed: int
+    ) -> None:
+        r"""Ensure pushdown stops on `\W`, `\D`, `\s`, and `\b`, which a local run reads by Unicode.
+
+        DuckDB reads each as ASCII. It dropped the `ü` of `Müller` as no word
+        character and so matched `M?ller`, where a local run reports the row.
+        """
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [target]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[DiffRule(column_names=["value"], regex_replace={pattern: ""})],
+        )
+
+        local = run_local(config, src, tgt)
+        with pytest.raises(ConfigError, match=r"^regex_replace pattern .* holds "):
+            run_pushdown(config, src, tgt)
+
+        assert local.summary.changed_count == local_changed
+
+    @pytest.mark.parametrize(
         ("pattern", "replacement", "source", "target", "expected_changed"),
         [
-            pytest.param(r"(\d{3})-(\d{4})", "$1$2", "555-1234", "5551234", 0, id="numbered"),
+            pytest.param(r"([0-9]{3})-([0-9]{4})", "$1$2", "555-1234", "5551234", 0, id="numbered"),
             pytest.param(
                 r"([a-z]+)@([a-z]+)", "$2.$1", "ada@lovelace", "lovelace.ada", 0, id="swap"
             ),
