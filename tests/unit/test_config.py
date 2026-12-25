@@ -265,6 +265,14 @@ class TestYAMLConfigurationParsing:
         assert (source.path, source.format) == ("a.parquet", "parquet")
         assert (target.path, target.format) == ("b.data", "parquet")
 
+    def test_a_key_that_is_a_list_is_left_to_yaml(self, tmp_path: Path) -> None:
+        """Ensure a key that is no single value gets YAML's own refusal, and no repeat check."""
+        with pytest.raises(ConfigError, match="found unhashable key"):
+            _load_yaml(
+                tmp_path,
+                "source: {path: a.csv}\ntarget: {path: b.csv}\nprimary_keys: [id]\n? [a, b]\n: 1\n",
+            )
+
     def test_the_same_key_in_two_mappings_is_no_repeat(self, tmp_path: Path) -> None:
         """Ensure a key is compared only with the others of its own mapping."""
         _, source, target = _load_yaml(
