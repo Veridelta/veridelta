@@ -11,15 +11,20 @@ to differ are left out on purpose, so a failure is a real divergence:
 - text is ASCII: DuckDB folds case differently on other scripts;
 - regular expressions avoid `\d`, `\w`, and look-around, whose meaning varies
   by engine;
-- no column is cast between float and text, or cast leniently, since each
-  engine spells those conversions its own way;
+- a cast draws only text both engines read as one value, so no `inf`, no day
+  written `2026-1-5`, and no seventh fraction digit, which pushdown counts as
+  text that does not convert;
+- no cast pushdown refuses, such as a date to its day number, or a float to
+  text beside a column of another type;
 - no Categorical, Enum, Duration, Null, nanosecond, or non-UTC timezone dtypes,
   which the DuckDB harness cannot round-trip faithfully;
 - no rule field the backend's pushdown refuses, such as `datetime_format` on
   Postgres or `max_levenshtein_distance` on both backends, which
   `comparison_cases` drops when told to;
 - no NaN or infinity when the backend's floats cannot hold them, as on SQL
-  Server, when `comparison_cases` is told so.
+  Server, when `comparison_cases` is told so;
+- no subnormal float, such as `2e-313`: Postgres stops on arithmetic that
+  underflows, as a relative tolerance on such a number does.
 """
 
 from collections.abc import Callable
@@ -122,14 +127,26 @@ def _datetime_drift(draw: st.DrawFn, value: Any) -> Any:
     )
 
 
+_NUMBER_CASTS: Final = ("Int64", "Float64", "String", "Boolean")
+"""The `cast_to` targets a number or a boolean reaches alike in both engines."""
+
+
+def _casts(*targets: str) -> st.SearchStrategy[dict[str, Any]]:
+    """A rule that casts to one of the targets, sometimes with null equality."""
+    return st.fixed_dictionaries(
+        {"cast_to": st.sampled_from(targets)}, optional={"treat_null_as_equal": st.just(True)}
+    )
+
+
 def _numeric_rules(sentinel: object) -> st.SearchStrategy[dict[str, Any]]:
-    """Rules for numbers: tolerances, a typed null sentinel, and null equality."""
+    """Rules for numbers: tolerances, a typed null sentinel, null equality, and a cast."""
     return st.one_of(
         st.just({}),
         st.fixed_dictionaries({"absolute_tolerance": st.sampled_from([0.5, 1.0, 2.0])}),
         st.fixed_dictionaries({"relative_tolerance": st.sampled_from([0.1, 0.5])}),
         st.just({"null_values": [sentinel]}),
         st.just({"treat_null_as_equal": True}),
+        _casts(*_NUMBER_CASTS),
     )
 
 
@@ -174,12 +191,133 @@ def _text_rules(draw: st.DrawFn) -> dict[str, Any]:
         fields["null_values"] = draw(st.sampled_from([["N/A"], [""]]))
     if draw(st.booleans()):
         fields["treat_null_as_equal"] = True
+    # Most drawn text is no number and no date, so both engines stop on it alike.
+    if draw(st.integers(0, 3)) == 0:
+        fields["cast_to"] = draw(
+            st.sampled_from(["Int64", "Float64", "String", "Boolean", "Date", "Datetime"])
+        )
     return fields
 
 
 _TEMPORAL_RULES: st.SearchStrategy[dict[str, Any]] = st.one_of(
     st.just({}), st.just({"treat_null_as_equal": True})
 )
+
+_BOOLEAN_RULES: st.SearchStrategy[dict[str, Any]] = st.one_of(
+    _TEMPORAL_RULES, _casts(*_NUMBER_CASTS)
+)
+
+_DATE_RULES: st.SearchStrategy[dict[str, Any]] = st.one_of(
+    _TEMPORAL_RULES, _casts("String", "Date", "Datetime")
+)
+
+_GARBLED_NUMBER: Final = "1,5"
+"""Text neither engine reads as a number."""
+
+
+@st.composite
+def _integer_text(draw: st.DrawFn) -> str:
+    """Draw an integer written as text: plain, signed, zero-padded, or at the 64-bit ends."""
+    number = draw(st.integers(-1000, 1000))
+    return draw(
+        st.sampled_from(
+            [
+                str(number),
+                f"{number:+d}",
+                f"{number:06d}",
+                "9223372036854775807",
+                "-9223372036854775808",
+            ]
+        )
+    )
+
+
+def _integer_text_drift(draw: st.DrawFn, value: Any) -> Any:
+    """Change written integer text: another number, another spelling, or text no cast reads."""
+    return draw(
+        st.sampled_from(
+            [
+                str(int(value) + 1),
+                f"{int(value):+d}",
+                f"{value}.5",
+                f" {value}",
+                "9223372036854775808",
+                _GARBLED_NUMBER,
+            ]
+        )
+    )
+
+
+@st.composite
+def _float_text(draw: st.DrawFn) -> str:
+    """Draw a float written as text: plain, with an exponent, or with a bare decimal point."""
+    number = draw(
+        st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False, allow_subnormal=False)
+    )
+    whole = draw(st.integers(-1000, 1000))
+    return draw(
+        st.sampled_from(
+            [
+                repr(number),
+                f"{number:.3e}",
+                f"{number:.2E}",
+                f"{number:+.4f}",
+                f"{whole}.",
+                f".{abs(whole)}",
+                str(whole),
+            ]
+        )
+    )
+
+
+def _float_text_drift(draw: st.DrawFn, value: Any) -> Any:
+    """Change written float text: another number, another spelling, or text no cast reads."""
+    number = float(value)
+    return draw(
+        st.sampled_from(
+            [
+                repr(number + 1.0),
+                f"{number:.17e}",
+                f"{value} ",
+                _GARBLED_NUMBER,
+            ]
+        )
+    )
+
+
+def _date_text_drift(draw: st.DrawFn, value: Any) -> Any:
+    """Change a written date: the next day, another form, or a day its month lacks."""
+    day = date.fromisoformat(value)
+    return draw(
+        st.sampled_from(
+            [
+                (day + timedelta(days=1)).isoformat(),
+                f"{day:%d/%m/%Y}",
+                f"{day:%Y-%m}-31",
+                f"{day:%Y}-02-30",
+            ]
+        )
+    )
+
+
+@st.composite
+def _moment_text(draw: st.DrawFn) -> str:
+    """Draw a timestamp as the text a cast reads, with up to six fraction digits."""
+    moment = draw(st.datetimes(min_value=datetime(2000, 1, 1), max_value=datetime(2030, 12, 31)))
+    digits = draw(st.integers(0, 6))
+    text = f"{moment:%Y-%m-%dT%H:%M:%S}.{moment.microsecond:06d}"
+    return text[:19] if digits == 0 else text[: 20 + digits]
+
+
+def _moment_text_drift(draw: st.DrawFn, value: Any) -> Any:
+    """Change a written timestamp: another moment, a space for the `T`, or an offset."""
+    text = str(value)
+    return draw(
+        st.sampled_from(
+            [draw(_moment_text()), text.replace("T", " "), f"{text}+00:00", f"{text[:17]}00"]
+        )
+    )
+
 
 _STAMP_FORMAT = "%Y-%m-%d %H:%M:%S.%f"
 
@@ -228,7 +366,7 @@ KINDS: dict[str, _Kind] = {
     "float64": _Kind(
         pl.Float64(),
         st.one_of(
-            st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False),
+            st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False, allow_subnormal=False),
             st.sampled_from([float("nan"), float("inf"), float("-inf"), -0.0]),
         ),
         _float_drift,
@@ -242,6 +380,7 @@ KINDS: dict[str, _Kind] = {
             st.just({}),
             st.fixed_dictionaries({"absolute_tolerance": st.sampled_from([0.5, 1.0])}),
             st.just({"treat_null_as_equal": True}),
+            _casts(*_NUMBER_CASTS),
         ),
         sibling=pl.Decimal(12, 4),
     ),
@@ -249,15 +388,26 @@ KINDS: dict[str, _Kind] = {
         pl.Boolean(),
         st.booleans(),
         lambda _draw, value: not value,
-        _TEMPORAL_RULES,
+        _BOOLEAN_RULES,
     ),
     "text": _Kind(pl.String(), st.text(_TEXT_ALPHABET, max_size=6), _text_drift, _text_rules()),
     "date": _Kind(
         pl.Date(),
         st.dates(min_value=date(2000, 1, 1), max_value=date(2030, 12, 31)),
         _date_drift,
-        _TEMPORAL_RULES,
+        _DATE_RULES,
     ),
+    "integer_text": _Kind(
+        pl.String(), _integer_text(), _integer_text_drift, _casts("Int64", "Float64")
+    ),
+    "float_text": _Kind(pl.String(), _float_text(), _float_text_drift, _casts("Float64")),
+    "date_text": _Kind(
+        pl.String(),
+        st.dates(min_value=date(2000, 1, 1), max_value=date(2030, 12, 31)).map(date.isoformat),
+        _date_text_drift,
+        _casts("Date"),
+    ),
+    "moment_text": _Kind(pl.String(), _moment_text(), _moment_text_drift, _casts("Datetime")),
     "stamp_text": _Kind(
         pl.String(),
         _stamp_text(),
@@ -271,7 +421,7 @@ KINDS: dict[str, _Kind] = {
         pl.Datetime("us"),
         st.datetimes(min_value=datetime(2000, 1, 1), max_value=datetime(2030, 12, 31)),
         _datetime_drift,
-        _TEMPORAL_RULES,
+        _DATE_RULES,
     ),
 }
 """Every column type the fuzzer generates, by name."""
@@ -279,7 +429,7 @@ KINDS: dict[str, _Kind] = {
 _FINITE_FLOAT64 = _Kind(
     pl.Float64(),
     st.one_of(
-        st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False),
+        st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False, allow_subnormal=False),
         st.just(-0.0),
     ),
     _finite_float_drift,

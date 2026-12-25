@@ -80,6 +80,7 @@ from veridelta._resolution import (
     rules_applied,
     shadowed_rules,
     skipped_settings,
+    uncastable_error,
     unconverted_values_error,
     unparsed_values_error,
     unusable_sentinel_error,
@@ -1094,11 +1095,7 @@ class DiffEngine:
         if rule["cast_to"]:
             target = rule["cast_to"]
             if target in UNCASTABLE.get(type(dtype), frozenset()):
-                raise ConfigError(
-                    f"Column '{column}' sets cast_to='{target}', but holds {dtype}, which "
-                    f"cannot be cast to {target}. Convert it where it is read, such as in "
-                    "a database query."
-                )
+                raise uncastable_error(column, target, dtype)
             expr = cast_expr(expr, dtype, CAST_TARGETS[target], strict=strict)
         return expr.alias(column)
 

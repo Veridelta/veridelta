@@ -602,6 +602,42 @@ class TestDuckDBPushdown:
         assert pushdown.summary.model_dump() == local.summary.model_dump()
         assert {key: getattr(pushdown.summary, key) for key in expected} == expected
 
+    @pytest.mark.parametrize(
+        ("rule", "match"),
+        [
+            pytest.param(
+                {"cast_to": "String"},
+                "cast_to='String' on Time, which pushdown cannot convert as a local run does",
+                id="cast-to-text",
+            ),
+            pytest.param(
+                {"pad_zeros": 3},
+                "sets pad_zeros, which writes Time as text, and a database writes it another way",
+                id="padded",
+            ),
+        ],
+    )
+    def test_it_refuses_to_write_a_time_of_day_as_text(
+        self, tmp_path: Path, rule: dict[str, Any], match: str
+    ) -> None:
+        """Ensure pushdown stops where DuckDB and Polars write one value as two texts.
+
+        Polars writes `10:00:00.5` without its fraction, so a local run
+        matches it with `10:00:00.7`, which DuckDB tells apart.
+        """
+        database = _duckdb(
+            tmp_path / "warehouse.duckdb",
+            "CREATE TABLE legacy AS SELECT 1 AS id, TIME '10:00:00.5' AS at",
+            "CREATE TABLE modern AS SELECT 1 AS id, TIME '10:00:00.7' AS at",
+        )
+        config = DiffConfig(primary_keys=["id"], rules=[DiffRule(column_names=["at"], **rule)])
+
+        local = DiffEngine.run_from_configs(config, *_sides(database, pushdown=False))
+        with pytest.raises(ConfigError, match=match):
+            DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
+
+        assert local.summary.is_match is True
+
     def test_it_counts_repeated_keys_exactly_under_a_column_collation(self, tmp_path: Path) -> None:
         """Ensure the keys `A` and `a` in one `NOCASE` column are two keys, as locally."""
         database = _duckdb(

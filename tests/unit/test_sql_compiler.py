@@ -45,7 +45,7 @@ from veridelta.connectors.sql import (
     compile_postgres_text_select,
 )
 from veridelta.exceptions import ConfigError, ConnectorError
-from veridelta.models import DiffRule
+from veridelta.models import CastTarget, DiffRule
 
 pytestmark = [pytest.mark.unit, pytest.mark.fast]
 
@@ -1416,11 +1416,80 @@ class TestCastCompilation:
         """
         rule = DiffRule(column_names=["n"], pad_zeros=4, cast_to="Int64")
 
-        sql = _snowflake().compile_column_predicate(
+        sql = _duckdb().compile_column_predicate(
             rule, "n", source_dtype=pl.Float64(), target_dtype=pl.Float64()
         )
 
         assert "FLOOR" not in sql
+
+    @pytest.mark.parametrize(
+        "dialect",
+        [
+            SQLDialect.SNOWFLAKE,
+            SQLDialect.DATABRICKS,
+            SQLDialect.BIGQUERY,
+            SQLDialect.TSQL,
+            SQLDialect.REDSHIFT,
+        ],
+        ids=str,
+    )
+    @pytest.mark.parametrize("target", ["Int64", "Float64", "Date", "Datetime"])
+    def test_a_dialect_that_cannot_test_text_refuses_to_cast_it(
+        self, dialect: SQLDialect, target: CastTarget
+    ) -> None:
+        """Ensure text reaches a number or a date only where a run counts what does not convert.
+
+        A database's own cast reads text Polars refuses, such as `'1.5'` as
+        an integer, so the two engines would reach two verdicts.
+        """
+        rule = DiffRule(column_names=["n"], cast_to=target)
+
+        with pytest.raises(
+            ConfigError, match=r"^cast_to cannot be pushed down to .* column of text"
+        ):
+            SQLPushdownCompiler(dialect).compile_column_predicate(
+                rule, "n", source_dtype=pl.String(), target_dtype=pl.Int64()
+            )
+
+    def test_padded_text_is_refused_as_stored_text_is(self) -> None:
+        """Ensure `pad_zeros` ahead of the cast counts as text, whatever the column stores."""
+        rule = DiffRule(column_names=["n"], pad_zeros=4, cast_to="Int64")
+
+        with pytest.raises(ConfigError, match=r"^cast_to cannot be pushed down to snowflake"):
+            _snowflake().compile_column_predicate(rule, "n")
+
+    @pytest.mark.parametrize("target", ["String", "Boolean"])
+    def test_text_still_casts_to_a_type_that_reads_no_number(self, target: CastTarget) -> None:
+        """Ensure the refusal covers only the targets a database parses text into."""
+        rule = DiffRule(column_names=["n"], cast_to=target)
+
+        sql = _snowflake().compile_column_predicate(
+            rule, "n", source_dtype=pl.String(), target_dtype=pl.String()
+        )
+
+        assert f'CAST("src"."n" AS {"VARCHAR" if target == "String" else "BOOLEAN"})' in sql
+
+    def test_a_column_of_unknown_type_casts_as_written(self) -> None:
+        """Ensure a side with no probed type compiles, since the refusal reads the type."""
+        rule = DiffRule(column_names=["n"], cast_to="Int64")
+
+        assert 'CAST("src"."n" AS BIGINT)' in _snowflake().compile_column_predicate(rule, "n")
+
+    @pytest.mark.parametrize(
+        ("target", "keyword"), [("Int64", "BIGINT"), ("Float64", "DOUBLE PRECISION")]
+    )
+    def test_postgres_casts_a_boolean_to_a_number_through_an_integer(
+        self, target: CastTarget, keyword: str
+    ) -> None:
+        """Ensure a boolean reaches `BIGINT`, which Postgres casts it to only from `INTEGER`."""
+        rule = DiffRule(column_names=["on"], cast_to=target)
+
+        sql = _postgres().compile_column_predicate(
+            rule, "on", source_dtype=pl.Boolean(), target_dtype=pl.Int64()
+        )
+
+        assert f'CAST(CAST("src"."on" AS INTEGER) AS {keyword})' in sql
+        assert f'CAST("tgt"."on" AS {keyword})' in sql
 
     def test_it_leaves_an_integer_cast_alone(self) -> None:
         """Ensure a source of whole numbers skips the truncation guard."""
@@ -1643,6 +1712,151 @@ class TestUnparsedQuery:
             SQLPushdownCompiler(dialect).compile_unparsed_query("t", ["id"], rules, is_source=True)
 
 
+class TestUnconvertedCounts:
+    """Validate the count of values a `cast_to` cannot read, which stops a run as locally."""
+
+    _TYPES: dict[str, pl.DataType] = {  # noqa: RUF012
+        "id": pl.Int64(),
+        "code": pl.String(),
+        "ratio": pl.Float64(),
+        "price": pl.Decimal(38, 2),
+        "cents": pl.Decimal(20, 2),
+        "big": pl.UInt64(),
+        "n": pl.Int32(),
+    }
+
+    def test_duckdb_tests_text_with_a_pattern_and_a_cast_that_cannot_fail(self) -> None:
+        """Ensure text counts unless it fits the pattern and the type's range."""
+        rules = [DiffRule(column_names=["code"], cast_to="Int64", null_values=["N/A"])]
+
+        query = _duckdb().compile_unparsed_query(
+            "s", ["id"], rules, is_source=True, types=self._TYPES
+        )
+
+        assert query is not None
+        text = (
+            """CASE WHEN ("src"."code" COLLATE C) IN (('N/A' COLLATE C)) """
+            """THEN NULL ELSE "src"."code" END"""
+        )
+        assert query.statement == (
+            f"SELECT COALESCE(SUM(CASE WHEN {text} IS NOT NULL AND NOT "
+            f"(regexp_full_match({text}, '[+-]?[0-9]+') AND TRY_CAST({text} AS BIGINT) "
+            'IS NOT NULL) THEN 1 ELSE 0 END), 0) AS "_veridelta_unparsed_0" FROM "s" AS "src"'
+        )
+        assert query.columns == ()
+        assert query.casts == (("code", "Int64"),)
+
+    @pytest.mark.parametrize(
+        ("target", "expected"),
+        [
+            ("Int64", "CAST({0} AS NUMERIC) BETWEEN -9223372036854775808 AND 9223372036854775807"),
+            ("Float64", "ABS(CAST({0} AS NUMERIC)) < 1e308 AND (CAST({0} AS NUMERIC) = 0 OR"),
+            ("Date", "EXTRACT(MONTH FROM make_date(CAST(SUBSTR({0}, 1, 4) AS INTEGER), "),
+            ("Datetime", "EXTRACT(MONTH FROM make_date(CAST(SUBSTR({0}, 1, 4) AS INTEGER), "),
+        ],
+    )
+    def test_postgres_tests_text_with_arithmetic_behind_the_pattern(
+        self, target: CastTarget, expected: str
+    ) -> None:
+        """Ensure Postgres, which has no `TRY_CAST`, runs each further test only on fitting text."""
+        rules = [DiffRule(column_names=["code"], cast_to=target)]
+
+        query = _postgres().compile_unparsed_query(
+            "t", ["id"], rules, is_source=False, types=self._TYPES
+        )
+
+        assert query is not None
+        text = """(CASE WHEN "tgt"."code" IS NULL THEN NULL ELSE concat("tgt"."code") END COLLATE "default")"""
+        assert f"AND NOT (CASE WHEN {text} ~ '^(" in query.statement
+        assert f")$' THEN {expected.format(text)}" in query.statement
+        assert " ELSE FALSE END) THEN 1 ELSE 0 END" in query.statement
+        assert query.casts == (("code", target),)
+
+    @pytest.mark.parametrize("compiler", [_duckdb(), _postgres()], ids=["duckdb", "postgres"])
+    def test_a_number_cast_to_an_integer_is_tested_against_the_range(
+        self, compiler: SQLPushdownCompiler
+    ) -> None:
+        """Ensure a float, a decimal, or an unsigned integer past 64 signed bits is counted."""
+        rules = [
+            DiffRule(column_names=["ratio"], cast_to="Int64"),
+            DiffRule(column_names=["price"], cast_to="Int64"),
+            DiffRule(column_names=["big"], cast_to="Int64"),
+            DiffRule(column_names=["n"], cast_to="Int64"),
+        ]
+
+        query = compiler.compile_unparsed_query(
+            "s", ["id"], rules, is_source=True, types=self._TYPES
+        )
+
+        assert query is not None
+        assert (
+            'NOT ("src"."ratio" >= -9223372036854775808 AND "src"."ratio" < 9223372036854775808)'
+            in query.statement
+        )
+        assert (
+            'NOT ("src"."price" > -9223372036854775809 AND "src"."price" < 9223372036854775808)'
+            in query.statement
+        )
+        assert '"src"."big" > -9223372036854775809' in query.statement
+        assert query.casts == (("ratio", "Int64"), ("price", "Int64"), ("big", "Int64"))
+
+    def test_formats_are_counted_ahead_of_casts(self) -> None:
+        """Ensure the counts a format owns come first, whatever order the columns have."""
+        rules = [
+            DiffRule(column_names=["code"], cast_to="Float64"),
+            DiffRule(column_names=["seen"], datetime_format="%Y-%m-%d", cast_to="Date"),
+        ]
+        types = {**self._TYPES, "seen": pl.String()}
+
+        query = _duckdb().compile_unparsed_query("s", ["id"], rules, is_source=True, types=types)
+
+        assert query is not None
+        assert query.columns == (("seen", "%Y-%m-%d"),)
+        assert query.casts == (("code", "Float64"),)
+        first, second = query.statement.split('AS "_veridelta_unparsed_0"')
+        assert "try_strptime" in first
+        assert "TRY_CAST" in second
+
+    @pytest.mark.parametrize(
+        "rule",
+        [
+            DiffRule(column_names=["code"], cast_to="String"),
+            DiffRule(column_names=["code"], cast_to="Boolean"),
+            DiffRule(column_names=["ratio"], cast_to="Float64"),
+            DiffRule(column_names=["n"], cast_to="Int64"),
+            DiffRule(column_names=["cents"], cast_to="Int64"),
+            DiffRule(column_names=["unprobed"], cast_to="Int64"),
+            DiffRule(column_names=["n"]),
+        ],
+        ids=[
+            "text-to-text",
+            "text-to-boolean",
+            "float-to-float",
+            "integer",
+            "decimal-of-18-digits",
+            "unprobed",
+            "no-cast",
+        ],
+    )
+    def test_a_cast_every_value_survives_has_nothing_to_count(self, rule: DiffRule) -> None:
+        """Ensure a statement is issued only for a cast that can meet a value it refuses."""
+        query = _duckdb().compile_unparsed_query(
+            "s", ["id"], [rule], is_source=True, types=self._TYPES
+        )
+
+        assert query is None
+
+    def test_a_dialect_that_writes_no_test_counts_nothing(self) -> None:
+        """Ensure a warehouse issues no count for a number, whose cast it runs as before."""
+        rules = [DiffRule(column_names=["ratio"], cast_to="Int64")]
+
+        query = _snowflake().compile_unparsed_query(
+            "s", ["id"], rules, is_source=True, types=self._TYPES
+        )
+
+        assert query is None
+
+
 class TestCTENormalization:
     """Validate that join SQL stays linear after stages 1-7 are projected once."""
 
@@ -1660,7 +1874,7 @@ class TestCTENormalization:
             case_insensitive=True,
             value_map={"A": "B"},
             pad_zeros=10,
-            cast_to="Float64",
+            cast_to="String",
             treat_null_as_equal=True,
         )
         sql = _snowflake().compile_query(
@@ -1689,7 +1903,7 @@ class TestCTENormalization:
                     regex_replace={r"\$": ""},
                     whitespace_mode="both",
                     pad_zeros=8,
-                    cast_to="Float64",
+                    cast_to="String",
                 )
                 for index in range(count)
             ]

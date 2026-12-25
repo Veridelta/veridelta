@@ -22,7 +22,7 @@ Database and DuckDB sources are read into memory and compared locally. Two Postg
 
 A pushdown run issues these statements:
 
-1. A zero-row column probe, a duplicate key check, and a `COUNT(*)` for each side. A side that parses a column with `datetime_format` gets one more: a count of the values the format does not fit.
+1. A zero-row column probe, a duplicate key check, and a `COUNT(*)` for each side. A side that parses a column with `datetime_format` gets one more: a count of the values the format does not fit. In DuckDB and Postgres, the same statement counts the values a `cast_to` cannot convert; see [Casts](#casts).
 2. The changed rows: an inner join that finds mismatches.
 3. The added rows, found only in the target, and the removed rows, found only in the source.
 4. A tally of mismatches per column. It is skipped when no column is compared.
@@ -69,10 +69,37 @@ The table covers `%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%f`, `%z`, and `%%`, separ
 
 `timezone` emits no SQL. In a local run it rewrites only a column's timezone label, and every later cast and comparison reads the underlying UTC instant, so it cannot change a verdict. Warehouses have no per-column label to rewrite, and Spark's `TIMESTAMP` is a bare instant. Functions that look equivalent shift the value to a wall clock time instead, which would make pushdown disagree with a local run. The rule's precondition still holds: a column that is not a timezone-aware timestamp once `pad_zeros` and `datetime_format` apply raises `ConfigError`, as it does locally. Text parsed with a `%z` format is aware, and text parsed without one is naive.
 
+### Casts
+
+`cast_to` meets the same checks in place as in a local run. A cast the column's type cannot take, such as text to `Boolean`, raises the same `ConfigError` before any statement runs. A value the cast cannot convert stops the run with the same `DataIntegrityError`, which counts the values and quotes none.
+
+A database's own cast reads more than Polars does. DuckDB rounds the text `1.5` to the integer `2`, and DuckDB and Postgres both read `7` between two spaces as `7`. So DuckDB and Postgres count the values that do not convert before they compare. The count covers text, and a float, a decimal of more than 18 digits, or an unsigned 64-bit integer cast to `Int64`. It costs one scan of the table.
+
+The count reads text as a number or a date in fewer forms than a local cast does:
+
+| `cast_to` | Text pushdown reads | Text only a local run reads |
+| :--- | :--- | :--- |
+| `Int64` | Digits with an optional sign, within 64 bits. | None. |
+| `Float64` | Digits with an optional sign, a decimal point, and an exponent of up to three digits. | `inf`, `NaN`, and a longer exponent. In Postgres, also a number past `1e308` or nearer zero than `1e-307`, which Polars reads as infinity or zero. |
+| `Date` | `2026-01-05`. | A day or month without its zero, as in `2026-1-5`, and a leading space or `+`. |
+| `Datetime` | `2026-01-05T10:30:00`, with up to six fraction digits. | A seventh to ninth fraction digit, the second `60`, and a leading space. |
+
+Text in the last column stops a pushdown run with the `DataIntegrityError`, since each database reads it another way or not at all. Map it to null with `null_values`, or compare locally.
+
+Snowflake, Databricks, BigQuery, SQL Server, and Redshift raise `ConfigError` for a `cast_to` that turns text into `Int64`, `Float64`, `Date`, or `Datetime`. No run has shown which text their casts read. Cast the column to `String` instead, which compares the text as written, or compare locally. On those five, a number past the 64-bit range fails the statement instead of being counted.
+
+Every backend refuses a cast that a database converts another way than Polars, with a `ConfigError` before any statement runs:
+
+- A date, a timestamp, or a time of day cast to `Int64` or `Float64`, and a number or a boolean cast to `Date` or `Datetime`. Polars reads a date as a count of days and a timestamp as a count of microseconds. A database refuses the cast or counts another unit.
+- A time of day or binary data written as text, by `cast_to: String` or `pad_zeros`. Polars writes a time of day without its fraction, and binary data as the text its bytes spell.
+- A float or a timestamp written as text, by `cast_to: String` or `pad_zeros`, unless both sides hold that one type. Polars writes the float one as `1.0` and Postgres as `1`, and Polars writes a timestamp with every fraction digit where a database drops the zeros. Each value still has one text, so two columns of one such type reach the local verdict. Beside text or another type they would not.
+
+Convert such a column in a view, or compare locally.
+
 ## Differences from a local run
 
 - **Artifacts hold primary keys only**, since the comparison SQL never selects whole rows. They are written as `added_rows_pks_only`, `removed_rows_pks_only`, and `changed_rows_pks_only`, so they cannot be mistaken for local artifacts, which hold whole records. A [row sample](#row-samples), when requested, is written as `changed_rows_sample`.
-- **A column of two different types is refused unless both are numeric.** A local run converts the target to the source type, and counts a value only when it converts back to itself. A database converts one side by its own rules, so the text `"10.0"` against the integer `10`, or a date against a timestamp, could reach another verdict. Pushdown raises `ConfigError` before reading a row, naming each such column. Give it a `cast_to` that brings both sides to one type, or set `strict_types` to fail it; [Upgrading](upgrading.md#0330) shows both. Two numeric types still compare by value.
+- **A column of two different types is refused unless both are numeric.** A local run converts the target to the source type, and counts a value only when it converts back to itself. A database converts one side by its own rules, so the text `"10.0"` against the integer `10`, or a date against a timestamp, could reach another verdict. Pushdown raises `ConfigError` before reading a row, naming each such column. Give it a `cast_to` that brings both sides to one type, or set `strict_types` to fail it; [Upgrading](upgrading.md#0330) shows both, and [Casts](#casts) says what a cast reads. Two numeric types still compare by value.
 - **A decimal against a float is refused unless the column has a tolerance.** So is an integer that 64 signed bits cannot hold, such as an unsigned 64-bit one. A local run matches such a pair only when the float holds the exact number. A database rounds the decimal or the integer to a float first, by its own rules. Give the column a tolerance or a `cast_to`, set `strict_types`, or compare locally. Any other integer is compared with a float as a 64-bit integer, so `9007199254740993` differs from the float `9007199254740992.0`, as in a local run.
 - **A timestamp with a timezone against one without is refused**, as a local run refuses it; see [Column types](configuration.md#column-types).
 - **`--save-baseline` is refused**, since the run holds keys alone and cannot say which columns differ on a changed row. `--baseline` works; see [Baselines](#baselines).

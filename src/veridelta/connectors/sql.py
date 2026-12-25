@@ -18,7 +18,7 @@ dialect's syntax.
 
 import math
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import date, datetime
 from enum import StrEnum
 from typing import Final, Literal, NamedTuple, cast
@@ -122,17 +122,20 @@ class SampleQuery(NamedTuple):
 
 
 class UnparsedQuery(NamedTuple):
-    """A count of the values each `datetime_format` does not fit, and what each count is of.
+    """A count of the values a `datetime_format` or a `cast_to` cannot read, per column.
 
     Attributes:
         statement (str): The SQL to run, which returns one row.
-        columns (tuple[tuple[str, str], ...]): For each count, in the order the
-            statement selects them, the column as the target names it and its
-            `datetime_format`.
+        columns (tuple[tuple[str, str], ...]): For each of the first counts, in
+            the order the statement selects them, the column as the target
+            names it and its `datetime_format`.
+        casts (tuple[tuple[str, str], ...]): For each count after those, the
+            column as the target names it and its `cast_to`.
     """
 
     statement: str
     columns: tuple[tuple[str, str], ...]
+    casts: tuple[tuple[str, str], ...] = ()
 
 
 SAMPLE_BUCKETS: Final = 1_000_000
@@ -700,6 +703,87 @@ _FLOAT_TEXT_REFUSALS: Final[dict[SQLDialect, str]] = {
     ),
 }
 """Why each dialect that writes floats as text another way than Polars refuses to."""
+
+
+_YEAR_TEXT: Final = "([1-9][0-9]{3}|0[1-9][0-9]{2}|00[1-9][0-9]|000[1-9])"
+_DATE_TEXT: Final = _YEAR_TEXT + "-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
+
+_CAST_TEXT_PATTERNS: Final[dict[CastTarget, str]] = {
+    "Int64": "[+-]?[0-9]+",
+    "Float64": "[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]{1,3})?",
+    "Date": _DATE_TEXT,
+    "Datetime": _DATE_TEXT + "T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,6})?",
+}
+"""The text `cast_to` reads as each target in a pushdown run, as a regular expression.
+
+Each is text Polars reads too, and reads as the same value: digits for an
+integer, plain or exponent notation for a float, `2026-01-31` for a date, and
+`2026-01-31T10:30:00` with up to six fraction digits for a timestamp. Polars
+reads a little more, such as `inf`, a day written `2026-1-5`, or a seventh
+fraction digit, which databases read in other ways or not at all. A pattern
+holds no quote and no backslash, so every dialect writes it as it stands.
+"""
+
+_POSTGRES_DAY_IN_MONTH: Final = (
+    "EXTRACT(MONTH FROM make_date(CAST(SUBSTR({0}, 1, 4) AS INTEGER), "
+    "CAST(SUBSTR({0}, 6, 2) AS INTEGER), 1) + (CAST(SUBSTR({0}, 9, 2) AS INTEGER) - 1)) "
+    "= CAST(SUBSTR({0}, 6, 2) AS INTEGER)"
+)
+"""Whether text shaped as a date names a day its month has, where Postgres has no `TRY_CAST`."""
+
+_CAST_TEXT_CHECKS: Final[dict[SQLDialect, dict[CastTarget, str]]] = {
+    # The pattern keeps out what DuckDB reads and Polars does not, such as `' 7 '` or `1.5`
+    # for an integer. `TRY_CAST` keeps out what the pattern cannot: a number past the type's
+    # range, or the day `2026-02-30`.
+    SQLDialect.DUCKDB: {
+        "Int64": "(regexp_full_match({0}, {1}) AND TRY_CAST({0} AS BIGINT) IS NOT NULL)",
+        "Float64": "(regexp_full_match({0}, {1}) AND TRY_CAST({0} AS DOUBLE) IS NOT NULL)",
+        "Date": "(regexp_full_match({0}, {1}) AND TRY_CAST({0} AS DATE) IS NOT NULL)",
+        "Datetime": "(regexp_full_match({0}, {1}) AND TRY_CAST({0} AS TIMESTAMP) IS NOT NULL)",
+    },
+    # Postgres has no cast that returns NULL, so each test past the pattern is arithmetic. A
+    # `CASE` runs its `THEN` only for text the pattern fits. Postgres refuses text beyond a
+    # float's range, where Polars reads infinity or zero, so such text is held not to convert.
+    SQLDialect.POSTGRES: {
+        "Int64": (
+            "(CASE WHEN {0} ~ {1} THEN CAST({0} AS NUMERIC) BETWEEN -9223372036854775808 "
+            "AND 9223372036854775807 ELSE FALSE END)"
+        ),
+        "Float64": (
+            "(CASE WHEN {0} ~ {1} THEN ABS(CAST({0} AS NUMERIC)) < 1e308 AND "
+            "(CAST({0} AS NUMERIC) = 0 OR ABS(CAST({0} AS NUMERIC)) >= 1e-307) ELSE FALSE END)"
+        ),
+        "Date": "(CASE WHEN {0} ~ {1} THEN " + _POSTGRES_DAY_IN_MONTH + " ELSE FALSE END)",
+        "Datetime": "(CASE WHEN {0} ~ {1} THEN " + _POSTGRES_DAY_IN_MONTH + " ELSE FALSE END)",
+    },
+}
+"""How each dialect tests that text converts to a `cast_to` target, given the text and its pattern.
+
+A local run stops on text its cast cannot read. A database's own cast reads
+more: DuckDB rounds `'1.5'` to the integer `2`, and both it and Postgres read
+`' 7 '` as `7`. So a run counts the text that fails the test and stops on a
+count above zero, before any comparison. A dialect with no entry refuses to
+cast text, since no run has shown which text its cast reads.
+"""
+
+_CAST_TEXT_ANCHORS: Final[dict[SQLDialect, str]] = {
+    SQLDialect.DUCKDB: "{}",
+    SQLDialect.POSTGRES: "^({})$",
+}
+"""How each dialect in `_CAST_TEXT_CHECKS` holds a pattern to the whole of the text."""
+
+_INT64_DIGITS: Final = 18
+"""The most digits every one of whose values a 64-bit signed integer holds."""
+
+_INT64_RANGE_CHECKS: Final[dict[str, str]] = {
+    "float": "({0} >= -9223372036854775808 AND {0} < 9223372036854775808)",
+    "exact": "({0} > -9223372036854775809 AND {0} < 9223372036854775808)",
+}
+"""Whether a number fits a 64-bit integer once its fraction is dropped, false for NaN.
+
+A float holds no number between the bound and the bound less one, and
+comparing it with the wider literal would round the literal to a float.
+"""
 
 
 _HELD_BY_FLOATS: Final[dict[type[pl.DataType], frozenset[type[pl.DataType]]]] = {
@@ -2137,13 +2221,15 @@ class SQLPushdownCompiler:
         key_rules: Sequence[DiffRule] | None = None,
         types: ColumnTypes | None = None,
     ) -> UnparsedQuery | None:
-        """Assemble a count, per parsed column, of the values its `datetime_format` does not fit.
+        """Assemble a count, per column, of the values a `datetime_format` or a `cast_to` cannot read.
 
         Each dialect's parser returns NULL for text it cannot read, and two
-        NULLs match, so a format with a typo would pass a whole column. The
-        local engine stops on such a value, and a run stops on a count above
-        zero here, before any comparison. A value that is NULL once
-        `null_values` and the text stages apply is not counted.
+        NULLs match, so a format with a typo would pass a whole column. A
+        database's cast reads text that Polars refuses, such as `'1.5'` as
+        the integer `2`. The local engine stops on such a value, and a run
+        stops on a count above zero here, before any comparison. A value
+        that is NULL once `null_values` and the text stages apply is not
+        counted.
 
         Args:
             table (str): Relation to check (optionally dotted catalog path).
@@ -2157,7 +2243,8 @@ class SQLPushdownCompiler:
 
         Returns:
             UnparsedQuery | None: A single-row statement with one count per
-            column this side parses, or None when it parses none.
+            column this side parses, then one per column whose cast it tests,
+            or None when it does neither.
 
         Raises:
             ConfigError: If this dialect cannot parse a `datetime_format`.
@@ -2165,33 +2252,88 @@ class SQLPushdownCompiler:
                 key rule does not name exactly one primary key.
         """
         alias = _SOURCE_ALIAS if is_source else _TARGET_ALIAS
-        counts: list[str] = []
+        unparsed: list[str] = []
         columns: list[tuple[str, str]] = []
+        unconverted: list[str] = []
+        casts: list[tuple[str, str]] = []
         for source_column, target_column, rule in (
             *self._key_columns(primary_keys, key_rules),
             *self._compared_columns(rules),
         ):
             raw_name = source_column if is_source else target_column
             dtype = None if types is None else types.get(raw_name)
-            if rule is None or not rule.datetime_format or not self._parses(rule, dtype):
+            if rule is None:
+                continue
+            parses = bool(rule.datetime_format) and self._parses(rule, dtype)
+            converts = None if parses else self._conversion_test(rule, dtype)
+            if not parses and converts is None:
                 continue
             text = self._before_parse(
                 self._entry(self._qualify(alias, raw_name), dtype), rule, dtype, is_source=is_source
             )
-            parsed = self._apply_datetime_format(text, rule, dtype)
-            name = self._quote_ident(f"{UNPARSED_PREFIX}{len(counts)}")
-            counts.append(
-                f"COALESCE(SUM(CASE WHEN {text} IS NOT NULL AND {parsed} IS NULL "
-                f"THEN 1 ELSE 0 END), 0) AS {name}"
-            )
-            columns.append((target_column, rule.datetime_format))
-        if not counts:
+            if converts is None:
+                parsed = self._apply_datetime_format(text, rule, dtype)
+                unparsed.append(f"{text} IS NOT NULL AND {parsed} IS NULL")
+                columns.append((target_column, str(rule.datetime_format)))
+            else:
+                unconverted.append(f"{text} IS NOT NULL AND NOT {converts(text)}")
+                casts.append((target_column, str(rule.cast_to)))
+        if not unparsed and not unconverted:
             return None
+        counts = [
+            f"COALESCE(SUM(CASE WHEN {found} THEN 1 ELSE 0 END), 0) AS "
+            f"{self._quote_ident(f'{UNPARSED_PREFIX}{index}')}"
+            for index, found in enumerate((*unparsed, *unconverted))
+        ]
         statement = (
             f"SELECT {', '.join(counts)} "
             f"FROM {self._quote_relation(table)} AS {self._quote_ident(alias)}"
         )
-        return UnparsedQuery(statement, tuple(columns))
+        return UnparsedQuery(statement, tuple(columns), tuple(casts))
+
+    def _conversion_test(
+        self, rule: DiffRule, dtype: pl.DataType | None
+    ) -> Callable[[str], str] | None:
+        """Return what writes the test that a value converts to `cast_to`, or None for no test.
+
+        Text is tested against what Polars reads as the target. A float, a
+        decimal wider than 18 digits, or an unsigned 64-bit integer cast to
+        `Int64` is tested against the range, which Polars refuses a value
+        beyond, NaN included. Every other value converts. Only a dialect in `_CAST_TEXT_CHECKS`
+        writes either test.
+        """
+        checks = _CAST_TEXT_CHECKS.get(self.dialect)
+        source = self._cast_source(rule, dtype)
+        if checks is None or source is None or rule.cast_to is None:
+            return None
+        if isinstance(source, pl.String):
+            check = checks.get(rule.cast_to)
+            if check is None:
+                return None
+            pattern = self._literal(
+                _CAST_TEXT_ANCHORS[self.dialect].format(_CAST_TEXT_PATTERNS[rule.cast_to])
+            )
+            return lambda expr: check.format(expr, pattern)
+        if rule.cast_to != "Int64":
+            return None
+        if source.is_float():
+            return _INT64_RANGE_CHECKS["float"].format
+        # A decimal with at most 18 digits before its point fits whatever it holds.
+        wide = isinstance(source, pl.Decimal) and source.precision - source.scale > _INT64_DIGITS
+        if wide or isinstance(source, pl.UInt64):
+            return _INT64_RANGE_CHECKS["exact"].format
+        return None
+
+    def _cast_source(self, rule: DiffRule, dtype: pl.DataType | None) -> pl.DataType | None:
+        """Return the type `cast_to` reads on one side, or None when the probe did not say.
+
+        `pad_zeros` leaves text behind, and `datetime_format` a timestamp.
+        """
+        if rule.datetime_format and self._parses(rule, dtype):
+            return pl.Datetime()
+        if rule.pad_zeros is not None:
+            return pl.String()
+        return dtype
 
     def compile_schema_probe_query(self, table: str) -> str:
         """Assemble a zero-row projection used to read a relation's columns.
@@ -2831,12 +2973,27 @@ class SQLPushdownCompiler:
         """Cast to the configured target type using the dialect's keyword."""
         if rule.cast_to is None:
             return expr
-        # Every earlier stage that fires on a number leaves text or a timestamp
-        # behind, so the probed dtype reaches the cast only when none of them does.
-        earlier = rule.pad_zeros is not None or rule.datetime_format or rule.timezone
-        precast = None if earlier else dtype
+        precast = self._cast_source(rule, dtype)
         if rule.cast_to == "String":
             self._refuse_float_text("cast_to: String", precast)
+        if (
+            isinstance(precast, pl.String)
+            and rule.cast_to in _CAST_TEXT_PATTERNS
+            and self.dialect not in _CAST_TEXT_CHECKS
+        ):
+            raise ConfigError(
+                f"cast_to cannot be pushed down to {self.dialect.value} on a column of text: "
+                f"no run has shown that its cast to {rule.cast_to} refuses the text a local "
+                "run refuses, such as ' 7 ' with its spaces. Cast the column to String "
+                "instead, or compare locally (pushdown: false)."
+            )
+        if (
+            self.dialect is SQLDialect.POSTGRES
+            and isinstance(precast, pl.Boolean)
+            and rule.cast_to in {"Int64", "Float64"}
+        ):
+            # Postgres casts a boolean to INTEGER and to no other number.
+            expr = f"CAST({expr} AS INTEGER)"
         if (
             rule.cast_to == "Boolean"
             and self.dialect in _ZERO_TEST_BOOLEANS

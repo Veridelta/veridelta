@@ -23,7 +23,7 @@ from psycopg import sql
 from tests.integration.duckdb_harness import PARITY_BACKEND
 from tests.integration.postgres_harness import database_source, loaded_tables
 from veridelta.engine import DiffEngine, LoaderFactory
-from veridelta.exceptions import ConnectorError
+from veridelta.exceptions import ConnectorError, DataIntegrityError
 from veridelta.models import DatabaseConfig, DiffConfig, DiffResult, DiffRule
 
 pytestmark = [
@@ -311,6 +311,38 @@ class TestPostgresExactText:
         )
 
         assert _counts(pushdown) == _counts(local) == (0, 0, 1, {"v": 1})
+
+
+class TestPostgresTextCasts:
+    """Validate the text Postgres holds not to convert, though a local cast reads it."""
+
+    @pytest.mark.parametrize("value", ["2e308", "-1e999", "1e-320"])
+    def test_a_float_beyond_what_postgres_reads_stops_the_run(self, value: str) -> None:
+        """Ensure text past a float's range is counted, where Postgres' own cast would fail.
+
+        Polars reads such text as infinity or as zero. Postgres refuses it, so
+        the statement would fail with the value in its message. The pushdown
+        guide lists the difference.
+        """
+        frame = pl.DataFrame({"id": [1, 2], "v": ["1.5", value]})
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["v"], cast_to="Float64")]
+        )
+
+        with loaded_tables(frame, frame) as (source_table, target_table):
+            local = DiffEngine.run_from_configs(
+                config, database_source(source_table), database_source(target_table)
+            )
+            with pytest.raises(
+                DataIntegrityError, match="1 value does not convert to it in the source"
+            ):
+                DiffEngine.run_from_configs(
+                    config,
+                    database_source(source_table, pushdown=True),
+                    database_source(target_table, pushdown=True),
+                )
+
+        assert local.summary.is_match is True
 
 
 class TestPostgresPushdownRouting:

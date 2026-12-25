@@ -7,6 +7,11 @@ SELECT * FROM "shop"."orders_v1" WHERE 1 = 0
 -- statement: probe
 SELECT * FROM "shop"."orders_v2" WHERE 1 = 0
 
+-- statement: unparsed source
+-- columns: []
+-- casts: [["rounded", "Int64"]]
+SELECT COALESCE(SUM(CASE WHEN "src"."rounded" IS NOT NULL AND NOT ("src"."rounded" >= -9223372036854775808 AND "src"."rounded" < 9223372036854775808) THEN 1 ELSE 0 END), 0) AS "_veridelta_unparsed_0" FROM "shop"."orders_v1" AS "src"
+
 -- statement: duplicates source
 SELECT COALESCE(SUM("_veridelta_rows"), 0) AS "_veridelta_total" FROM (SELECT COUNT(*) AS "_veridelta_rows" FROM (SELECT "src"."id" AS "id" FROM "shop"."orders_v1" AS "src") AS "_veridelta_keys" GROUP BY "id" HAVING COUNT(*) > 1) AS "_veridelta_duplicates"
 

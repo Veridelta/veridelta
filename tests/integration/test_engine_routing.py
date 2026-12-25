@@ -398,6 +398,61 @@ class TestEngineConnectorRouting:
         connector.close.assert_called_once()
 
     @pytest.mark.parametrize(
+        ("target_counts", "expected"),
+        [
+            pytest.param(
+                [0, 0],
+                "Column 'qty' sets cast_to='Int64', but 3 values do not convert to it in the "
+                "source dataset. Map such values to null with null_values, or convert the "
+                "column where it is read.",
+                id="a-cast-on-the-source",
+            ),
+            pytest.param(
+                [2, 5],
+                "Column 'amount' sets datetime_format='%Y', but 2 values do not fit it in the "
+                "target dataset. Correct the format, or map such values to null with null_values.",
+                id="a-format-on-the-target-comes-first",
+            ),
+            pytest.param(
+                [0, 1],
+                "Column 'qty' sets cast_to='Int64', but 3 values do not convert to it in the "
+                "source dataset. Map such values to null with null_values, or convert the "
+                "column where it is read.",
+                id="the-source-cast-comes-before-the-target-cast",
+            ),
+        ],
+    )
+    def test_it_rejects_a_value_no_cast_reads_after_every_format(
+        self, mocker: MockerFixture, target_counts: list[int], expected: str
+    ) -> None:
+        """Ensure a cast's count stops the run as locally: after both formats, source first."""
+        connector = _configure_warehouse_compiler(mocker).return_value
+        connector.compiler.compile_unparsed_query.side_effect = lambda table, *_, **__: (
+            UnparsedQuery(f"SELECT unparsed FROM {table}", (("amount", "%Y"),), (("qty", "Int64"),))
+        )
+
+        def _unconverted(statement: str, query_type: str = "mismatch") -> pl.LazyFrame:
+            if query_type == "unparsed":
+                counts = target_counts if statement.upper().endswith("TGT") else [0, 3]
+                return pl.DataFrame({"a": [counts[0]], "b": [counts[1]]}).lazy()
+            return _pushdown_by_query_type(statement, query_type)
+
+        connector.execute_pushdown.side_effect = _unconverted
+
+        with pytest.raises(DataIntegrityError) as caught:
+            DiffEngine.run_from_configs(
+                DiffConfig(primary_keys=["id"]),
+                _snowflake_config(table="ANALYTICS.PUBLIC.SRC"),
+                _snowflake_config(table="ANALYTICS.PUBLIC.TGT"),
+            )
+
+        assert str(caught.value) == expected
+        executed = [
+            query.kwargs["query_type"] for query in connector.execute_pushdown.call_args_list
+        ]
+        assert executed == ["schema", "schema", "unparsed", "unparsed"]
+
+    @pytest.mark.parametrize(
         ("result", "match"),
         [
             pytest.param(

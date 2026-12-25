@@ -10,14 +10,16 @@ in `veridelta.connectors.sql`.
 
 import logging
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Final, NamedTuple
+from typing import Final, NamedTuple, cast
 
 import polars as pl
 
 from veridelta._matching import pairable
 from veridelta._resolution import (
+    UNCASTABLE,
     EffectiveRule,
     RuleNote,
+    cast_source_dtype,
     duplicate_keys_error,
     fold_rule_defaults,
     match_rule,
@@ -30,6 +32,8 @@ from veridelta._resolution import (
     rules_applied,
     shadowed_rules,
     skipped_settings,
+    uncastable_error,
+    unconverted_values_error,
     unparsed_values_error,
     unusable_sentinel_error,
     validate_probe_schemas,
@@ -49,10 +53,11 @@ from veridelta.connectors.sql import (
     compares_as_bigint,
     rounded_side,
 )
-from veridelta.exceptions import ConfigError, ConnectorError
+from veridelta.exceptions import ConfigError, ConnectorError, DataIntegrityError
 from veridelta.models import (
     AcceptedChange,
     Baseline,
+    CastTarget,
     DiffConfig,
     DiffResult,
     DiffRule,
@@ -61,6 +66,108 @@ from veridelta.models import (
 from veridelta.sentinels import usable_sentinels
 
 logger = logging.getLogger("veridelta.engine")
+
+
+_NUMBER_CASTS: Final[frozenset[CastTarget]] = frozenset({"Int64", "Float64", "String", "Boolean"})
+_TEXT_CASTS: Final[frozenset[CastTarget]] = frozenset(
+    {"Int64", "Float64", "String", "Date", "Datetime"}
+)
+_TEMPORAL_CASTS: Final[frozenset[CastTarget]] = frozenset({"String", "Date", "Datetime"})
+
+
+def _sql_casts(dtype: pl.DataType) -> frozenset[CastTarget]:
+    """Return the `cast_to` targets a database reaches as Polars does from one column type.
+
+    Any other pair is refused. Polars reads a date as its day number and a
+    timestamp as its count of microseconds, where a database refuses the cast
+    or counts another unit. Polars writes a time of day without its fraction,
+    and binary data as the text its bytes spell, where a database writes
+    hexadecimal.
+    """
+    if dtype.is_numeric() or isinstance(dtype, pl.Boolean):
+        return _NUMBER_CASTS
+    if isinstance(dtype, pl.String):
+        return _TEXT_CASTS
+    if isinstance(dtype, pl.Date | pl.Datetime):
+        return _TEMPORAL_CASTS
+    return frozenset()
+
+
+def _text_as_polars(dtype: pl.DataType) -> bool:
+    """Whether a database writes the type as the text Polars writes, so it meets any other text."""
+    return (
+        dtype.is_integer()
+        or dtype.is_decimal()
+        or isinstance(dtype, pl.Boolean | pl.String | pl.Date)
+    )
+
+
+def _text_of_its_own(dtype: pl.DataType) -> bool:
+    """Whether a database writes the type as other text than Polars, yet one text per value.
+
+    Polars writes the float one as `1.0` and Postgres as `1`. Polars writes a
+    timestamp with every fraction digit of its unit and a database with only
+    those that are not zero. Each is still one text per value, so two sides of
+    one such type reach the local verdict, and a side of another type does not.
+    """
+    return dtype.is_float() or isinstance(dtype, pl.Datetime)
+
+
+def _refuse_other_text(setting: str, held: Sequence[tuple[str, pl.DataType]]) -> None:
+    """Refuse a setting that writes a column as text a database writes another way than Polars.
+
+    Raises:
+        ConfigError: If a side holds a type no database writes as Polars
+            does, unless both sides hold that one type and each value has one text.
+    """
+    for name, dtype in held:
+        if _text_as_polars(dtype):
+            continue
+        if _text_of_its_own(dtype) and all(other == dtype for _, other in held):
+            continue
+        others = [str(other) for _, other in held if other != dtype]
+        beside = f" beside {others[0]}" if others else ""
+        raise ConfigError(
+            f"Column '{name}' sets {setting}, which writes {dtype}{beside} as text, and a "
+            "database writes it another way than a local run does. Pushdown compares such "
+            "text only where both sides hold one type and each value has one text, as two "
+            "columns of floats or of timestamps do. Convert the column in a view, or compare "
+            "locally (pushdown: false)."
+        )
+
+
+def _enforce_cast_preconditions(
+    effective: EffectiveRule, sides: tuple[tuple[str, pl.Schema], ...]
+) -> None:
+    """Fail a `cast_to` or a `pad_zeros` that a database would apply another way than Polars.
+
+    Raises:
+        ConfigError: If the column's type cannot be cast to the target, with
+            the error a local run raises, or if a database converts the type
+            by other rules than Polars.
+    """
+    if effective["pad_zeros"] is not None:
+        _refuse_other_text("pad_zeros", [(name, schema[name]) for name, schema in sides])
+    target = effective["cast_to"]
+    if target is None:
+        return
+    # A stored type always leaves a type behind; only a column no probe saw leaves None.
+    held = [
+        (name, cast("pl.DataType", cast_source_dtype(effective, schema[name])))
+        for name, schema in sides
+    ]
+    for name, dtype in held:
+        if target in UNCASTABLE.get(type(dtype), frozenset()):
+            raise uncastable_error(name, target, dtype)
+        if target not in _sql_casts(dtype):
+            raise ConfigError(
+                f"Column '{name}' sets cast_to='{target}' on {dtype}, which pushdown cannot "
+                "convert as a local run does: a database converts it by its own rules, or "
+                "not at all. Convert the column in a view, or compare locally "
+                "(pushdown: false)."
+            )
+    if target == "String":
+        _refuse_other_text("cast_to='String'", held)
 
 
 def _enforce_pushdown_preconditions(
@@ -80,6 +187,7 @@ def _enforce_pushdown_preconditions(
             # still holds, so pushdown never compares columns a local run refuses.
             if dtype is not None:
                 reject_unzoned_timezone(name, dtype, effective["timezone"])
+    _enforce_cast_preconditions(effective, sides)
 
 
 def pushdown_rule(
@@ -411,7 +519,9 @@ def reject_unparsed_pushdown_values(
     tables: tuple[str, str],
     statements: tuple[UnparsedQuery | None, UnparsedQuery | None],
 ) -> None:
-    """Fail a pair that holds a value its `datetime_format` does not fit, as a local run does.
+    """Fail a pair that holds a value its `datetime_format` or `cast_to` cannot read.
+
+    A local run stops on both, and checks every format before any cast.
 
     Raises:
         DataIntegrityError: If a side holds such a value. The error counts the
@@ -419,6 +529,7 @@ def reject_unparsed_pushdown_values(
         ConnectorError: If a count comes back in another shape than the
             statement selects, or is no number.
     """
+    unconverted: list[DataIntegrityError] = []
     for table, query, side in zip(tables, statements, ("source", "target"), strict=True):
         if query is None:
             continue
@@ -426,14 +537,22 @@ def reject_unparsed_pushdown_values(
         frame = connector.execute_pushdown(query.statement, query_type="unparsed").collect()
         if frame.height != 1:
             raise ConnectorError(f"{label} did not return exactly one row.")
-        counts = by_position(frame, [name for name, _fmt in query.columns], label).row(0)
-        for (column, fmt), value in zip(query.columns, counts, strict=True):
-            try:
-                count = int(value)
-            except (TypeError, ValueError) as exc:
-                raise ConnectorError(f"{label} returned a non-numeric value.") from exc
+        counted = (*query.columns, *query.casts)
+        values = by_position(frame, [name for name, _setting in counted], label).row(0)
+        try:
+            counts = [int(value) for value in values]
+        except (TypeError, ValueError) as exc:
+            raise ConnectorError(f"{label} returned a non-numeric value.") from exc
+        parsed = len(query.columns)
+        for (column, fmt), count in zip(query.columns, counts[:parsed], strict=True):
             if count:
                 raise unparsed_values_error(column, fmt, side, count)
+        for (column, target), count in zip(query.casts, counts[parsed:], strict=True):
+            if count:
+                unconverted.append(unconverted_values_error(column, target, side, count))
+    # A local run checks every format on both sides before any cast.
+    if unconverted:
+        raise unconverted[0]
 
 
 def duplicate_key_statements(

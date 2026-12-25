@@ -266,9 +266,11 @@ The conversion changes only the timezone label. Comparisons and casts read the u
 
 ## Casts
 
-`cast_to` converts a column to `Int64`, `Float64`, `String`, `Boolean`, `Date`, or `Datetime`. Any other type name is rejected when the file loads. A cast the column's type cannot take, such as a date or text to `Boolean`, a categorical column to a number, or binary data to a number, stops the run before it reads a row, and `validate --schemas` reports it. A text column cast to `Date` must hold `2026-01-01`, and one cast to `Datetime` must hold `2026-01-01T10:30:00`, with optional fractional seconds. Text in any other form is parsed by `datetime_format` first. A value the cast cannot convert stops a local run with a `DataIntegrityError` that names the column, the side, and how many values fail, but not the values. List such a value in `null_values` to compare it as null.
+`cast_to` converts a column to `Int64`, `Float64`, `String`, `Boolean`, `Date`, or `Datetime`. Any other type name is rejected when the file loads. A cast the column's type cannot take, such as a date or text to `Boolean`, a categorical column to a number, or binary data to a number, stops the run before it reads a row, and `validate --schemas` reports it. A text column cast to `Date` must hold `2026-01-01`, and one cast to `Datetime` must hold `2026-01-01T10:30:00`, with optional fractional seconds. Text in any other form is parsed by `datetime_format` first. A value the cast cannot convert stops a run with a `DataIntegrityError` that names the column, the side, and how many values fail, but not the values. List such a value in `null_values` to compare it as null.
 
-Converting a float or a decimal to `Int64` truncates toward zero, where SQL would round: `10.7` and `10.5` become `10`, and `-10.7` becomes `-10`. Local runs and pushdown both truncate, on every Polars release.
+Converting a float or a decimal to `Int64` truncates toward zero, where SQL would round: `10.7` and `10.5` become `10`, and `-10.7` becomes `-10`. A local run truncates on every Polars release, and pushdown writes the truncation into its SQL.
+
+Pushdown runs the same checks in DuckDB and Postgres, and reads text as a number or a date in fewer forms than a local cast. The other backends refuse to cast text to a number or a date. Every backend refuses a cast that a database converts another way than Polars, such as a date to its day number. [Casts](pushdown.md#casts) lists each case.
 
 ## Numeric tolerances
 

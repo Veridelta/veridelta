@@ -374,12 +374,51 @@ def _jaro_winkler() -> Case:
     return Case("jaro_winkler", diff, source, target)
 
 
+def _text_casts() -> Case:
+    """Text cast to each type a run tests it against, and a float cast past an integer."""
+    source = pl.Schema(
+        {
+            "id": pl.Int64(),
+            "units": pl.String(),
+            "ratio": pl.String(),
+            "day": pl.String(),
+            "stamp": pl.String(),
+            "padded": pl.Int64(),
+            "wide": pl.Decimal(38, 2),
+        }
+    )
+    target = pl.Schema(
+        {
+            "id": pl.Int64(),
+            "units": pl.Int64(),
+            "ratio": pl.Float64(),
+            "day": pl.Date(),
+            "stamp": pl.Datetime(),
+            "padded": pl.String(),
+            "wide": pl.Int64(),
+        }
+    )
+    diff = DiffConfig(
+        primary_keys=["id"],
+        rules=[
+            DiffRule(column_names=["units"], cast_to="Int64", null_values=["N/A"]),
+            DiffRule(column_names=["ratio"], cast_to="Float64"),
+            DiffRule(column_names=["day"], cast_to="Date"),
+            DiffRule(column_names=["stamp"], cast_to="Datetime"),
+            DiffRule(column_names=["padded"], pad_zeros=5, cast_to="Int64"),
+            DiffRule(column_names=["wide"], cast_to="Int64"),
+        ],
+    )
+    return Case("text_casts", diff, source, target)
+
+
 CASES: Final[tuple[Case, ...]] = (
     _tolerances(),
     _text_rules(),
     _regex_plain(),
     _regex_groups(),
     _casts(),
+    _text_casts(),
     _datetime_formats(),
     _type_drift(),
     _mixed_numbers(),
@@ -464,9 +503,11 @@ def _run_statements(case: Case, session: _ProbeSession) -> list[str]:
     for side, query in zip(("source", "target"), compiled.unparsed, strict=True):
         if query is not None:
             columns = json.dumps(query.columns, ensure_ascii=False)
+            casts = json.dumps(query.casts, ensure_ascii=False)
             lines += [
                 f"-- statement: unparsed {side}",
                 f"-- columns: {escape(columns)}",
+                *([f"-- casts: {escape(casts)}"] if query.casts else []),
                 escape(query.statement),
                 "",
             ]

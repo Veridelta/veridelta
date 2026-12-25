@@ -94,6 +94,15 @@ def unconverted_values_error(column: str, target: str, side: str, count: int) ->
     )
 
 
+def uncastable_error(column: str, target: str, dtype: pl.DataType) -> ConfigError:
+    """Build the error for a `cast_to` that no value of the column's type can take."""
+    return ConfigError(
+        f"Column '{column}' sets cast_to='{target}', but holds {dtype}, which "
+        f"cannot be cast to {target}. Convert it where it is read, such as in "
+        "a database query."
+    )
+
+
 def mixed_key_types_error(
     mixed: Sequence[tuple[str, pl.DataType, pl.DataType]],
 ) -> ConfigError:
@@ -547,6 +556,11 @@ def normalized_dtype(effective: EffectiveRule, dtype: pl.DataType | None) -> pl.
     """Predict a column's dtype after stages 1 through 7, from its stored dtype."""
     if effective["cast_to"] is not None:
         return CAST_TARGETS[effective["cast_to"]]
+    return cast_source_dtype(effective, dtype)
+
+
+def cast_source_dtype(effective: EffectiveRule, dtype: pl.DataType | None) -> pl.DataType | None:
+    """Predict the dtype `cast_to` reads: a column's dtype after stages 1 through 6."""
     dtype = parsed_dtype(effective, dtype)
     if effective["timezone"] and isinstance(dtype, pl.Datetime):
         dtype = pl.Datetime(dtype.time_unit, effective["timezone"])
