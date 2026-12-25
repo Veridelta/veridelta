@@ -592,8 +592,106 @@ class TestCsvTypesInAComparison:
 
         assert findings == []
 
-    def test_a_pair_of_other_formats_is_not_settled(self, tmp_path: Path) -> None:
-        """Ensure only two CSV files are typed together: a Parquet file holds its own types."""
+    @pytest.mark.parametrize("csv_is", ["source", "target"])
+    @pytest.mark.parametrize(
+        ("held", "written", "changed"),
+        [
+            pytest.param("250.00", "250.00", {}, id="equal-text"),
+            pytest.param("250.0", "250.00", {"code": 1}, id="one-number-two-texts"),
+            pytest.param("true", "true", {}, id="a-boolean-word"),
+            pytest.param("20", "20", {}, id="a-whole-amount"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "dtype", [pl.String(), pl.Categorical(), pl.Enum(["250.00", "250.0", "true", "20", "x"])]
+    )
+    def test_a_column_is_text_where_a_side_of_another_format_holds_text(
+        self,
+        tmp_path: Path,
+        csv_is: str,
+        held: str,
+        written: str,
+        changed: dict[str, int],
+        dtype: pl.DataType,
+    ) -> None:
+        """Ensure a CSV column is compared as the text it holds against a column of text.
+
+        Its own values would make `250.00` the float 250.0, which is written
+        `250.0`: the text `250.0` would match it, and the text `250.00` it
+        was exported from would not.
+        """
+        csv = SourceConfig(path=_csv(tmp_path, f"id,code\n1,{written}\n2,x\n3,\n"))
+        pl.DataFrame({"id": [1, 2, 3], "code": [held, "x", None]}).with_columns(
+            pl.col("code").cast(dtype)
+        ).write_parquet(tmp_path / "typed.parquet")
+        typed = SourceConfig(path=str(tmp_path / "typed.parquet"))
+        csv_alone = SourceConfig(path=_csv(tmp_path, f"id,code\n1,{written}\n", "alone.csv"))
+        pl.DataFrame({"id": [1], "code": [held]}).with_columns(
+            pl.col("code").cast(dtype)
+        ).write_parquet(tmp_path / "alone.parquet")
+        typed_alone = SourceConfig(path=str(tmp_path / "alone.parquet"))
+
+        for one, other in ((csv, typed), (csv_alone, typed_alone)):
+            sides = (one, other) if csv_is == "source" else (other, one)
+            summary = DiffEngine.run_from_configs(DiffConfig(primary_keys=["id"]), *sides).summary
+
+            assert {name: count for name, count in summary.column_mismatches.items() if count} == (
+                changed
+            )
+
+    @pytest.mark.parametrize("csv_is", ["source", "target"])
+    def test_a_key_pairs_with_a_key_another_format_holds_as_text(
+        self, tmp_path: Path, csv_is: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Ensure a CSV key of digits pairs with the same key held as text, with no warning."""
+        csv = SourceConfig(path=_csv(tmp_path, "id,v\n1,a\n2,b\n"))
+        pl.DataFrame({"id": ["1", "2"], "v": ["a", "b"]}).write_parquet(tmp_path / "t.parquet")
+        typed = SourceConfig(path=str(tmp_path / "t.parquet"))
+        sides = (csv, typed) if csv_is == "source" else (typed, csv)
+
+        summary = DiffEngine.run_from_configs(DiffConfig(primary_keys=["id"]), *sides).summary
+
+        assert summary.is_match is True
+        assert caplog.messages == []
+
+    def test_a_type_the_user_gave_stays_against_text_in_another_format(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure `schema_overrides` keeps a CSV column a number beside a column of text."""
+        csv = _csv(tmp_path, "id,code\n1,250.00\n")
+        pl.DataFrame({"id": [1], "code": ["250.00"]}).write_parquet(tmp_path / "t.parquet")
+
+        result = DiffEngine.run_from_configs(
+            DiffConfig(primary_keys=["id"]),
+            SourceConfig(path=csv, options={"schema_overrides": {"code": "Float64"}}),
+            SourceConfig(path=str(tmp_path / "t.parquet")),
+        )
+
+        assert result.changed.schema["code_source"] == pl.Float64
+        assert result.summary.column_mismatches == {"code": 1}
+
+    @pytest.mark.parametrize("odd_side", ["source", "target"])
+    def test_a_key_read_as_text_for_the_other_csv_file_is_warned_about(
+        self, tmp_path: Path, odd_side: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Ensure a run says why no row pairs when one file writes its keys another way."""
+        odd, plain = "id,v\n 1,a\n2 ,b\n", "id,v\n1,a\n2,b\n"
+        sides = (odd, plain) if odd_side == "source" else (plain, odd)
+        name = "modern.csv" if odd_side == "source" else "legacy.csv"
+
+        summary = self._run(tmp_path, *sides)
+
+        assert (summary.removed_count, summary.added_count) == (2, 2)
+        assert caplog.messages == [
+            f"Read the primary key 'id' of the csv file '{tmp_path / name}' as text, since the "
+            "other csv file writes a key there that is no plain number, such as one with a "
+            "leading zero or a space. Rows pair only where both files write a key with the "
+            "same characters. A rule on the key, such as pad_zeros or whitespace_mode, makes "
+            "both sides write it one way."
+        ]
+
+    def test_a_number_of_another_format_is_not_settled(self, tmp_path: Path) -> None:
+        """Ensure a Parquet file holds its own types: its number meets the CSV file's text."""
         left = _csv(tmp_path, "id,zip\n1,00123\n", "legacy.csv")
         pl.DataFrame({"id": [1], "zip": [123]}).write_parquet(tmp_path / "modern.parquet")
 

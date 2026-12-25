@@ -47,6 +47,16 @@ Changed:       0
 
 No key pairs, since each side spells its keys another way, such as `A1` against `a1`, or `7` against `007` in text. Rules on a key column apply before rows are paired. Give the key the rule that makes both sides spell it one way, such as `case_insensitive: true`, `whitespace_mode: both`, or `pad_zeros: 3`. See [Primary keys](../configuration.md#primary-keys).
 
+Two CSV files get there when one writes its keys as plain numbers and the other writes any key with a leading zero or a space. Both files then read the key as text, and the run warns:
+
+```text
+WARNING veridelta.engine: Read the primary key 'id' of the csv file 'legacy.csv' as text, since the other csv file writes a key there that is no plain number, such as one with a leading zero or a space. Rows pair only where both files write a key with the same characters. A rule on the key, such as pad_zeros or whitespace_mode, makes both sides write it one way.
+```
+
+## A row with an empty key is added and removed
+
+A row whose primary key is NULL pairs with no row, since a NULL equals nothing. A file compared with itself then reports one row removed and one added for each such row. This is a known limit: the run does not stop on a NULL key, as it stops on a repeated one. Leave the rows out where the side is read, such as with a database `query`, or fill the key there. See [Primary keys](../configuration.md#primary-keys).
+
 The match rate reads 0% in this case. The mismatch ratio counts added and removed rows over the source rows, so it can exceed 1. The rate never goes below 0%.
 
 ## A key holds two types
@@ -128,7 +138,7 @@ Such a file is read whole into memory and must be on this machine. For a large f
 
 ## Codes with leading zeros differ
 
-A ZIP code or an account number written `00123` on one side and `123` on the other is a difference, and the report lists it, whichever side holds the zeros. A CSV column that holds a leading zero is read as text, and with two CSV files it is read as text on both sides, so nothing is lost before the comparison. In a primary key, `00123` and `123` are two keys, so the row is reported once as removed and once as added. [How CSV types are read](../sources.md#how-csv-types-are-read) gives the whole rule.
+A ZIP code or an account number written `00123` on one side and `123` on the other is a difference, and the report lists it, whichever side holds the zeros. A CSV column that holds a leading zero is read as text, and a CSV column is read as text wherever the other side holds text there, so nothing is lost before the comparison. In a primary key, `00123` and `123` are two keys, so the row is reported once as removed and once as added. [How CSV types are read](../sources.md#how-csv-types-are-read) gives the whole rule.
 
 When the zeros carry no meaning, say so in a rule. [`pad_zeros`](../rules.md#zero-padding) pads both sides to one width:
 

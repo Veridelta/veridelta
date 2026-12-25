@@ -130,6 +130,7 @@ Each of these choices has a record in `decisions/`, with what it was chosen over
 - [On Windows, the MCP server holds a MotherDuck connection with DuckDB's own settings](decisions/mcp-holds-motherduck-on-windows-with-duckdbs-own-settings.md)
 - [A CSV column is a number only when no value loses text as one](decisions/a-csv-column-is-a-number-only-when-no-value-loses-text.md)
 - [Two CSV files settle a column's type together](decisions/two-csv-files-settle-a-columns-type-together.md)
+- [A CSV column is read as text where the other side holds text](decisions/a-csv-column-is-text-where-the-other-side-holds-text.md)
 - [A column on one side only stops a run unless the configuration allows it](decisions/schema-mode-defaults-to-exact.md)
 - [A soft cast counts only when it loses nothing](decisions/a-soft-cast-counts-only-when-it-loses-nothing.md)
 - [Pushdown casts only what a database converts as Polars does](decisions/pushdown-casts-only-what-a-database-converts-as-polars.md)

@@ -18,7 +18,7 @@ from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, ClassVar, Final, NamedTuple, cast
+from typing import Any, ClassVar, Final, NamedTuple, TypeGuard, cast
 
 import polars as pl
 
@@ -429,8 +429,8 @@ class CSVLoader(BaseLoader):
     file on this machine. `SourceConfig` refuses `utf8-lossy`, which reads
     every byte that is not UTF-8 as one character.
 
-    `settle_csv_types` reads a column as text on both sides of a comparison
-    where either file's own text made it text, through `with_text`.
+    `settle_csv_types` reads a column as text where the other side of the
+    comparison holds text there, through `with_text`.
     """
 
     @staticmethod
@@ -532,8 +532,8 @@ class CSVLoader(BaseLoader):
             )
         if decided.types[column] != pl.String:
             return (
-                "the other csv file holds text in that column, and two CSV files read a column "
-                "as text on both sides where either holds text"
+                "the other side holds text in that column, and a CSV file reads a column as "
+                "text where the other side holds text"
             )
         return "it holds a value that is no number, or no value at all"
 
@@ -1280,46 +1280,58 @@ def _read_failure(config: SourceConfig, exc: Exception) -> ConnectorError:
     )
 
 
-class _CsvSide(NamedTuple):
-    """One CSV side of a comparison, as `settle_csv_types` pairs its columns with the other's."""
+class _Side(NamedTuple):
+    """One side of a comparison, as `settle_csv_types` pairs its columns with the other's."""
 
-    config: SourceConfig
+    config: SourceRef
     frame: pl.LazyFrame
     schema: pl.Schema
     by_rule: frozenset[str]
-    """The columns whose type the loader's own rule decided, and no reader option."""
+    """The columns whose type `CSVLoader`'s own rule decided, which is none for any other side."""
     stored: dict[str, str]
     """Each column's stored name, by the name the comparison pairs it under."""
 
 
-def _csv_side(
-    diff: DiffConfig, config: SourceConfig, frame: pl.LazyFrame, *, renames: bool
-) -> _CsvSide:
-    """Describe one CSV side: its types, which of them a rule decided, and its paired names."""
+def _is_csv(config: SourceRef) -> TypeGuard[SourceConfig]:
+    """Say whether a side is a CSV file, whose columns `CSVLoader` types."""
+    return isinstance(config, SourceConfig) and config.format == "csv"
+
+
+def _side(diff: DiffConfig, config: SourceRef, frame: pl.LazyFrame, *, renames: bool) -> _Side:
+    """Describe one side: its types, which of them `CSVLoader`'s rule decided, and its paired names."""
     schema = frame.collect_schema()
-    options = _reader_options(config)
-    added = (options.get("row_index_name"), options.get("include_file_paths"))
-    held = [name for name in schema.names() if name not in added]
     by_rule: frozenset[str] = frozenset()
-    if options.get("infer_schema") is not False and "schema" not in options:
-        by_rule = frozenset(held) - frozenset(given_types(options.get("schema_overrides"), held))
+    if _is_csv(config):
+        options = _reader_options(config)
+        added = (options.get("row_index_name"), options.get("include_file_paths"))
+        held = [name for name in schema.names() if name not in added]
+        if options.get("infer_schema") is not False and "schema" not in options:
+            given = given_types(options.get("schema_overrides"), held)
+            by_rule = frozenset(held) - frozenset(given)
     pairs = rename_pairs(diff.rules) if renames else {}
     stored: dict[str, str] = {}
     for name in schema.names():
         shown = normalize_column_name(name) if diff.normalize_column_names else name
         stored[pairs.get(shown, shown)] = name
-    return _CsvSide(config, frame, schema, by_rule, stored)
+    return _Side(config, frame, schema, by_rule, stored)
 
 
-def _text_on_the_other_side(side: _CsvSide, other: _CsvSide) -> list[str]:
+def _holds_text(dtype: pl.DataType) -> bool:
+    """Say whether a type holds text: a string, or a category, which is a string under a code."""
+    return isinstance(dtype, (pl.String, pl.Categorical, pl.Enum))
+
+
+def _text_on_the_other_side(side: _Side, other: _Side) -> list[str]:
     """Name the columns one side reads as another type, and the other side as text."""
     return [
         name
         for paired, name in side.stored.items()
         if name in side.by_rule
         and side.schema[name] != pl.String
+        # Only `try_parse_dates` reads a date, and a type an option gives is the user's.
+        and not side.schema[name].is_temporal()
         and (theirs := other.stored.get(paired)) is not None
-        and other.schema[theirs] == pl.String
+        and _holds_text(other.schema[theirs])
     ]
 
 
@@ -1329,16 +1341,25 @@ def settle_csv_types(
     target: SourceRef,
     frames: tuple[pl.LazyFrame, pl.LazyFrame],
 ) -> tuple[pl.LazyFrame, pl.LazyFrame]:
-    """Read a column of two CSV files as text on both sides, where it is text on one.
+    """Read a column of a CSV file as text, where the other side holds text there.
 
-    Each file's own values type its columns, so `00123` makes a column text
-    in one file while `123` leaves it a number in the other. Compared across
-    the two types, a number is converted, which drops the zeros or writes
-    `10.50` as `10.5`. So a column that `CSVLoader` typed by its rule is read
-    as text where the other side's column of the same name is text: equal
-    cells then match, and cells that differ in any character are reported.
-    Names pair as the comparison pairs them, after `normalize_column_names`
-    and each `rename_to`. A type the reader options give is the user's, and stays.
+    A CSV file's own values type its columns, so `00123` makes a column text
+    in one file while `123` leaves it a number in the other, and `250.00` is
+    a number beside a Parquet column of text that holds `250.0`. Compared
+    across the two types, a number is converted, which drops the zeros or
+    writes `10.50` as `10.5`: text that differs then matches, and a table
+    differs from its own CSV export. So a column that `CSVLoader` typed by
+    its rule is read as text where the other side's column of the same name
+    is text, whatever the other side is: a CSV file, a file of another
+    format, or a table. Equal cells then match, and cells that differ in any
+    character are reported. Names pair as the comparison pairs them, after
+    `normalize_column_names` and each `rename_to`. A type the reader options
+    give is the user's, and stays: one `schema_overrides` names, and a date or
+    a timestamp that `try_parse_dates` read.
+
+    A primary key read as text this way pairs rows only where both sides
+    write the key with the same characters. Between two CSV files that means
+    one of them writes a key another way, so a warning names the key.
 
     Args:
         diff (DiffConfig): The comparison's settings, for how names pair.
@@ -1349,17 +1370,13 @@ def settle_csv_types(
 
     Returns:
         tuple[pl.LazyFrame, pl.LazyFrame]: The frames, each scanned again where
-            a column changes type, and unchanged for any other pair of sources.
+            a column changes type, and unchanged where neither side is a CSV file.
     """
-    if not (
-        isinstance(source, SourceConfig)
-        and isinstance(target, SourceConfig)
-        and source.format == target.format == "csv"
-    ):
+    if not (_is_csv(source) or _is_csv(target)):
         return frames
     sides = (
-        _csv_side(diff, source, frames[0], renames=True),
-        _csv_side(diff, target, frames[1], renames=False),
+        _side(diff, source, frames[0], renames=True),
+        _side(diff, target, frames[1], renames=False),
     )
     settled: list[pl.LazyFrame] = []
     for side, other in (sides, sides[::-1]):
@@ -1367,12 +1384,27 @@ def settle_csv_types(
         if not columns:
             settled.append(side.frame)
             continue
+        # Only a CSV side has a column that `CSVLoader`'s rule typed.
+        config = cast("SourceConfig", side.config)
+        shown = shown_location(config.path)
         logger.info(
             "Read %s of the csv file '%s' as text, as the other side holds text there",
             quoted_list(columns),
-            shown_location(side.config.path),
+            shown,
         )
-        settled.append(CSVLoader().with_text(side.config, side.frame, columns))
+        paired = {name: pair for pair, name in side.stored.items()}
+        keys = [name for name in columns if paired[name] in diff.primary_keys]
+        if keys and _is_csv(other.config):
+            logger.warning(
+                "Read the primary key %s of the csv file '%s' as text, since the other csv "
+                "file writes a key there that is no plain number, such as one with a leading "
+                "zero or a space. Rows pair only where both files write a key with the same "
+                "characters. A rule on the key, such as pad_zeros or whitespace_mode, makes "
+                "both sides write it one way.",
+                quoted_list(keys),
+                shown,
+            )
+        settled.append(CSVLoader().with_text(config, side.frame, columns))
     return settled[0], settled[1]
 
 
@@ -1402,9 +1434,9 @@ def csv_text_reason(
     """
     reasons: list[str] = []
     for label, config, frame in zip(("source", "target"), sources, frames, strict=True):
-        if not (isinstance(config, SourceConfig) and config.format == "csv"):
+        if not _is_csv(config):
             continue
-        side = _csv_side(diff, config, frame, renames=label == "source")
+        side = _side(diff, config, frame, renames=label == "source")
         stored = side.stored.get(column)
         if stored is None or stored not in side.by_rule or side.schema[stored] != pl.String:
             continue

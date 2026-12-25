@@ -3,10 +3,11 @@
 
 """Hold one table to itself across every format a side reads, with no rule.
 
-Two CSV files settle a column's type together. Any other pair does not: a CSV
-file against a Parquet file, a workbook against a JSON Lines file, a file
-against a table. There each side keeps the types its own format gives it, and
-the engine's rule for two types decides. So one table is written once in each
+A CSV file reads a column as text where the other side holds text there. Any
+other pair of types stays: a CSV file's numbers against a Parquet file's, a
+workbook against a JSON Lines file, a file against a table. There each side
+keeps the types its own format gives it, and the engine's rule for two types
+decides. So one table is written once in each
 file format and into a DuckDB and a SQLite table, and every side is compared
 with every other, in both directions: first as it is, where the pair must
 match, then against a copy with one cell changed in each column, where the
@@ -134,20 +135,26 @@ def _stored(frame: pl.DataFrame) -> list[tuple[object, ...]]:
     ).rows()
 
 
-def _write(kind: str, frame: pl.DataFrame, folder: Path, name: str) -> SourceRef:
-    """Write the table as one kind of side, and return the side that reads it."""
-    marks = ", ".join("?" * len(_SCHEMA))
+def _write(
+    kind: str, frame: pl.DataFrame, folder: Path, name: str, ddl: str | None = None
+) -> SourceRef:
+    """Write a table as one kind of side, and return the side that reads it.
+
+    `ddl` gives the column types of a table other than the one `_table` builds.
+    """
+    marks = ", ".join("?" * frame.width)
     if kind == "duckdb":
         path = folder / f"{name}.duckdb"
         with duckdb.connect(str(path)) as table:
-            table.execute(f"CREATE TABLE orders ({_DDL[kind]})")
+            table.execute(f"CREATE TABLE orders ({ddl or _DDL[kind]})")
             table.executemany(f"INSERT INTO orders VALUES ({marks})", frame.rows())
         return DuckDBConfig(database=str(path), table="orders")
     if kind == "sqlite":
         path = folder / f"{name}.db"
+        rows = frame.rows() if ddl else _stored(frame)
         with contextlib.closing(sqlite3.connect(path)) as connection, connection:
-            connection.execute(f"CREATE TABLE orders ({_DDL[kind]})")
-            connection.executemany(f"INSERT INTO orders VALUES ({marks})", _stored(frame))
+            connection.execute(f"CREATE TABLE orders ({ddl or _DDL[kind]})")
+            connection.executemany(f"INSERT INTO orders VALUES ({marks})", rows)
         return DatabaseConfig(uri="sqlite://" + quote(str(path)), table="orders")
     path = folder / f"{name}.{FILE_SUFFIXES.get(kind, kind)}"
     FILE_WRITERS[kind](frame, path)
@@ -275,3 +282,73 @@ class TestOneTableWithItsTypesNamed:
         )
 
         assert differing == {name: [_CHANGED] for name in _COLUMNS}
+
+
+_TEXT_DDL: Final = {
+    "duckdb": "id BIGINT, code VARCHAR, flag VARCHAR",
+    "sqlite": "id INTEGER, code TEXT, flag TEXT",
+}
+"""The column types of a table of codes, each of which is text."""
+
+
+def _codes(first: str = "250.00") -> pl.DataFrame:
+    """Build a table whose text reads as numbers and as booleans: diagnosis codes, and flags."""
+    return pl.DataFrame(
+        {
+            "id": [1, 2, 3],
+            "code": [first, "401.9", "530.81"],
+            "flag": ["true", "false", "true"],
+        }
+    )
+
+
+def _code_side(kind: str, folder: Path, name: str, first: str = "250.00") -> SourceRef:
+    """Write the table of codes as one kind of side, with text columns where the format has types."""
+    if kind == "excel":
+        pytest.importorskip("fastexcel")
+        pytest.importorskip("xlsxwriter")
+    return _write(kind, _codes(first), folder, name, _TEXT_DDL.get(kind))
+
+
+def _differing_codes(source: SourceRef, target: SourceRef) -> dict[str, list[int]]:
+    """Compare two sides of codes on `id` with no rule, and return each column's differing keys."""
+    result = DiffEngine.run_from_configs(DiffConfig(primary_keys=["id"]), source, target)
+    assert (result.summary.added_count, result.summary.removed_count) == (0, 0)
+    keys = {
+        name: sorted(result.get_mismatches(name)["id"].to_list())
+        for name in result.compared_columns
+    }
+    return {name: differing for name, differing in keys.items() if differing}
+
+
+@pytest.mark.parametrize("kind", [kind for kind in SIDES if kind != "csv"])
+@pytest.mark.parametrize("csv_is_source", [True, False], ids=["csv-first", "csv-second"])
+class TestTextThatACsvFileWouldReadAsNumbers:
+    """A column of text against its CSV export, whose values alone would make it numbers."""
+
+    def test_text_matches_its_own_csv_export(
+        self, tmp_path: Path, kind: str, csv_is_source: bool
+    ) -> None:
+        """Ensure `250.00` and `true`, held as text, match the CSV file written from them.
+
+        The CSV file alone would read `250.00` as the number 250.0 and `true`
+        as a boolean, which are written back as other text.
+        """
+        pair = [_code_side("csv", tmp_path, "export"), _code_side(kind, tmp_path, "held")]
+
+        differing = _differing_codes(*(pair if csv_is_source else pair[::-1]))
+
+        assert differing == {}
+
+    def test_text_that_differs_in_a_zero_is_reported(
+        self, tmp_path: Path, kind: str, csv_is_source: bool
+    ) -> None:
+        """Ensure the text `250.0` differs from `250.00` in a CSV file, which are one number."""
+        pair = [
+            _code_side("csv", tmp_path, "export"),
+            _code_side(kind, tmp_path, "held", first="250.0"),
+        ]
+
+        differing = _differing_codes(*(pair if csv_is_source else pair[::-1]))
+
+        assert differing == {"code": [1]}

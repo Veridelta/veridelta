@@ -383,8 +383,8 @@ _KEPT = (
 )
 _NO_NUMBER = "it holds a value that is no number, or no value at all"
 _OTHER_SIDE = (
-    "the other csv file holds text in that column, and two CSV files read a column as text on "
-    "both sides where either holds text"
+    "the other side holds text in that column, and a CSV file reads a column as text where the "
+    "other side holds text"
 )
 _AS_NUMBERS = (
     " To compare the column as numbers, name its type in the options of each csv file named "
