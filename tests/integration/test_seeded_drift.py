@@ -20,6 +20,10 @@ import yaml
 
 from tests.integration.duckdb_harness import run_local, run_pushdown
 from tests.integration.seeded_drift import (
+    A_JSON_FILE_HOLDS_NO_DATE,
+    FILE_SUFFIXES,
+    FILE_WRITERS,
+    JSON_READS_A_DATE,
     LEGACY_FORMAT,
     Case,
     Ledger,
@@ -43,7 +47,6 @@ from veridelta.exceptions import ConfigError, DataIntegrityError
 from veridelta.models import DiffConfig, DiffRule, SourceConfig, SourceType
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
@@ -71,6 +74,14 @@ _PLACED_AT_AS_DATE = stored_as(
     "source placed_at as a date, target placed_at at midnight",
 )
 _PAST_THE_FLOATS = 2**53 + 1
+_A_WORKBOOK_HOLDS_FLOATS = (
+    "A workbook holds every number as a 64-bit float, so the seed that only an integer past "
+    "2**53 or a decimal's 18th place holds is not in the file."
+)
+_NDJSON_READS_NO_DECIMAL = (
+    "Polars writes a decimal to JSON as a string, and its JSON Lines reader reads no decimal "
+    "from a string, so the side cannot name the column's type as a JSON side does."
+)
 _AMOUNT_AS_DECIMAL = stored_as(
     "amount",
     None,
@@ -325,6 +336,7 @@ CASES = [
             seeds=(change("status", 2, lambda: pl.lit("cancelled"), "set to cancelled"),),
             reshapes=(empty_source("note"),),
             pushdown_refuses="note",
+            not_held_by={"avro": "Polars writes no column without a type to an Avro file."},
         ),
         id="empty-source-column",
         marks=pytest.mark.only_on(
@@ -345,6 +357,7 @@ CASES = [
             change("quantity", 2, lambda: pl.col("quantity") + 0.5, "half a unit more"),
         ),
         reshapes=(_QUANTITY_AS_FLOAT,),
+        not_held_by={"excel": _A_WORKBOOK_HOLDS_FLOATS},
     ),
     Case(
         "integer-as-float-tolerance",
@@ -376,6 +389,7 @@ CASES = [
         ),
         reshapes=(_AMOUNT_AS_DECIMAL,),
         pushdown_refuses="amount",
+        not_held_by={"excel": _A_WORKBOOK_HOLDS_FLOATS, "ndjson": _NDJSON_READS_NO_DECIMAL},
     ),
     Case(
         "float-as-decimal-tolerance",
@@ -396,6 +410,7 @@ CASES = [
             ),
         ),
         reshapes=(_AMOUNT_AS_DECIMAL,),
+        not_held_by={"ndjson": _NDJSON_READS_NO_DECIMAL},
     ),
     Case(
         "timestamp-as-text",
@@ -491,42 +506,46 @@ def test_pushdown_reports_exactly_the_seeded_drift(case: Case) -> None:
     assert grade(pair.ledger, result, every_row=False) == [], "\n".join(statements)
 
 
-_WRITERS: dict[str, Callable[[pl.DataFrame, Path], object]] = {
-    "csv": lambda frame, path: frame.write_csv(path),
-    "parquet": lambda frame, path: frame.write_parquet(path),
-    "json": lambda frame, path: frame.write_json(path),
-    "ndjson": lambda frame, path: frame.write_ndjson(path),
-    "arrow": lambda frame, path: frame.write_ipc(path),
-    "avro": lambda frame, path: frame.write_avro(path),
-    "excel": lambda frame, path: frame.write_excel(path),
-}
-"""How Polars writes a frame in each format a file side reads."""
-
-_SUFFIXES = {"excel": "xlsx"}
-"""The suffix of a format whose files are not named after it."""
-
 _TEXT_FORMATS = frozenset({"csv", "json", "ndjson"})
-"""The formats that write a timestamp as text, so the side declares the column's type."""
+"""The formats that write a date or a timestamp as text, so the side declares the column's type."""
+
+
+def _declared(kind: SourceType, dtype: pl.DataType) -> object | None:
+    """Return the type a side must name for a column its format writes as text, or None.
+
+    A date and a timestamp are text in a CSV, a JSON, and a JSON Lines file.
+    A decimal is a string in the two JSON formats, and a number in a CSV
+    file, where the loader types it from its digits.
+    """
+    if kind not in _TEXT_FORMATS:
+        return None
+    if dtype == pl.Datetime:
+        return "Datetime"
+    if dtype == pl.Date:
+        return "Date"
+    if dtype.is_decimal() and kind != "csv":
+        return dtype
+    return None
 
 
 def _file_side(frame: pl.DataFrame, kind: SourceType, path: Path) -> SourceConfig:
     """Write a frame in a format and return the side that reads it back.
 
-    A text format holds no type for a timestamp, so the side names it under
-    `schema_overrides`, as a configuration file would.
+    A text format holds no type for a date or a timestamp, and JSON none for
+    a decimal, so the side names each under `schema_overrides`, as a
+    configuration file or a Python caller would.
     """
-    _WRITERS[kind](frame, path)
-    stamps = [name for name, dtype in frame.schema.items() if dtype == pl.Datetime]
-    if kind in _TEXT_FORMATS and stamps:
-        return SourceConfig(
-            path=str(path), options={"schema_overrides": dict.fromkeys(stamps, "Datetime")}
-        )
+    FILE_WRITERS[kind](frame, path)
+    named = {name: _declared(kind, dtype) for name, dtype in frame.schema.items()}
+    overrides = {name: dtype for name, dtype in named.items() if dtype is not None}
+    if overrides:
+        return SourceConfig(path=str(path), options={"schema_overrides": overrides})
     return SourceConfig(path=str(path))
 
 
 def test_every_format_a_file_side_reads_has_a_writer_here() -> None:
     """Ensure a format added to the loaders joins the cases below."""
-    assert set(_WRITERS) == set(get_args(SourceType))
+    assert set(FILE_WRITERS) == set(get_args(SourceType))
 
 
 @pytest.mark.only_on("duckdb", reason="A file is read by the local engine, on any backend.")
@@ -538,13 +557,19 @@ def test_a_run_of_two_files_reports_exactly_the_seeded_drift(
     """Ensure each file loader hands the engine what the file holds, so no seed is lost.
 
     A loader that drops a field, reads a value as empty, or types a column
-    from its first rows alone would pass the cases that go through frames.
+    from its first rows alone would pass the cases that go through frames. A
+    format that cannot hold a case skips it, with the reason the case gives.
     """
     if kind == "excel":
         pytest.importorskip("fastexcel")
         pytest.importorskip("xlsxwriter")
+    if kind in case.not_held_by:
+        pytest.skip(case.not_held_by[kind])
     pair = case.build()
-    suffix = _SUFFIXES.get(kind, kind)
+    dated = pl.Date in (*pair.source.dtypes, *pair.target.dtypes)
+    if kind == "json" and dated and not JSON_READS_A_DATE:
+        pytest.skip(A_JSON_FILE_HOLDS_NO_DATE)
+    suffix = FILE_SUFFIXES.get(kind, kind)
     source = _file_side(pair.source, kind, tmp_path / f"source.{suffix}")
     target = _file_side(pair.target, kind, tmp_path / f"target.{suffix}")
 
@@ -585,7 +610,7 @@ def test_drift_past_the_rows_a_reader_infers_from_is_reported(
         pl.when(pl.col("id") == 220).then(pl.lit("B")).otherwise("late").alias("late"),
         pl.when(pl.col("id") == 260).then(pl.lit("N/A")).otherwise("quantity").alias("quantity"),
     )
-    suffix = _SUFFIXES.get(kind, kind)
+    suffix = FILE_SUFFIXES.get(kind, kind)
 
     result = DiffEngine.run_from_configs(
         _config(),

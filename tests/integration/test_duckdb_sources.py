@@ -818,19 +818,28 @@ class TestDuckDBPushdown:
                 [DiffRule(column_names=["order date"], ignore=True)],
                 id="an-ignored-column",
             ),
-            pytest.param(('id INT, "x y" INT', "id INT, v INT"), [], id="a-column-of-one-side"),
+            pytest.param(
+                ('id INT, n INT, "x y" INT', "id INT, n INT, v INT"),
+                [],
+                id="a-column-of-one-side",
+            ),
         ],
     )
     def test_a_column_pushdown_never_names_can_hold_any_name(
         self, tmp_path: Path, columns: tuple[str, str], rules: list[DiffRule]
     ) -> None:
-        """Ensure only a column a statement names is held to the plain names."""
+        """Ensure only a column a statement names is held to the plain names.
+
+        A column of one side alone is left out under `intersection`, and stops
+        the run under the default `exact`, so the mode is written out. Each
+        side also holds a column to compare, since a run that compares none stops.
+        """
         database = _duckdb(
             tmp_path / "warehouse.duckdb",
             f"CREATE TABLE legacy ({columns[0]})",
             f"CREATE TABLE modern ({columns[1]})",
         )
-        config = DiffConfig(primary_keys=["id"], rules=rules)
+        config = DiffConfig(primary_keys=["id"], rules=rules, schema_mode="intersection")
 
         pushdown = DiffEngine.run_from_configs(config, *_sides(database, pushdown=True))
 

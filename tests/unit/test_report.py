@@ -775,7 +775,8 @@ class TestHTMLReport:
         """Ensure the record names both sides, the keys, the engine, the versions, and the end."""
         page = render_html(_recorded(_result(), _COMPARED))
 
-        record = page[page.index('id="run-record"') : page.index("</dl>")]
+        record = page[page.index('id="run-record"') :]
+        record = record[: record.index("</dl>")]
         for shown in (
             "<dt>Source</dt><dd><code>exports/legacy.csv</code> &middot; type <code>file</code>",
             "<dt>Target</dt><dd>not named &middot; type <code>database</code>",
@@ -1085,8 +1086,10 @@ class TestMarkdownSummary:
         """Ensure a record with nothing to trace adds no line, and no record adds none."""
         empty = RunProvenance(veridelta_version="0.41.2", started_at=_RUN_RECORD.started_at)
 
-        assert "Run record:" not in render_markdown(_recorded(_result(), empty))
-        assert "Compared:" not in render_markdown(_recorded(_result(), empty))
+        lines = render_markdown(_recorded(_result(), empty)).splitlines()
+
+        assert not [line for line in lines if line.startswith(("Run record:", "Compared:"))]
+        assert "- Compared: 1 column: `val`" in lines
         assert "Run record:" not in render_markdown(_result())
 
     def test_its_json_carries_the_run_record(self) -> None:

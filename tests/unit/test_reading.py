@@ -515,17 +515,23 @@ class TestCsvTypesInAComparison:
         assert summary.column_mismatches == {"zip": 2, "account": 2}
 
     def test_a_type_the_user_gave_is_not_changed_for_the_other_side(self, tmp_path: Path) -> None:
-        """Ensure `schema_overrides` on one side keeps its type, whatever the other side holds."""
-        left = _csv(tmp_path, "id,zip\n1,123\n", "legacy.csv")
-        right = _csv(tmp_path, "id,zip\n1,00123\n", "modern.csv")
+        """Ensure `schema_overrides` on one side keeps its type, whatever the other side holds.
 
-        summary = DiffEngine.run_from_configs(
+        The column stays a number on that side, and the engine compares the
+        number with the other side's text, where `00123` is not `123`.
+        """
+        left = _csv(tmp_path, "id,zip\n1,123\n2,5\n", "legacy.csv")
+        right = _csv(tmp_path, "id,zip\n1,00123\n2,5\n", "modern.csv")
+
+        result = DiffEngine.run_from_configs(
             DiffConfig(primary_keys=["id"]),
             SourceConfig(path=left, options={"schema_overrides": {"zip": "Int64"}}),
             SourceConfig(path=right),
-        ).summary
+        )
 
-        assert summary.is_match is True
+        assert result.changed.schema["zip_source"] == pl.Int64
+        assert result.changed.schema["zip_target"] == pl.String
+        assert result.changed["id"].to_list() == [1]
 
     def test_text_the_user_gave_one_side_is_text_on_the_other(self, tmp_path: Path) -> None:
         """Ensure `schema_overrides: {zip: String}` on one side alone compares the column as text."""

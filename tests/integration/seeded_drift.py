@@ -24,9 +24,11 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final, Literal
 
 import polars as pl
+from packaging.version import Version
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+    from pathlib import Path
 
     from veridelta.models import DiffConfig, DiffResult
 
@@ -38,6 +40,37 @@ ROWS: Final = 60
 
 LEGACY_FORMAT: Final = "%d/%m/%Y %H:%M"
 """How a legacy system writes `placed_at` as text."""
+
+FILE_WRITERS: Final[dict[str, Callable[[pl.DataFrame, Path], object]]] = {
+    "csv": lambda frame, path: frame.write_csv(path),
+    "parquet": lambda frame, path: frame.write_parquet(path),
+    "json": lambda frame, path: frame.write_json(path),
+    "ndjson": lambda frame, path: frame.write_ndjson(path),
+    "arrow": lambda frame, path: frame.write_ipc(path),
+    "avro": lambda frame, path: frame.rechunk().write_avro(path),
+    "excel": lambda frame, path: frame.write_excel(path),
+}
+"""How Polars writes a frame in each format a file side reads.
+
+A frame goes to Avro in one chunk: Polars before 2.0 writes a frame of two
+chunks, as a table with appended rows is, as a file that no reader takes.
+"""
+
+JSON_READS_A_DATE: Final = Version(pl.__version__) >= Version("1.41.0")
+"""Whether Polars reads a JSON string as the `Date` that `schema_overrides` names.
+
+Polars 1.39 and 1.40 fail on it, so on them a JSON file cannot hold a date as
+a date, and a case that needs one is skipped for that format.
+"""
+
+A_JSON_FILE_HOLDS_NO_DATE: Final = (
+    "Polars before 1.41 reads no JSON string as the Date its options name, so the file "
+    "cannot hold a date as a date."
+)
+"""Why a case with a date column is skipped for a JSON file on those versions."""
+
+FILE_SUFFIXES: Final = {"excel": "xlsx"}
+"""The suffix of a format whose files are not named after it."""
 
 _SCHEMA: Final = {
     KEY: pl.Int64(),
@@ -388,6 +421,10 @@ class Case:
         ignored (frozenset[str]): Columns the configuration leaves out.
         pushdown_refuses (str | None): The column pushdown refuses to compare,
             when the case holds a pair of types only a local run converts.
+        not_held_by (Mapping[str, str]): The file formats that cannot hold
+            the case, each with the reason: what the file loses of a seed as
+            Polars writes it, so that a run of two such files has no such
+            drift to report.
     """
 
     name: str
@@ -396,6 +433,7 @@ class Case:
     reshapes: tuple[Reshape, ...] = ()
     ignored: frozenset[str] = field(default_factory=frozenset)
     pushdown_refuses: str | None = None
+    not_held_by: Mapping[str, str] = field(default_factory=dict[str, str])
 
     def build(self, seed: int = 7) -> SeededPair:
         """Seed a clean table and record what the seeds should report.
