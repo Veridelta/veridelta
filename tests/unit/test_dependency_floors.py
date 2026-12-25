@@ -44,6 +44,10 @@ _FIRST_THE_CHECKS_FOLLOW = {
     # a table with a deletion vector, and before 1.6.1 deltalake reads no
     # `fs:` or `opendal+fs:` URI, which `_decoded_twice` is written for.
     "deltalake": Version("1.6.1"),
+    # `ExcelLoader` reads a sheet once more with every cell as text, through
+    # `dtypes: string`, which fastexcel takes for a whole sheet from 0.12.0.
+    # On 0.11, a sheet with an empty cell in a typed column fails to load.
+    "fastexcel": Version("0.12.0"),
 }
 
 _READS_THROUGH_PYARROW = ("databricks", "bigquery", "database", "delta", "duckdb", "iceberg")

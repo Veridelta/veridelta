@@ -105,7 +105,9 @@ iceberg = [
     # pyarrow only in an extra of its own.
     "pyarrow>=23.0.1",
 ]
-excel = ["fastexcel>=0.11.0"]
+# 0.12.0 first takes one type for every column of a sheet. The loader reads a
+# sheet a second time that way, as text, to find a cell its types read as empty.
+excel = ["fastexcel>=0.12.0"]
 # 3.0.0 settled the `score_cutoff` behavior the fuzzy rules rely on.
 fuzzy = ["rapidfuzz>=3.0.0"]
 database = [

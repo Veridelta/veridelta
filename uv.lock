@@ -5093,7 +5093,7 @@ requires-dist = [
     { name = "databricks-sql-connector", marker = "extra == 'databricks'", specifier = ">=3.0.0" },
     { name = "deltalake", marker = "extra == 'delta'", specifier = ">=1.6.1" },
     { name = "duckdb", marker = "extra == 'duckdb'", specifier = ">=1.5.0,<2" },
-    { name = "fastexcel", marker = "extra == 'excel'", specifier = ">=0.11.0" },
+    { name = "fastexcel", marker = "extra == 'excel'", specifier = ">=0.12.0" },
     { name = "google-cloud-bigquery", marker = "extra == 'bigquery'", specifier = ">=3.11.0" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.3.0,<3" },
     { name = "polars", specifier = ">=1.39.3,<3" },
