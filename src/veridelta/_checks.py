@@ -191,7 +191,7 @@ def regex_findings(diff: DiffConfig, *, pushdown: bool) -> list[ConfigFinding]:
             if reason is None:
                 continue
             message = (
-                f"rules[{index}] regex_replace pattern {pattern!r} does not compile in "
+                f"rules[{index}] regex_replace pattern '{pattern}' does not compile in "
                 f"Polars ({reason})."
             )
             path = ("rules", index, "regex_replace")
@@ -206,6 +206,24 @@ def regex_findings(diff: DiffConfig, *, pushdown: bool) -> list[ConfigFinding]:
             else:
                 findings.append(error_finding(message, path=path))
     return findings
+
+
+def refuse_unread_patterns(diff: DiffConfig) -> None:
+    """Stop a local run on a `regex_replace` pattern that Polars' engine rejects.
+
+    Polars rejects such a pattern only as the comparison collects, in an
+    error that names no rule. `validate` reports the same pattern as a finding.
+
+    Raises:
+        ConfigError: If a pattern does not compile in Polars, naming its rule.
+    """
+    findings = regex_findings(diff, pushdown=False)
+    if findings:
+        raise ConfigError(
+            f"{findings[0].message} A local run reads the pattern with Polars' engine, "
+            "which takes no look-around and no backreference. Write the pattern without "
+            "them, such as with a group the replacement puts back."
+        )
 
 
 def unknown_column_findings(

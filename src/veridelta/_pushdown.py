@@ -518,6 +518,25 @@ def unparsed_statements(
     )
 
 
+def _raise_unparsed(unparsed: dict[str, dict[str, tuple[str, int]]]) -> None:
+    """Raise for the first column a side's `datetime_format` does not fit, source first.
+
+    Args:
+        unparsed (dict[str, dict[str, tuple[str, int]]]): For each side, each
+            parsed column's format and the count of its values that do not fit.
+
+    Raises:
+        DataIntegrityError: If a side holds such a value.
+    """
+    for side, columns in unparsed.items():
+        other = unparsed.get("target" if side == "source" else "source", {})
+        for column, (fmt, count) in columns.items():
+            if count:
+                # The other side's text all fits: the two sides write two forms.
+                two_forms = other.get(column, (fmt, None))[1] == 0
+                raise unparsed_values_error(column, fmt, side, count, two_forms=two_forms)
+
+
 def reject_unparsed_pushdown_values(
     connector: PushdownSession,
     tables: tuple[str, str],
@@ -533,6 +552,7 @@ def reject_unparsed_pushdown_values(
         ConnectorError: If a count comes back in another shape than the
             statement selects, or is no number.
     """
+    unparsed: dict[str, dict[str, tuple[str, int]]] = {}
     unconverted: list[DataIntegrityError] = []
     for table, query, side in zip(tables, statements, ("source", "target"), strict=True):
         if query is None:
@@ -548,13 +568,15 @@ def reject_unparsed_pushdown_values(
         except (TypeError, ValueError) as exc:
             raise ConnectorError(f"{label} returned a non-numeric value.") from exc
         parsed = len(query.columns)
-        for (column, fmt), count in zip(query.columns, counts[:parsed], strict=True):
-            if count:
-                raise unparsed_values_error(column, fmt, side, count)
+        unparsed[side] = {
+            column: (fmt, count)
+            for (column, fmt), count in zip(query.columns, counts[:parsed], strict=True)
+        }
         for (column, target), count in zip(query.casts, counts[parsed:], strict=True):
             if count:
                 unconverted.append(unconverted_values_error(column, target, side, count))
     # A local run checks every format on both sides before any cast.
+    _raise_unparsed(unparsed)
     if unconverted:
         raise unconverted[0]
 

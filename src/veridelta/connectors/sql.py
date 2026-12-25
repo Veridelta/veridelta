@@ -515,7 +515,7 @@ def _replacement_tokens(pattern: str, replacement: str) -> list[str | int]:
 
 def _group_number(pattern: str, replacement: str, name: str) -> int:
     """Return the group a reference names, if a warehouse can refer to it."""
-    where = f"regex_replace replacement {replacement!r} for pattern {pattern!r}"
+    where = f"regex_replace replacement '{replacement}' for pattern '{pattern}'"
     if _GROUP_NUMBER.fullmatch(name) is None:
         raise ConfigError(
             f"{where} refers to a group by name (${{{name}}}), which SQL pushdown cannot "
@@ -2975,7 +2975,7 @@ class SQLPushdownCompiler:
             else f"Write the characters out, as in {explicit},"
         )
         raise ConfigError(
-            f"regex_replace pattern {pattern!r} holds \\{letter}, which SQL pushdown cannot "
+            f"regex_replace pattern '{pattern}' holds \\{letter}, which SQL pushdown cannot "
             "read as a local run does: a local run reads it over every script, so that a "
             "letter such as 'ü' is a word character, and each database reads it by its own "
             f"rules. {remedy} which both read alike, or compare locally instead "
@@ -2990,7 +2990,7 @@ class SQLPushdownCompiler:
                 or names a class and no run has shown the dialect to read the
                 name over ASCII. The error names what to write instead.
         """
-        where = f"regex_replace pattern {pattern!r} holds"
+        where = f"regex_replace pattern '{pattern}' holds"
         for found in _sets_in_classes(pattern):
             named = _NAMED_CLASS.fullmatch(found)
             if named is None:
@@ -3028,7 +3028,7 @@ class SQLPushdownCompiler:
         ):
             raise ConfigError(
                 f"regex_replace cannot be pushed down to {self.dialect.value} with the "
-                f"replacement {replacement!r}: {refusal}. Use a replacement of plain text, or "
+                f"replacement '{replacement}': {refusal}. Use a replacement of plain text, or "
                 "compare locally instead (pushdown: false)."
             )
         written: list[str] = []

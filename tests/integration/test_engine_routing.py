@@ -162,6 +162,17 @@ def _configure_warehouse_compiler(mocker: MockerFixture, name: str = "SnowflakeC
     return connector_cls
 
 
+_SOURCE_FITS = (
+    ", while every value of the source dataset fits it. If the two sides write the column in "
+    "two forms, one format reads one of them alone. Keep the format for the source, and read "
+    "the target as a date where it is read: a csv file whose dates are ISO 8601, such as "
+    "2026-01-05, takes schema_overrides with Date or Datetime in its options. Or rewrite one "
+    "side's form into the other's with regex_replace. If the values are placeholders, map them "
+    "to null with null_values."
+)
+"""How the error for a `datetime_format` ends when the source's values all fit it."""
+
+
 class TestEngineConnectorRouting:
     """Validate LoaderFactory lakehouse scans and DiffEngine warehouse routing."""
 
@@ -389,7 +400,7 @@ class TestEngineConnectorRouting:
 
         assert str(caught.value) == (
             "Column 'amount' sets datetime_format='%d/%m/%Y', but 4 values do not fit it in the "
-            "target dataset. Correct the format, or map such values to null with null_values."
+            f"target dataset{_SOURCE_FITS}"
         )
         executed = [
             query.kwargs["query_type"] for query in connector.execute_pushdown.call_args_list
@@ -410,7 +421,7 @@ class TestEngineConnectorRouting:
             pytest.param(
                 [2, 5],
                 "Column 'amount' sets datetime_format='%Y', but 2 values do not fit it in the "
-                "target dataset. Correct the format, or map such values to null with null_values.",
+                f"target dataset{_SOURCE_FITS}",
                 id="a-format-on-the-target-comes-first",
             ),
             pytest.param(

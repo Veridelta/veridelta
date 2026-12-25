@@ -26,6 +26,7 @@ from veridelta._checks import (
     missing_extra_findings,
     pushdown_findings,
     pushdown_schema_findings,
+    refuse_unread_patterns,
     regex_findings,
     shadowed_rule_findings,
     shown_message,
@@ -1011,11 +1012,20 @@ class DiffEngine:
         try:
             yield
         except pl.exceptions.InvalidOperationError:
-            for side, check in self._parse_checks.items():
-                for column, count in check.collect().row(0, named=True).items():
+            unparsed = {
+                side: check.collect().row(0, named=True)
+                for side, check in self._parse_checks.items()
+            }
+            for side, counts in unparsed.items():
+                other = unparsed.get("target" if side == "source" else "source", {})
+                for column, count in counts.items():
                     if count:
                         fmt = self._get_effective_rule(column)["datetime_format"]
-                        raise unparsed_values_error(column, str(fmt), side, count) from None
+                        # The other side's text all fits: the two sides write two forms.
+                        two_forms = other.get(column) == 0
+                        raise unparsed_values_error(
+                            column, str(fmt), side, count, two_forms=two_forms
+                        ) from None
             for side, check in self._cast_checks.items():
                 for column, count in check.collect().row(0, named=True).items():
                     if count:
@@ -1316,6 +1326,7 @@ class DiffEngine:
 
     def _plan(self) -> tuple[list[str], list[pl.Expr]]:
         """Align, validate, and normalize both frames, then build the comparisons."""
+        refuse_unread_patterns(self.config)
         self._align_structure()
         self._refuse_reserved_names()
         self._validate_schema()

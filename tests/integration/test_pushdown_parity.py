@@ -807,13 +807,14 @@ class TestDatetimeFormatParity:
         assert {key: getattr(summary, key) for key in expected} == expected
 
     @pytest.mark.parametrize(
-        ("source", "target", "side", "count"),
+        ("source", "target", "side", "count", "other_fits"),
         [
             pytest.param(
                 ["2026-01-05", "2026-03-01", None],
                 ["2026-02-07", "1999-12-31", None],
                 "source",
                 "2 values do",
+                False,
                 id="format-fits-no-value",
             ),
             pytest.param(
@@ -821,6 +822,7 @@ class TestDatetimeFormatParity:
                 ["05/01/2026", "not a date", None],
                 "target",
                 "1 value does",
+                True,
                 id="one-value-in-the-target",
             ),
             pytest.param(
@@ -828,26 +830,44 @@ class TestDatetimeFormatParity:
                 ["05/01/2026", "01/03/2026", "02/03/2026"],
                 "source",
                 "3 values do",
+                True,
                 id="whitespace-after-a-date",
             ),
         ],
     )
     def test_a_value_the_format_does_not_fit_stops_both_paths(
-        self, source: list[str | None], target: list[str | None], side: str, count: str
+        self,
+        source: list[str | None],
+        target: list[str | None],
+        side: str,
+        count: str,
+        other_fits: bool,
     ) -> None:
         """Ensure neither path reads such a value as NULL, which would match another one.
 
         A day-first format on ISO dates once passed the whole column on both
-        paths. Both now stop with the same count, and quote no value.
+        paths. Both now stop with the same count, and quote no value. Where
+        the other side's values all fit, both say so in the same words.
         """
         src = pl.DataFrame({"id": [1, 2, 3], "ts": source}, schema_overrides={"ts": pl.String})
         tgt = pl.DataFrame({"id": [1, 2, 3], "ts": target}, schema_overrides={"ts": pl.String})
         config = DiffConfig(
             primary_keys=["id"], rules=[DiffRule(column_names=["ts"], datetime_format="%d/%m/%Y")]
         )
+        other = "target" if side == "source" else "source"
+        advice = (
+            f", while every value of the {other} dataset fits it. If the two sides write the "
+            "column in two forms, one format reads one of them alone. Keep the format for the "
+            f"{other}, and read the {side} as a date where it is read: a csv file whose dates "
+            "are ISO 8601, such as 2026-01-05, takes schema_overrides with Date or Datetime in "
+            "its options. Or rewrite one side's form into the other's with regex_replace. If "
+            "the values are placeholders, map them to null with null_values."
+            if other_fits
+            else ". Correct the format, or map such values to null with null_values."
+        )
         expected = (
             f"Column 'ts' sets datetime_format='%d/%m/%Y', but {count} not fit it in the "
-            f"{side} dataset. Correct the format, or map such values to null with null_values."
+            f"{side} dataset{advice}"
         )
 
         with pytest.raises(DataIntegrityError) as local:

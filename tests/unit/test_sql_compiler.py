@@ -2527,7 +2527,7 @@ class TestRegexShorthandClasses:
             SQLPushdownCompiler(dialect).compile_column_predicate(rule, "name")
 
         message = str(caught.value)
-        assert message.startswith(f"regex_replace pattern {pattern!r} holds {found}, which")
+        assert message.startswith(f"regex_replace pattern '{pattern}' holds {found}, which")
         assert f"Write the characters out, as in {written}," in message
         assert message.endswith("or compare locally instead (pushdown: false).")
 
@@ -2623,7 +2623,7 @@ class TestRegexClassSyntax:
             SQLPushdownCompiler(dialect).compile_column_predicate(_class_rule(pattern), "name")
 
         message = str(caught.value)
-        assert message.startswith(f"regex_replace pattern {pattern!r} holds {found}, which")
+        assert message.startswith(f"regex_replace pattern '{pattern}' holds {found}, which")
         assert f"Write the characters out, as in {written}," in message
         assert message.endswith("or compare locally instead (pushdown: false).")
 
@@ -2657,7 +2657,7 @@ class TestRegexClassSyntax:
             SQLPushdownCompiler(dialect).compile_column_predicate(_class_rule(pattern), "name")
 
         message = str(caught.value)
-        assert message.startswith(f"regex_replace pattern {pattern!r} holds {found}, which")
+        assert message.startswith(f"regex_replace pattern '{pattern}' holds {found}, which")
         assert "with a backslash before" in message
         assert message.endswith("or compare locally instead (pushdown: false).")
 

@@ -241,10 +241,15 @@ class TestYAMLConfigurationParsing:
         with pytest.raises(ConfigError) as info:
             _load_yaml(tmp_path, text)
 
+        remedy = (
+            "Write one merge key that lists both, as <<: [*first, *second]."
+            if key == "<<"
+            else "Merge the two into one, so that neither loses what it holds, or rename one "
+            "of them."
+        )
         assert str(info.value) == (
             f"The key '{key}' is written twice in one mapping, at line {first} and at line "
-            f"{second}. YAML would keep the second and drop the first with no warning. "
-            "Remove one of them, or rename it."
+            f"{second}. YAML would keep the second and drop the first with no warning. {remedy}"
         )
         assert info.value.locations == (
             ConfigLocation(line=first),

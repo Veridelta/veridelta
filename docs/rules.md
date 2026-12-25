@@ -76,6 +76,8 @@ rules:
     absolute_tolerance: 0.01
 ```
 
+A rename onto a name the source already holds, or that another rule gives a second source column, stops the run with a `ConfigError` that names both columns, since the source would hold two columns of one name. Give `rename_to` a name no other source column has or takes, or leave the other column out where the source is read.
+
 Write a renamed primary key in `primary_keys` with its target name. Local runs and pushdown both accept it, and pushdown reads the source column under its stored name.
 
 ## Transform order
@@ -145,7 +147,7 @@ rules:
     cast_to: "Float64"
 ```
 
-Patterns use the regular expression syntax of Polars, which has no look-around and no backreferences, unlike Python's `re`.
+Patterns use the regular expression syntax of Polars, which has no look-around and no backreferences, unlike Python's `re`. A local run stops on such a pattern with a `ConfigError` that names its rule, before it reads a row, as `veridelta validate` reports it. Write the pattern without them, such as with a group the replacement puts back: `(Mr)\.` with the replacement `$1` in place of `(?<=Mr)\.`.
 
 `\d`, `\w`, `\s`, and `\b` read every script in a local run: `ü` is a word character and a no-break space is a space. Pushdown refuses these four and their capital forms, since each database reads them over other characters. Write the characters out, as in `[0-9]` or `[A-Za-z0-9_]`, in a rule that both paths run; see [Text in SQL](pushdown.md#text-in-sql).
 

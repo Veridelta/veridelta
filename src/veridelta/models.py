@@ -10,6 +10,7 @@ Python, and the results a comparison returns.
 import math
 import os
 import re
+import warnings
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -590,7 +591,12 @@ class DiffRule(BaseModel):
         if v is not None:
             for pattern in v:
                 try:
-                    re.compile(pattern)
+                    # Python warns that a set inside a class, such as `[[:alpha:]]`, may change
+                    # meaning in its own `re`. Polars reads the pattern, so the warning says
+                    # nothing about a run, and it would print on each one.
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", FutureWarning)
+                        re.compile(pattern)
                 except re.error as err:
                     raise ValueError(f"Invalid regex replace pattern '{pattern}': {err}") from err
         return v

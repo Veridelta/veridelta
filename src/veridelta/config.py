@@ -394,10 +394,16 @@ class _AliasCheckingLoader(yaml.SafeLoader):
             )
             line = key.start_mark.line + 1
             if written in first:
+                remedy = (
+                    "Write one merge key that lists both, as <<: [*first, *second]."
+                    if written is _MERGE_TAG
+                    else "Merge the two into one, so that neither loses what it holds, or "
+                    "rename one of them."
+                )
                 raise ConfigError(
                     f"The key '{key.value}' is written twice in one mapping, at line "
                     f"{first[written]} and at line {line}. YAML would keep the second and "
-                    "drop the first with no warning. Remove one of them, or rename it.",
+                    f"drop the first with no warning. {remedy}",
                     locations=(
                         ConfigLocation(line=first[written]),
                         ConfigLocation(line=line, column=key.start_mark.column + 1),

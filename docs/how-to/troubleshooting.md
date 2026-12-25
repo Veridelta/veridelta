@@ -66,7 +66,7 @@ Configuration Error
 Rows pair only on keys of one type, or of two integer or two float types, and these primary keys hold two other types: 'id' (String in the source, Int64 in the target). Give each a rule with cast_to, such as cast_to: Int64, so both sides hold one type.
 ```
 
-Two exports often type one key differently. A CSV with padded keys, such as `" 1"`, reads them as text, where a Parquet file stored integers. Give the key a rule with `cast_to`, and trim it first if it is padded:
+Two exports often type one key differently. A CSV with padded keys, such as `" 1"`, reads them as text, where a Parquet file stored integers. Give the key a rule with `cast_to`, and trim it first if it is padded. The error names the type to cast to, which is the type of the side that is not text, such as `Date` for a date key against text:
 
 ```yaml
 rules:
@@ -92,6 +92,22 @@ Column 'placed_at' sets datetime_format='%d/%m/%Y', but 3 values do not fit it i
 A `datetime_format` reads every value of the column that is not NULL, and stops on one it does not fit. Read as NULL, such values would match each other, and a format that swaps the day and the month would pass the column. The error counts the values and quotes none, so look at the column in the dataset it names.
 
 Where the format is wrong, correct it. Where the column holds a placeholder such as `N/A` beside its dates, list the placeholder in the rule's `null_values`, which compares it as null. Values in two formats need one format in the data, or a `regex_replace` that rewrites one form into the other before the parse.
+
+When each side writes its dates its own way, such as `2026-01-05` in the source and `01/05/2026` in the target, one format fits one side alone, and correcting it moves the stop to the other side. The error then says that every value of the other side fits. Keep the format for the side it fits, and read the other side as dates where it is read. A format applies only to a side that holds the column as text, so a side read as dates skips it:
+
+```yaml
+source:
+  path: legacy.csv
+  options:
+    schema_overrides:
+      placed_at: Date
+target:
+  path: modern.csv
+primary_keys: [order_id]
+rules:
+  - column_names: [placed_at]
+    datetime_format: "%m/%d/%Y"
+```
 
 ## Only one side of a timestamp carries a timezone
 

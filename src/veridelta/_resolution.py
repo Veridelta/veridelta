@@ -58,17 +58,42 @@ def unusable_sentinel_error(
     )
 
 
-def unparsed_values_error(column: str, fmt: str, side: str, count: int) -> DataIntegrityError:
+def unparsed_values_error(
+    column: str, fmt: str, side: str, count: int, *, two_forms: bool = False
+) -> DataIntegrityError:
     """Build the error for a `datetime_format` that meets values it does not fit.
 
     Such a value read as NULL would match every other one, so a format with a
     typo would pass a whole column. Like `unconverted_values_error`, this one
     counts the values and quotes none.
+
+    Args:
+        column (str): The column the rule governs.
+        fmt (str): The format the rule sets.
+        side (str): The side that holds the values, `source` or `target`.
+        count (int): How many values do not fit.
+        two_forms (bool): Whether the other side holds the column as text too,
+            and every value of it fits. One format then reads one side alone,
+            and correcting it would move the stop to the other side.
     """
     counted = "1 value does" if count == 1 else f"{count} values do"
-    return DataIntegrityError(
+    opening = (
         f"Column '{column}' sets datetime_format='{fmt}', but {counted} not fit it in the "
-        f"{side} dataset. Correct the format, or map such values to null with null_values."
+        f"{side} dataset"
+    )
+    if two_forms:
+        other = "target" if side == "source" else "source"
+        return DataIntegrityError(
+            f"{opening}, while every value of the {other} dataset fits it. If the two sides "
+            "write the column in two forms, one format reads one of them alone. Keep the "
+            f"format for the {other}, and read the {side} as a date where it is read: a csv "
+            "file whose dates are ISO 8601, such as 2026-01-05, takes schema_overrides with "
+            "Date or Datetime in its options. Or rewrite one side's form into the other's "
+            "with regex_replace. If the values are placeholders, map them to null with "
+            "null_values."
+        )
+    return DataIntegrityError(
+        f"{opening}. Correct the format, or map such values to null with null_values."
     )
 
 
@@ -118,11 +143,34 @@ def mixed_key_types_error(
     described = ", ".join(
         f"'{key}' ({source} in the source, {target} in the target)" for key, source, target in mixed
     )
+    name = _cast_name(*mixed[0][1:])
+    remedy = (
+        "Convert the key where it is read, so both sides hold one type: cast_to names no "
+        f"type that holds a {mixed[0][1]} and a {mixed[0][2]}."
+        if name is None
+        else f"Give each a rule with cast_to, such as cast_to: {name}, so both sides hold one type."
+    )
     return ConfigError(
         "Rows pair only on keys of one type, or of two integer or two float types, "
-        f"and these primary keys hold two other types: {described}. Give each "
-        "a rule with cast_to, such as cast_to: Int64, so both sides hold one type."
+        f"and these primary keys hold two other types: {described}. {remedy}"
     )
+
+
+def _cast_name(source: pl.DataType, target: pl.DataType) -> str | None:
+    """Name the `cast_to` type that fits a key of two types: the type of the side that is no text.
+
+    Text usually writes the other side's values, so the other side's type
+    reads both. A type that `cast_to` does not name, such as a time of day,
+    or reads from no text, such as a boolean, has none.
+    """
+    dtype = target if isinstance(source, pl.String) else source
+    if dtype.is_integer():
+        return "Int64"
+    if dtype.is_float() or dtype.is_decimal():
+        return "Float64"
+    if isinstance(dtype, pl.Date):
+        return "Date"
+    return "Datetime" if isinstance(dtype, pl.Datetime) else None
 
 
 def reject_unzoned_timezone(column: str, dtype: pl.DataType, zone: str) -> None:
@@ -195,6 +243,24 @@ def reject_zone_guess(column: str, source: pl.DataType, target: pl.DataType) -> 
         f"side, since a wrong guess shifts every value. Store both sides with a timezone, {cast}"
         "or set strict_types: true to report the column as type drift."
     )
+
+
+def type_name(dtype: object) -> str:
+    """Name a type without the categories of an Enum, which are values of the column.
+
+    A warning goes to a log, which may show no value. A list, an array, or a
+    struct is named with its members, each named the same way.
+    """
+    if isinstance(dtype, pl.Enum):
+        return "Enum"
+    if isinstance(dtype, pl.List):
+        return f"List({type_name(dtype.inner)})"
+    if isinstance(dtype, pl.Array):
+        return f"Array({type_name(dtype.inner)}, shape={dtype.shape})"
+    if isinstance(dtype, pl.Struct):
+        fields = ", ".join(f"{field.name!r}: {type_name(field.dtype)}" for field in dtype.fields)
+        return f"Struct({{{fields}}})"
+    return str(dtype)
 
 
 def quoted_list(names: Sequence[str]) -> str:
@@ -359,8 +425,9 @@ def skipped_settings(
         notes.extend(
             (
                 ("rules", index, setting),
-                f"rules[{index}] sets {setting} on '{column}', which holds {source} in the "
-                f"source and {target} in the target, so the setting does nothing there. "
+                f"rules[{index}] sets {setting} on '{column}', which holds "
+                f"{type_name(source)} in the source and {type_name(target)} in the target, "
+                "so the setting does nothing there. "
                 f"{skipped[setting][1]}{explained if setting in _TOLERANCES else ''}",
             )
             for setting in found
@@ -683,6 +750,16 @@ def drop_and_rename(
     tgt_cols = target.collect_schema().names()
 
     src_rename, src_drop = alignment_maps(rules, src_cols, rename=True)
+    kept = [name for name in src_cols if name not in src_drop]
+    named = [src_rename.get(name, name) for name in kept]
+    for old, new in src_rename.items():
+        if named.count(new) > 1:
+            raise ConfigError(
+                f"A rule renames the source column '{old}' to '{new}', and the source would "
+                f"then hold two columns named '{new}'. Give rename_to a name that no other "
+                "source column has or takes, or leave the other column out where the source "
+                "is read."
+            )
     # The target already carries the post-rename spellings, which the
     # resolver matches under either name.
     _, tgt_drop = alignment_maps(rules, tgt_cols, rename=False)
@@ -718,9 +795,18 @@ def missing_keys(
     shown = ", ".join(repr(column)[:60] for column in columns[:10])
     if len(columns) > 10:
         shown += f", and {len(columns) - 10} more"
+    near = _near_pairs(missing, columns)
+    hint = ""
+    if near:
+        listed = ", ".join(f"{key!r} with {column!r}" for key, column in near)
+        hint = (
+            f" These would pair if case and spacing were ignored: {listed}. Set "
+            "normalize_column_names: true in a configuration file, or write the key as "
+            "the column is named."
+        )
     return (
         f"The primary {noun} {keys} {verb} not among the columns of {where}. "
-        f"The columns read are: {shown}."
+        f"The columns read are: {shown}.{hint}"
     )
 
 

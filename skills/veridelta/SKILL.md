@@ -33,7 +33,7 @@ Veridelta compares two datasets, such as two files or two warehouse tables, unde
 
     Some stops ask for a choice about the data, and the message names the choices. Ask the user before making one, and never remove a rule to get a verdict:
 
-    - A `DataIntegrityError` that counts the values a `datetime_format` does not fit. The format is wrong, or the column holds a placeholder such as `N/A`, which the rule's `null_values` declares.
+    - A `DataIntegrityError` that counts the values a `datetime_format` does not fit. The format is wrong, or the column holds a placeholder such as `N/A`, which the rule's `null_values` declares. When the error says that every value of the other side fits, the two sides write their dates in two forms: keep the format for the side it fits, and read the other side as dates where it is read, such as with `schema_overrides` on a CSV file of ISO dates.
     - A `ConfigError` that refuses a reader option, such as `ignore_errors`, or one the reader does not take. Remove it, or use the name the message gives.
     - A `ConfigError` for a key written twice in the file. Merge the two blocks, and ask which one was meant where they disagree.
     - In a pushdown run, a `ConfigError` for a `regex_replace` pattern that holds `\d`, `\w`, `\s`, `\b`, or a class by name. Write the characters out, as the message shows.

@@ -267,7 +267,7 @@ class TestConfigChecks:
         [(severity, message)] = _check(_CSV, _PARQUET, rules=rules)
 
         assert severity == "error"
-        assert message.startswith("rules[0] regex_replace pattern '(?<=Mr)\\\\.' does not")
+        assert message.startswith("rules[0] regex_replace pattern '(?<=Mr)\\.' does not")
         assert "look-around" in message
 
     def test_it_warns_about_that_regex_on_a_warehouse_run(self) -> None:
