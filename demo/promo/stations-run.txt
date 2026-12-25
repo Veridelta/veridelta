@@ -4,6 +4,6 @@ Comparing...
 Configuration Error
 EXACT schema match failed: only the source has 'temp'; only the target has 'temperature_c'. If a source column holds a target column's data under another name, give it a rule with rename_to. To leave a column out, give it a rule with ignore: true. To compare only the columns both sides have, set schema_mode to intersection in the configuration, or pass --schema-mode with two files. Either way the report names each column left out. The source is `stations_idl.csv` read as csv, and the target is `stations_python.csv` read as csv.
 
-This is a problem with the FILE arguments and --key, not with the data. Correct the setting above and run again.
+This is a problem with the FILE arguments and --key, not with the data. Correct the setting above and run again. A rule, and normalize_column_names, go in a configuration file, which veridelta run -c reads. With two FILE arguments, --schema-mode alone applies.
 > echo "exit code: $?"
 exit code: 3

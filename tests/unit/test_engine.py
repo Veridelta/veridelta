@@ -946,8 +946,8 @@ class TestStructuralAlignment:
             )
 
         assert str(info.value) == (
-            "No column would be compared: besides the primary keys, the two sides share no "
-            "column, since only the source has 'NAME' and 'old'; only the target has 'name'. "
+            "No column would be compared: besides the primary keys, no column is left to "
+            "compare, since only the source has 'NAME' and 'old'; only the target has 'name'. "
             "These would pair if case and spacing were ignored: 'NAME' with 'name'. Set "
             "normalize_column_names: true to compare them, or give each of these source "
             "columns a rule with rename_to. To compare the primary keys alone, give each of "
@@ -966,8 +966,8 @@ class TestStructuralAlignment:
             DiffEngine(config, src.lazy(), tgt.lazy()).run()
 
         assert str(info.value) == (
-            "No column would be compared: besides the primary keys, the two sides share no "
-            "column, since only the source has 'temp'; only the target has 'temperature_c'. "
+            "No column would be compared: besides the primary keys, no column is left to "
+            "compare, since only the source has 'temp'; only the target has 'temperature_c'. "
             "If a source column holds a target column's data under another name, give it a "
             "rule with rename_to. To compare the primary keys alone, give each of these "
             "columns a rule with ignore: true."

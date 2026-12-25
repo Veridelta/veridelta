@@ -851,6 +851,28 @@ class TestRunOnTwoFiles:
         assert "problem with the FILE arguments and --key" in captured.err
         assert "configuration file" not in captured.err
 
+    def test_it_says_where_a_rule_goes_when_the_error_names_one(
+        self, tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure a schema error on two files says that its rules need a configuration file.
+
+        The error advises `rename_to`, `ignore`, and `normalize_column_names`,
+        and two FILE arguments can set none of them.
+        """
+        (tmp_path / "a.csv").write_text("id,Amount\n1,5\n")
+        (tmp_path / "b.csv").write_text("id,amount\n1,5\n")
+
+        code = self._main(mocker, str(tmp_path / "a.csv"), str(tmp_path / "b.csv"), "--key", "id")
+        captured = capsys.readouterr()
+
+        assert code == 3
+        assert captured.err.rstrip().endswith(
+            "This is a problem with the FILE arguments and --key, not with the data. Correct "
+            "the setting above and run again. A rule, and normalize_column_names, go in a "
+            "configuration file, which veridelta run -c reads. With two FILE arguments, "
+            "--schema-mode alone applies."
+        )
+
     @pytest.mark.parametrize(
         ("arguments", "problem"),
         [

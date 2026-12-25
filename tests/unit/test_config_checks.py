@@ -605,8 +605,8 @@ class TestLiveSchemaChecks:
 
         assert severity == "error"
         assert message.startswith(
-            "No column would be compared: besides the primary keys, the two sides share no "
-            "column, since only the source has 'amount' and 'name'; only the target has 'total'."
+            "No column would be compared: besides the primary keys, no column is left to "
+            "compare, since only the source has 'amount' and 'name'; only the target has 'total'."
         )
 
     def test_it_names_what_a_side_read_when_a_key_is_missing(self, tmp_path: Path) -> None:

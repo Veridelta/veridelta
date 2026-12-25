@@ -73,16 +73,16 @@ output_format: parquet
 | `allow_removals` | The target adds no column. It may drop source columns. |
 | `intersection` | Either side may have columns the other lacks. |
 
-A violation raises `ConfigError` before any rows are read. The error names the columns on each side and the ways to go on:
+A violation raises `ConfigError` before any comparison runs. The error names the columns on each side and the ways to go on:
 
 - A rule with `ignore: true` leaves a column out and keeps the mode.
 - A rule with `rename_to` pairs a source column with a target column of another name.
 - `normalize_column_names: true` pairs columns that differ only in case or spacing, such as `Amount` and `amount`. The error names such pairs.
 - A looser mode compares the columns both sides have and leaves the rest out.
 
-A run never leaves a column out without a word. The [summary](results.md#summary) names each column compared, each one a rule ignores, and each one on a single side, and so does every report.
+A run never leaves a column out without a word. The [summary](results.md#summary) names each column compared, each one a rule ignores, and each one on a single side, and so does every report. A local run adds columns of its own whose names end in `__veridelta_original`, so it stops on a stored column of such a name unless a rule ignores it.
 
-A looser mode still needs something to compare. When a column is on one side only and the two sides share no column besides the primary keys, the run stops with `No column would be compared`. Two tables that hold only their keys still compare, and so does a run whose rules ignore every other column.
+A looser mode still needs something to compare. When a column is on one side only and no column is left to compare besides the primary keys, the run stops with `No column would be compared`. Two tables that hold only their keys still compare, and so does a run whose rules ignore every other column.
 
 ### Column types
 
@@ -165,7 +165,7 @@ The loader refuses two kinds of alias before it checks any setting, with a `Conf
 
 A mapping holds each key once. The loader refuses a file that writes a key twice in one mapping, with a `ConfigError` that names the key and both lines. `validate` reports it too.
 
-YAML parsers keep the second key and drop the first without a warning. A second `rules:` block further down a long file would replace every rule above it, and the run would still pass. A key that a `<<` merge brings in is not written in the mapping, so a key beside the merge still overrides it.
+YAML parsers keep the second key and drop the first without a warning. A second `rules:` block further down a long file would replace every rule above it, and the run would still pass. A key that a `<<` merge brings in is not written in the mapping, so a key beside the merge still overrides it. The `<<` key itself is written once in a mapping: merge several mappings as `<<: [*first, *second]`.
 
 ## Loading a file in Python
 

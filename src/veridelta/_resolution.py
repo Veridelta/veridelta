@@ -634,8 +634,8 @@ def refuse_nothing_compared(
     if compared or not (scope.source_only or scope.target_only):
         return
     message = (
-        "No column would be compared: besides the primary keys, the two sides share no "
-        f"column, since {one_sided_columns(scope.source_only, scope.target_only)}."
+        "No column would be compared: besides the primary keys, no column is left to "
+        f"compare, since {one_sided_columns(scope.source_only, scope.target_only)}."
     )
     message += _pairing_hint(scope.source_only, scope.target_only, in_place=in_place)
     message += (

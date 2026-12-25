@@ -21,7 +21,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, get_args
+from typing import TYPE_CHECKING, Final, get_args
 
 from polars.exceptions import PanicException
 
@@ -167,6 +167,10 @@ def _host(text: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
+_TWO_FILES: Final = "FILE arguments and --key"
+"""What holds the settings of a `run` on two files, as an error's advice names it."""
+
+
 def _report_failure(
     exc: BaseException, *, as_json: bool, settings: str = "configuration file"
 ) -> int:
@@ -186,6 +190,13 @@ def _report_failure(
             f"\nConfiguration Error\n{exc}\n\nThis is a problem with the {settings}, "
             "not with the data. Correct the setting above and run again."
         )
+        if settings == _TWO_FILES and "a rule with" in str(exc):
+            # A schema error names the settings that pair or leave out a column,
+            # and two FILE arguments hold none of them but the schema mode.
+            message += (
+                " A rule, and normalize_column_names, go in a configuration file, which "
+                "veridelta run -c reads. With two FILE arguments, --schema-mode alone applies."
+            )
     elif isinstance(exc, VerideltaError):
         message = f"\n{type(exc).__name__}\n{exc}"
     else:
@@ -324,7 +335,7 @@ def _compare(args: argparse.Namespace) -> int:
         return EXIT_MATCH if summary.is_match else EXIT_MISMATCH
 
     except Exception as exc:
-        settings = "FILE arguments and --key" if args.files else "configuration file"
+        settings = _TWO_FILES if args.files else "configuration file"
         return _report_failure(exc, as_json=bool(args.json), settings=settings)
 
 
