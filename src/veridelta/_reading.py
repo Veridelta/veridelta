@@ -22,7 +22,7 @@ from typing import Any, ClassVar, Final, NamedTuple, TypeGuard, cast
 
 import polars as pl
 
-from veridelta._csv_types import ColumnTypes, column_types, given_types
+from veridelta._csv_types import HEAD_ROWS, ColumnTypes, column_types, given_types
 from veridelta._resolution import CAST_TARGETS, quoted_list, rename_pairs
 from veridelta.connectors.base import (
     ReaderConnector,
@@ -520,17 +520,13 @@ class CSVLoader(BaseLoader):
                 shown_location(config.path),
             )
         if options.get("try_parse_dates"):
-            # Polars alone tells a date from other text, so it reads the file once more, with
-            # every other column's type given. A column of numbers kept as text stays text.
-            settled = {
-                name: dtype
+            # A column of numbers kept as text stays text, as does one whose type an option gave.
+            candidates = [
+                name
                 for name, dtype in types.items()
-                if name in given or name in decided.kept_as_text or dtype != pl.String
-            }
-            dated = pl.scan_csv(
-                source, **plain, infer_schema_length=length, schema_overrides=settled
-            ).collect_schema()
-            types.update((name, dtype) for name, dtype in dated.items() if dtype.is_temporal())
+                if dtype == pl.String and name not in given and name not in decided.kept_as_text
+            ]
+            types.update(_date_types(source, plain, text, candidates, length))
         frame = pl.scan_csv(source, **plain, infer_schema=False, schema_overrides=types)
         if given or length is not None:
             _read_through(config, frame)
@@ -596,6 +592,82 @@ class CSVLoader(BaseLoader):
             if name not in added
         }
         return pl.scan_csv(source, **plain, infer_schema=False, schema_overrides=types)
+
+
+_DATE_CHARS: Final = 10
+"""The most characters a date with no time of day is written in, as `2026-01-05` is."""
+
+
+def _date_types(
+    source: str | bytes,
+    plain: Mapping[str, Any],
+    text: pl.LazyFrame,
+    candidates: Sequence[str],
+    length: int | None,
+) -> dict[str, pl.DataType]:
+    """Decide which text columns of a CSV file `try_parse_dates` reads as dates or timestamps.
+
+    Polars alone tells a date from other text, and its own inference over a
+    whole file reads one value at a time, on one thread. So Polars infers each
+    column's type from the first `HEAD_ROWS` values the column holds, and the
+    whole file is then held to that type in one pass: a column with a value
+    the type does not parse stays text. A timestamp type parses a date with
+    no time of day as midnight, so a column that holds both stays text too,
+    as the two are written two ways.
+
+    Under `infer_schema_length`, the first rows alone decide, and the read
+    through that follows stops on a later value that does not fit.
+
+    Args:
+        source (str | bytes): What `pl.scan_csv` reads.
+        plain (Mapping[str, Any]): The reader options but those that type columns.
+        text (pl.LazyFrame): The file, with every column read as text.
+        candidates (Sequence[str]): The text columns that may hold dates.
+        length (int | None): The file's `infer_schema_length`, if it sets one.
+
+    Returns:
+        dict[str, pl.DataType]: The type of each column that holds dates or timestamps.
+    """
+    names = text.collect_schema().names()
+    places = {str(names.index(name)): name for name in candidates}
+    if not places:
+        return {}
+    first = (text if length is None else text.head(length)).select(
+        pl.nth(int(place)).drop_nulls().head(HEAD_ROWS).implode().alias(place) for place in places
+    )
+    values = {place: column.explode() for place, column in first.collect().to_dict().items()}
+    height = max(len(column) for column in values.values())
+    sample = pl.DataFrame(
+        [column.extend_constant(None, height - len(column)) for column in values.values()]
+    )
+    inferred = pl.read_csv(sample.write_csv().encode(), try_parse_dates=True).schema
+    dated = {places[place]: dtype for place, dtype in inferred.items() if dtype.is_temporal()}
+    if length is not None:
+        return dated
+    stamps = [place for place, name in places.items() if isinstance(dated.get(name), pl.Datetime)]
+    if stamps:
+        shortest = (
+            text.select(pl.nth(int(place)).str.len_chars().min().alias(place) for place in stamps)
+            .collect()
+            .row(0, named=True)
+        )
+        for place in stamps:
+            if shortest[place] <= _DATE_CHARS:
+                del dated[places[place]]
+    while dated:
+        typed = pl.scan_csv(source, **plain, infer_schema=False, schema_overrides=dated)
+        try:
+            typed.select(pl.nth(names.index(name)).count() for name in dated).collect()
+        except pl.exceptions.ComputeError as exc:
+            found = _UNPARSED.search(str(exc))
+            # A failure that names none of these columns leaves them all text, and the
+            # read through that follows reports what the file holds.
+            failed = [found["column"]] if found and found["column"] in dated else list(dated)
+            for name in failed:
+                del dated[name]
+        else:
+            break
+    return dated
 
 
 def _refuse_types_for_no_column(

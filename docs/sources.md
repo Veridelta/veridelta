@@ -133,7 +133,7 @@ These options matter most:
 | `schema` | `csv`, `ndjson`, `json` | The type of every column, in the file's order. |
 | `infer_schema` | `csv` | `false` reads every column as text. |
 | `infer_schema_length` | `csv`, `ndjson`, `json` | The number of rows that decide the types. A later row that does not fit them stops the run. Leave it out to read the whole file. |
-| `try_parse_dates` | `csv` | Reads a column of ISO dates or timestamps as dates. A column kept as text stays text. |
+| `try_parse_dates` | `csv` | Reads a text column of ISO dates or timestamps as dates. Its first 100 values decide whether a column is one, and the whole column is then held to that type: a column with a later value that is no such date stays text. A column of numbers stays as it is. |
 | `truncate_ragged_lines` | `csv` | Reads a line with too many fields without the extra ones, which are then compared with nothing. |
 | `sheet_name`, `sheet_id` | `excel` | The worksheet to read. |
 | `n_rows` | most | The number of rows to read. |

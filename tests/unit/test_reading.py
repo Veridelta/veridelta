@@ -939,6 +939,104 @@ class TestCsvTypeOptions:
             "note": pl.String,
         }
 
+    def test_try_parse_dates_leaves_a_file_of_numbers_as_it_is(self, tmp_path: Path) -> None:
+        """Ensure a file with no text column, which can hold no date, keeps its types."""
+        frame = _load(tmp_path, "id,n\n1,2\n3,4\n", try_parse_dates=True)
+
+        assert frame.schema == {"id": pl.Int64, "n": pl.Int64}
+
+    def test_try_parse_dates_reads_a_timestamp_and_no_column_that_mixes_one_with_a_date(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure a date among timestamps keeps its column text, where it would read as midnight."""
+        text = (
+            "id,at,mixed,late\n"
+            "1,2026-01-01T10:00:00,2026-01-01T10:00:00,\n"
+            "2,2026-01-02T11:00:00,2026-01-02,2026-01-02\n"
+        )
+
+        frame = _load(tmp_path, text, try_parse_dates=True)
+
+        assert frame.schema == {
+            "id": pl.Int64,
+            "at": pl.Datetime("us"),
+            "mixed": pl.String,
+            "late": pl.Date,
+        }
+        assert frame["mixed"].to_list() == ["2026-01-01T10:00:00", "2026-01-02"]
+
+    def test_try_parse_dates_keeps_a_column_text_when_a_later_value_is_no_date(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure the first values only propose a date: the whole column is held to it.
+
+        Each column that fails is dropped by itself, so a column of dates
+        beside it is still read as dates.
+        """
+        rows = "".join(
+            f"{row},2026-01-{row % 28 + 1:02d},2026-02-{row % 28 + 1:02d},2026-03-01\n"
+            for row in range(HEAD_ROWS + 50)
+        )
+        text = f"id,day,other,kept\n{rows}9999,n/a,unknown,2026-03-02\n"
+
+        frame = _load(tmp_path, text, try_parse_dates=True)
+
+        assert frame.schema == {
+            "id": pl.Int64,
+            "day": pl.String,
+            "other": pl.String,
+            "kept": pl.Date,
+        }
+        assert frame["day"].to_list()[-2:] == ["2026-01-10", "n/a"]
+
+    def test_try_parse_dates_keeps_text_when_a_later_value_is_a_date_among_timestamps(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure a date past the first values is not read as midnight, which it does not write."""
+        rows = "".join(f"{row},2026-01-01T10:00:00\n" for row in range(HEAD_ROWS + 1))
+
+        frame = _load(tmp_path, f"id,at\n{rows}9999,2026-01-02\n", try_parse_dates=True)
+
+        assert frame.schema == {"id": pl.Int64, "at": pl.String}
+        assert frame["at"].to_list()[-1] == "2026-01-02"
+
+    def test_try_parse_dates_keeps_text_when_the_check_fails_another_way(
+        self, tmp_path: Path, mocker: MockerFixture
+    ) -> None:
+        """Ensure a failure that names no column leaves every proposed date as text."""
+        rows = "".join(f"{row},2026-01-01\n" for row in range(HEAD_ROWS + 1))
+        mocker.patch.object(_reading, "_UNPARSED", re.compile("a message Polars never writes"))
+
+        frame = _load(tmp_path, f"id,day\n{rows}9999,n/a\n", try_parse_dates=True)
+
+        assert frame.schema == {"id": pl.Int64, "day": pl.String}
+
+    def test_try_parse_dates_takes_one_pass_over_the_file_for_its_dates(
+        self, tmp_path: Path, mocker: MockerFixture
+    ) -> None:
+        """Ensure no scan of the file infers a type, which for dates reads one value at a time.
+
+        On 1,000,000 rows of 8 columns that inference took 11 seconds for
+        one file, against 0.2 seconds for the read without the option.
+        """
+        path = _csv(tmp_path, "id,day\n1,2026-01-31\n2,2026-02-01\n")
+        scan = mocker.spy(pl, "scan_csv")
+
+        LoaderFactory.load(SourceConfig(path=path, options={"try_parse_dates": True}))
+
+        assert scan.call_args_list
+        assert all(call.kwargs["infer_schema"] is False for call in scan.call_args_list)
+
+    def test_infer_schema_length_holds_a_date_its_first_rows_give(self, tmp_path: Path) -> None:
+        """Ensure the first rows decide a date under the option, and a later value stops the load."""
+        dates = "id,day\n1,2026-01-01\n2,2026-01-02\n3,2026-01-03\n"
+        options: dict[str, Any] = {"try_parse_dates": True, "infer_schema_length": 2}
+
+        assert _load(tmp_path, dates, **options).schema == {"id": pl.Int64, "day": pl.Date}
+        assert _failure(tmp_path, dates + "4,n/a\n", **options).startswith(
+            "Column 'day' (column 2) of the csv file"
+        )
+
     def test_the_scan_infers_nothing_when_it_is_read_again(
         self, tmp_path: Path, mocker: MockerFixture
     ) -> None:
