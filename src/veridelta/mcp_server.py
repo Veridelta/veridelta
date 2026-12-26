@@ -60,11 +60,11 @@ from veridelta._checks import error_from_exception, unset_variable_findings
 from veridelta._reading import checking_file_names
 from veridelta.config import Reference, load_config_with_hook
 from veridelta.connectors.base import (
-    mask_secrets,
+    driver_text,
     masking_first,
     names_another_machine,
+    redacted,
     shown_location,
-    without_location,
     without_queries,
 )
 from veridelta.connectors.database import connection_uri, connectorx_url, sqlite_path
@@ -97,6 +97,7 @@ from veridelta.exceptions import (
     ConfigLocation,
     ConnectorError,
     VerideltaError,
+    failed_import,
     may_quote_data,
     missing_extra,
 )
@@ -486,7 +487,6 @@ _NO_ROW_OPTIONS: Final = frozenset(
         "null_values",
         "empty_string_is_null",
         "missing_utf8_is_empty_string",
-        "ignore_errors",
         "truncate_ragged_lines",
         "raise_if_empty",
         "decimal_comma",
@@ -520,6 +520,15 @@ which of a file's text becomes one. `skip_rows`, `skip_lines`, and
 the installed Polars is asked about in `tests/unit/test_mcp_server.py`. The
 set holds the names of both Polars 1.x and 2.x. A key outside it is refused,
 so an option a later Polars adds is refused until a test shows it here."""
+
+_NAME_ENCODINGS: Final = frozenset({"utf8"})
+"""The values of a CSV side's `encoding` that a server passes on without `--allow-row-values`.
+
+Polars reads UTF-8 itself, and splits the file into lines before it decodes
+any text. Under any other value, the loader decodes the whole file first, and
+an encoding chooses which bytes are line breaks: `cp037` reads `0x25` as one
+and `0x0A` as a letter. So the header of a file written in UTF-8 would run on
+over every row, and come back as column names."""
 
 _MCP_EXTRA = missing_extra("mcp", "veridelta mcp")
 
@@ -721,11 +730,16 @@ class RunReport(TypedDict):
     is_match: bool
     threshold: float
     accepted_count: int
+    compared_columns: list[str]
+    ignored_columns: list[str]
+    source_only_columns: list[str]
+    target_only_columns: list[str]
     provenance: None
     total_mismatches: int
     mismatch_ratio: float
     match_rate_percentage: float
     is_perfect_match: bool
+    is_complete_match: bool
     volume_shift: int
     report_summary: str
     artifacts_written: bool
@@ -1618,14 +1632,14 @@ def _table_files(
     try:
         return (yield from files)
     except ImportError as exc:
-        raise ConnectorError(missing_extra(extra, f"Reading a {kind}")) from exc
+        raise ConnectorError(failed_import(extra, f"Reading a {kind}", exc)) from exc
     except Exception as exc:
         where = shown_location(config.table_uri)
         # deltalake, PyIceberg, and PyArrow can quote a value from the table's files, where
         # a refusal in Veridelta's words quotes none.
         raise ConnectorError(
             f"The files of the {side} {kind} '{where}' could not be listed, so this server "
-            f"reads none of them: {without_location(str(exc), config.table_uri)}",
+            f"reads none of them: {driver_text(str(exc), config.table_uri)}",
             quotes_data=may_quote_data(exc),
         ) from exc
 
@@ -1652,7 +1666,7 @@ def _refuse_outside(
     when it is a folder, so each entry under it is checked too, as `_under`
     lists them.
     """
-    named = f"{setting} '{mask_secrets(local, password)}'" if quoted else setting
+    named = f"{setting} '{redacted(local, password)}'" if quoted else setting
     pattern = expanded and bool(_GLOB_CHARACTERS.intersection(location + local))
     if pattern and local != location:  # A `file:` URI, which `_local_paths` decoded.
         raise ConfigError(
@@ -4102,8 +4116,9 @@ def _refuse_rows_as_names(settings: Settings, source: SourceRef, target: SourceR
     text as names, such as the first record of a JSON Lines file, or the whole
     of a JSON file written on one line. So on a server started without
     `--allow-row-values`, a file side passes only with reader options in
-    `_NO_ROW_OPTIONS`, and is read as CSV only at a path that names a CSV file,
-    as `_names_a_csv_file` reads it. A pattern is held to the same ending, and
+    `_NO_ROW_OPTIONS`, and is read as CSV only in an encoding in
+    `_NAME_ENCODINGS`, at a path that names a CSV file, as `_names_a_csv_file`
+    reads it. A pattern is held to the same ending, and
     so matches only such files. A folder is never read as CSV there, whatever
     its name, since Polars reads every file under it. `_runnable` lets a run
     on such a server write the rows that differ only apart from the roots, so
@@ -4116,8 +4131,9 @@ def _refuse_rows_as_names(settings: Settings, source: SourceRef, target: SourceR
 
     Raises:
         ConfigError: If a file side sets a reader option outside
-            `_NO_ROW_OPTIONS`, or is read as CSV at a folder, or at a path
-            that does not name a CSV file.
+            `_NO_ROW_OPTIONS`, or is read as CSV in an encoding outside
+            `_NAME_ENCODINGS`, at a folder, or at a path that does not name a
+            CSV file.
     """
     if settings.allow_row_values:
         return
@@ -4137,6 +4153,15 @@ def _refuse_rows_as_names(settings: Settings, source: SourceRef, target: SourceR
                 )
         if config.format != "csv":
             continue
+        if config.options.get("encoding", "utf8") not in _NAME_ENCODINGS:
+            raise ConfigError(
+                f"The {side} reader option 'encoding' takes only utf8 on this server, since "
+                "it was started without --allow-row-values. Another encoding "
+                "decides which bytes of the file end a line, so a row could come back as "
+                "column names, and a tool returns column names. Convert the file to UTF-8, "
+                "ask the person who started the server to add the flag, or run the "
+                "configuration with veridelta run."
+            )
         folder = any(_is_folder(local) for _, _, local in _data_locations(side, config))
         if folder or not _names_a_csv_file(config.path):
             raise ConfigError(
@@ -4159,8 +4184,8 @@ _HEADED: Final = frozenset({"csv", "excel"})
 _NAME_ROWS: Final = 100
 """The rows under a file's names among which a name is looked for, as a value of its own column.
 
-The CSV reader reads as many to tell each column's type, so the check reads
-about as much of a file as a read of its schema does."""
+Polars reads as many to tell a column's type where a loader leaves that to
+it, so the check reads no more of a file than a read of its schema does."""
 
 _READ_CHOICES: Final = frozenset({"n_rows", "skip_rows_after_header", "new_columns", "columns"})
 """Reader options that choose which rows or columns a tool reads, or rename a column.
@@ -4828,15 +4853,61 @@ def _mask(text: str) -> str:
     return text if pattern is None else pattern.sub("***", text)
 
 
-def _masked(value: Any) -> Any:
-    """Mask the recorded values in every string of an answer, the keys of a mapping included."""
+_QUOTED: Final = r"""(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")"""
+"""One text as Python writes it in a list: in either quote, with each escape."""
+
+_ENUM_OPENS: Final = "Enum(categories="
+"""How Polars opens an Enum type's name, before the categories."""
+
+_ENUM_TYPE: Final = re.compile(
+    rf"{re.escape(_ENUM_OPENS)}\[(?:{_QUOTED}(?:, {_QUOTED})*)?\]\)", re.DOTALL
+)
+"""An Enum type as Polars 1.39.3 to 2.2.0 name it, alone or inside a `List` or a `Struct`.
+
+Polars writes the categories as Python writes a list of text, and the
+categories are the values the column can hold. `describe_side` returns each
+type's name, and a check that refuses a rule names the column's type in its
+message."""
+
+_ENUM_CUT: Final = "Enum, and what follows this type is left out"
+"""What ends a text whose Enum type is not written as `_ENUM_TYPE` reads one."""
+
+
+_OTHER_ENUM: Final = "Enum (other categories)"
+"""How a text names an Enum type whose categories differ from those of the first it names."""
+
+
+def _without_categories(text: str) -> str:
+    """Name each Enum type in a text as `Enum`, without the categories, which are values.
+
+    A type whose categories differ from those of the first type in the text
+    reads `Enum (other categories)`, so a message that refuses two Enum types
+    as different still says why, and shows no category. A type written some
+    other way, such as one a message quotes again or one a mask has cut, ends
+    the text there, so no category passes for want of a match.
+    """
+    first: str | None = None
+
+    def named(found: re.Match[str]) -> str:
+        """Name one type, apart from the first when its categories differ."""
+        nonlocal first
+        first = found.group() if first is None else first
+        return "Enum" if found.group() == first else _OTHER_ENUM
+
+    text = _ENUM_TYPE.sub(named, text)
+    cut = text.find(_ENUM_OPENS)
+    return text if cut < 0 else f"{text[:cut]}{_ENUM_CUT}"
+
+
+def _masked(value: Any, mask: Callable[[str], str]) -> Any:
+    """Apply `mask` to every string of an answer, the keys of a mapping included."""
     if isinstance(value, str):
-        return _mask(value)
+        return mask(value)
     if isinstance(value, dict):
         mapping = cast("dict[str, Any]", value)
-        return {_masked(key): _masked(item) for key, item in mapping.items()}
+        return {_masked(key, mask): _masked(item, mask) for key, item in mapping.items()}
     if isinstance(value, list):
-        return [_masked(item) for item in cast("list[object]", value)]
+        return [_masked(item, mask) for item in cast("list[object]", value)]
     return value
 
 
@@ -4854,9 +4925,11 @@ def _answer(
     file. The SDK passes only a `ToolError`'s message on to the agent, so
     every failure becomes one, named as `run --json` names it, with the
     values masked there too. Unless `row_values` is set, a message that can
-    quote the data is left out. Each URL in a failure's message then loses
-    its query, which can hold a credential the reader signed with. The
-    masking comes first, so a value that holds a `?` is masked whole.
+    quote the data is left out, and each Enum type in the answer or the
+    message is named without its categories, which are values of its column.
+    Each URL in a failure's message then loses its query, which can hold a
+    credential the reader signed with. The masking comes first, so a value
+    that holds a `?` is masked whole.
 
     A projected token file rotates about hourly, so each call masks the
     token each file holds as the call starts, and none it held before, which
@@ -4865,6 +4938,11 @@ def _answer(
     """
     tokens = _TOKENS.set(frozenset(_token_file_values(os.environ)))
     token = _RECORDED.set(recorded)
+
+    def shown(text: str) -> str:
+        """Mask a text, and name its Enum types without categories unless rows may be shown."""
+        return _mask(text if row_values else _without_categories(text))
+
     try:
         try:
             # A reader masks its own secrets in a driver's message, and one written
@@ -4874,8 +4952,8 @@ def _answer(
         except (Exception, PanicException) as exc:
             # A panic in Polars is no `Exception`, and would stop the server instead.
             failure = _failure(exc, row_values=row_values)
-            raise tool_error(without_queries(_mask(failure))) from exc
-        return cast("_R", _masked(result))
+            raise tool_error(without_queries(shown(failure))) from exc
+        return cast("_R", _masked(result, shown))
     finally:
         _RECORDED.reset(token)
         _TOKENS.reset(tokens)
@@ -4915,7 +4993,13 @@ def build_server(settings: Settings) -> "MCPServer":
     def validate_config(
         path: Annotated[str, Field(description="The configuration file.")],
         schemas: Annotated[
-            bool, Field(description="Also read each side's columns, but no rows.")
+            bool,
+            Field(
+                description=(
+                    "Also read each side's columns: a table without its rows, and a CSV, "
+                    "JSON, JSON Lines, Excel, or Avro file whole."
+                )
+            ),
         ] = False,
         allow_missing_env: Annotated[
             bool, Field(description="Report an unset ${NAME} as a warning, not an error.")
@@ -4923,8 +5007,8 @@ def build_server(settings: Settings) -> "MCPServer":
     ) -> ValidationReport:
         """Check a Veridelta configuration file for what would stop a run.
 
-        Reads no rows. Returns what `veridelta validate --json` prints: its errors and
-        warnings, each placed in the file where the check can.
+        Returns what `veridelta validate --json` prints: its errors and warnings, each
+        placed in the file where the check can. Opens no data unless `schemas` is set.
         """
         return _answer(
             loaded.tool_error,
@@ -4955,7 +5039,8 @@ def build_server(settings: Settings) -> "MCPServer":
     ) -> SchemaReport:
         """List the columns of one side a Veridelta configuration file names, with their types.
 
-        Reads no rows. Names are as stored, before normalize_column_names or a rename_to.
+        Returns no row. Reads a file whose values decide its types whole, such as a CSV file.
+        Names are as stored, before normalize_column_names or a rename_to.
         """
         return _answer(
             loaded.tool_error,

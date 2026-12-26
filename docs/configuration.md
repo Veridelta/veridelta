@@ -14,13 +14,15 @@ target:
 primary_keys: ["user_id"]
 ```
 
-A source without a `type` is a file, read from `path` in the `format` its suffix names, or the one you give, with optional reader `options`. Set `type` to read a lakehouse table, a database, or a warehouse table instead; see [Sources](sources.md). To change how particular columns are compared, add `rules`; see [Rules](rules.md).
+A source without a `type` is a file, read from `path` in the `format` its suffix names, or the one you give, with optional [reader `options`](sources.md#reader-options). Set `type` to read a lakehouse table, a database, or a warehouse table instead; see [Sources](sources.md). To change how particular columns are compared, add `rules`; see [Rules](rules.md).
 
 ## Primary keys
 
 `primary_keys` names the columns that pair each source row with its target row. It must name at least one column, and the keys together must be unique on each side. A key that repeats raises `DataIntegrityError` before any values are compared.
 
-Each key must hold one type on both sides, or two integer types, or two float types. Any other pair, such as text against a number or a date against a timestamp, raises `ConfigError` before rows are paired. This holds in a local run and in [pushdown](pushdown.md) alike. Give such a key a rule with `cast_to`, such as `cast_to: Int64`.
+Each key must hold one type on both sides, or two integer types, or two float types. Any other pair, such as text against a number or a date against a timestamp, raises `ConfigError` before rows are paired. This holds in a local run and in [pushdown](pushdown.md) alike. Give such a key a rule with `cast_to` that names the type of the side that is not text, such as `cast_to: Int64` or `cast_to: Date`. The error names the one to write.
+
+A row whose key is NULL pairs with no row, since a NULL equals nothing, another NULL included. One such row on each side is reported once as removed and once as added, in a local run and in pushdown, even when the two sides are the same file. Two such rows on one side stop the run as a repeated key. Leave such rows out where the side is read, or give the key column a value for them there.
 
 Rules on key columns apply before rows are paired: a `case_insensitive` key pairs `ABC` with `abc`. See [Transform order](rules.md#transform-order). Write a renamed key with its target name; see [Renaming columns](rules.md#renaming-columns).
 
@@ -31,7 +33,7 @@ Every setting except `primary_keys` is optional:
 | Setting | Default | Description |
 | :--- | :--- | :--- |
 | `primary_keys` | required | Columns that pair rows. See [Primary keys](#primary-keys). |
-| `schema_mode` | `intersection` | Which columns both sides must have. See [Schema mode](#schema-mode). |
+| `schema_mode` | `exact` | Which columns both sides must have. See [Schema mode](#schema-mode). |
 | `strict_types` | `false` | Whether a column stored as two different types fails. See [Column types](#column-types). |
 | `normalize_column_names` | `false` | Whether to strip and lowercase column names before the sides are aligned. See [Column names](#column-names). |
 | `threshold` | `0.0` | Largest mismatch ratio, from 0.0 to 1.0, that still counts as a match. The ratio is added, removed, and changed rows over source rows. |
@@ -49,6 +51,8 @@ Every setting except `primary_keys` is optional:
 
 A `default_*` setting fills in for every column whose rule leaves that field unset. The tolerances loosen only columns that are numeric after normalization; every other column is compared exactly.
 
+A tolerance is measured on the difference of two values, and the difference and the limit are compared as 64-bit floats. A float holds about 16 digits, so a difference that leaves the limit only past its 16th digit can fall on either side of it. Two integers are measured at any width, and no difference wraps. A 128-bit integer of 39 digits beside a decimal is measured against the decimal's whole number. Two decimals, or a decimal and any other integer, are subtracted as a decimal of 38 digits at the longer of their two scales. A value that does not fit there, such as a whole number of 20 digits beside a `decimal(38, 20)`, stops the run with an unexpected error that names `overflow in decimal subtraction`. Polars before 2.0 reports such a pair as a difference, or stops too. Give the column a `cast_to: Float64`, as [Troubleshooting](how-to/troubleshooting.md#a-tolerance-stops-the-run-on-a-long-decimal) shows.
+
 This file passes when at most 1% of rows differ, forgives numeric differences up to 0.01, and writes the differing rows to `./artifacts`:
 
 ```yaml
@@ -64,25 +68,46 @@ output_format: parquet
 
 ### Schema mode
 
-`schema_mode` sets which columns the two sides must share. Every mode compares only the columns both sides have, and every mode requires the primary keys on both sides.
+`schema_mode` sets which columns the two sides must share. Every mode compares only the columns both sides have, and every mode requires the primary keys on both sides. The check runs after the renames, and a column that a rule ignores takes no part in it.
 
 | Mode | Passes when |
 | :--- | :--- |
-| `intersection` | Always. Columns on one side only are left out. |
-| `exact` | Both sides have the same set of columns. Column order is not compared. |
+| `exact` | Both sides have the same set of columns. Column order is not compared. The default. |
 | `allow_additions` | The target has every source column. It may add more. |
 | `allow_removals` | The target adds no column. It may drop source columns. |
+| `intersection` | Either side may have columns the other lacks. |
 
-A violation raises `ConfigError` before any rows are read.
+A violation raises `ConfigError` before any comparison runs. The error names the columns on each side and the ways to go on:
+
+- A rule with `ignore: true` leaves a column out and keeps the mode.
+- A rule with `rename_to` pairs a source column with a target column of another name.
+- `normalize_column_names: true` pairs columns that differ only in case or spacing, such as `Amount` and `amount`. The error names such pairs.
+- A looser mode compares the columns both sides have and leaves the rest out.
+
+A run never leaves a column out without a word. The [summary](results.md#summary) names each column compared, each one a rule ignores, and each one on a single side, and so does every report. A local run adds columns of its own whose names end in `__veridelta_original`, so it stops on a stored column of such a name unless a rule ignores it.
+
+A looser mode still needs something to compare. When a column is on one side only and no column is left to compare besides the primary keys, the run stops with `No column would be compared`. Two tables that hold only their keys still compare, and so does a run whose rules ignore every other column.
 
 ### Column types
 
 With `strict_types: false`, a column stored as different types on the two sides is still compared:
 
-- Two numeric types compare by value. An integer `10` and a float `10.7` differ, and a `Float32` `0.1` differs slightly from a `Float64` `0.1`. Add a tolerance to forgive precision gaps.
-- Any other pair casts the target to the source type: the text `"10"` matches the integer `10`.
+- Two numeric types compare by exact value. An integer `10` and a float `10.7` differ, and a `Float32` `0.1` differs slightly from a `Float64` `0.1`. A `Float32` column against its own export to CSV or JSON is such a pair, since the file's numbers are read as `Float64`. An integer matches a float only when the float holds that exact number: `9007199254740993` differs from the float `9007199254740992.0`, which is the nearest number a float holds. Add a tolerance to forgive precision gaps.
+- A decimal matches a float when each writes as text the other reads back as itself. A float writes with the fewest digits that tell it from its neighbors, so the decimal `1.10` matches the float `1.1` at any scale, `decimal(38,18)` included. The decimal `0.1234567890123456789012` holds more digits than a float writes, so it matches no float.
+- Any other pair converts the target to the source type, and a target value matches only when it converts back to itself. The text `"10"` matches the integer `10`. The text `"007"` and the text `"n/a"` match no integer, and `"n/a"` does not match a NULL either. A timestamp matches a date only at midnight. The text `"-0.0"` matches the float `-0.0` and differs from `0.0`.
+- Text matches a timestamp with no timezone when it is the timestamp in ISO 8601 form, such as `2026-01-05T10:30:00` or `2026-01-05 10:30:00.500`. A `T` or a space parts the date from the time, as Polars, pandas, and a database write one, and the zeros that end a fraction do not count. Text in any other form, such as `05/01/2026 10:30`, differs on every row: give the column a `datetime_format`. Text never matches a timestamp that carries a timezone, so such a column differs from its own export to CSV on every row: give the column a `datetime_format` that reads the offset, such as `"%Y-%m-%dT%H:%M:%S%.f%z"`.
+- Text matches a time of day when it is the time as `10:30:00` or `10:30:00.500`, where the zeros that end a fraction do not count. So a time column matches its own export to CSV or JSON Lines.
+- Text matches bytes that are its UTF-8 encoding, and no other bytes.
+- Text against a CSV column is compared as text, character for character, since [the CSV column is read as text](sources.md#how-csv-types-are-read) there. The text `"250.00"` differs from `250.0` in a CSV file, and the text `"20"` matches `20` there. Against a number stored in any other format, text follows the conversion above: the text `"20"` differs from the float `20.0`, which converts back as `"20.0"`. Give such a column a `cast_to`.
+- A pair of types with no conversion between them, such as a time of day against a timestamp, or a column with no type against any other, fails every row that holds a value.
+- A list, an array, or a struct of two types is compared value by value, and each value inside follows the rules above for its type. A list pairs with a list or an array, and a struct with a struct, field by field by name. So a Parquet file's list of dates matches the list of text in the JSON Lines file written from it, and a list of decimals matches a list of floats as two columns do. Two missing values inside match, and a field that one struct lacks is compared as a missing value there. A map is compared as the list of its entries, each a key and a value, in the order the map holds them. So two maps of the same entries match whatever type holds the values. Any other pair of shapes, such as a list against text, fails every row that holds a value. A map against a struct is such a pair. A list against a list of lists pairs as two lists do, and each value inside the one fails against a list inside the other. So two empty lists match there, and so do two lists of as many missing values. A JSON or JSON Lines file's object is read as a struct, and Polars 2 writes a map to those files as an object, so a map differs there from its own export.
+- A timestamp with a timezone against one without, or against a date, raises `ConfigError` before any row is compared. Veridelta assumes no zone for the side that has none. Store both sides with a timezone, or give the column a `cast_to: Datetime`, which reads a zoned timestamp in UTC. The same holds inside a list, an array, a struct, or a map, where no `cast_to` applies.
 
-Pushdown compares two different types only when both are numeric, and refuses any other pair; see [Differences from a local run](pushdown.md#differences-from-a-local-run).
+A tolerance and a similarity limit follow the source's type. `absolute_tolerance: 1` forgives the integer `10` against the text `"11"`, and does nothing for the text `"10"` against the integer `11`, where `validate --schemas` warns that the setting is skipped. Give such a column a `cast_to`, so both sides hold the type the setting reads.
+
+Two NULLs still match under `treat_null_as_equal`, whatever the two types.
+
+Pushdown compares two different types only when both are numeric, and refuses any other pair. It also refuses a decimal against a float with no tolerance, and a list, an array, a struct, or a map whose values hold two types, numbers included; see [Differences from a local run](pushdown.md#differences-from-a-local-run).
 
 With `strict_types: true`, a column whose two sides hold different types after normalization fails every row. A `cast_to` or `datetime_format` that brings both sides to one type keeps such a column comparable. Under `treat_null_as_equal`, two NULLs still match.
 
@@ -151,6 +176,12 @@ The loader refuses two kinds of alias before it checks any setting, with a `Conf
 
 - An alias inside the list or mapping it names, such as `nested: &loop [*loop]`. No setting holds a value that contains itself. The error names the alias.
 - Aliases that repeat more than 1,000,000 characters in total. A repeated text counts its length, and a repeated list or mapping counts one character plus everything in it. Aliases nested inside aliases multiply, so a file of a few hundred bytes could otherwise stand for gigabytes. The error names the value repeated last.
+
+## Repeated keys
+
+A mapping holds each key once. The loader refuses a file that writes a key twice in one mapping, with a `ConfigError` that names the key and both lines. `validate` reports it too.
+
+YAML parsers keep the second key and drop the first without a warning. A second `rules:` block further down a long file would replace every rule above it, and the run would still pass. A key that a `<<` merge brings in is not written in the mapping, so a key beside the merge still overrides it. The `<<` key itself is written once in a mapping: merge several mappings as `<<: [*first, *second]`.
 
 ## Loading a file in Python
 

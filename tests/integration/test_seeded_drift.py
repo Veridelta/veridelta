@@ -12,31 +12,39 @@ rule meant to forgive it, where it must not be.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 import polars as pl
 import pytest
 import yaml
 
-from tests.integration.duckdb_harness import run_local, run_pushdown
+from tests.integration.duckdb_harness import PARITY_BACKEND, run_local, run_pushdown
 from tests.integration.seeded_drift import (
+    A_JSON_FILE_HOLDS_NO_DATE,
+    FILE_SUFFIXES,
+    FILE_WRITERS,
+    JSON_READS_A_DATE,
     LEGACY_FORMAT,
     Case,
     Ledger,
+    both,
     change,
     delete,
     drop_target,
     duplicate_key,
+    empty_source,
     grade,
     insert,
     legacy_dates,
     null_both,
     rename_target,
     sentinel,
+    stored_as,
 )
 from veridelta.cli import EXIT_ERROR, EXIT_MATCH, EXIT_MISMATCH, build_parser, run
+from veridelta.engine import DiffEngine
 from veridelta.exceptions import ConfigError, DataIntegrityError
-from veridelta.models import DiffConfig, DiffRule
+from veridelta.models import DiffConfig, DiffRule, SourceConfig, SourceType
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -51,6 +59,45 @@ def _config(*rules: DiffRule, **settings: object) -> DiffConfig:
 
 def _amount_by(delta: float) -> pl.Expr:
     return pl.col("amount") + delta
+
+
+_QUANTITY_AS_TEXT = stored_as(
+    "quantity", None, pl.col("quantity").cast(pl.String), "target quantity as text"
+)
+_QUANTITY_AS_FLOAT = stored_as(
+    "quantity", None, pl.col("quantity").cast(pl.Float64), "target quantity as a float"
+)
+_PLACED_AT_AS_DATE = stored_as(
+    "placed_at",
+    pl.col("placed_at").dt.date(),
+    pl.col("placed_at").dt.truncate("1d"),
+    "source placed_at as a date, target placed_at at midnight",
+)
+_PAST_THE_FLOATS = 2**53 + 1
+_A_WORKBOOK_HOLDS_FLOATS = (
+    "A workbook holds every number as a 64-bit float, so the seed that only an integer past "
+    "2**53 or a decimal's 18th place holds is not in the file."
+)
+_NDJSON_READS_NO_DECIMAL = (
+    "Polars writes a decimal to JSON as a string, and its JSON Lines reader reads no decimal "
+    "from a string, so the side cannot name the column's type as a JSON side does."
+)
+_CONNECTORX_READS_TEN_PLACES = (
+    "ConnectorX reads every SQL Server DECIMAL as Decimal(38, 10), so the table holds the "
+    "seed in a decimal's 18th place and a local run reads it rounded away."
+)
+_AMOUNT_AS_DECIMAL = stored_as(
+    "amount",
+    None,
+    pl.col("amount").cast(pl.String).cast(pl.Decimal(38, 18)),
+    "target amount as a decimal of 18 places",
+)
+_PLACED_AT_AS_TEXT = stored_as(
+    "placed_at",
+    None,
+    pl.col("placed_at").dt.to_string("%Y-%m-%dT%H:%M:%S%.6f"),
+    "target placed_at as the text a CSV file holds",
+)
 
 
 CASES = [
@@ -223,6 +270,192 @@ CASES = [
         pushdown_refuses="placed_at",
     ),
     Case(
+        "number-as-text",
+        _config(),
+        seeds=(
+            change("quantity", 3, lambda: pl.lit("n/a"), "text that is no number"),
+            both("quantity", 3, None, "n/a", "text that is no number against a source NULL"),
+            change("quantity", 2, lambda: "0" + pl.col("quantity"), "a leading zero"),
+            change("quantity", 2, lambda: pl.col("quantity") + ".0", "a decimal point"),
+            null_both("quantity", 2, forgiven=True),
+        ),
+        reshapes=(_QUANTITY_AS_TEXT,),
+        pushdown_refuses="quantity",
+    ),
+    Case(
+        "text-as-number",
+        _config(),
+        seeds=(
+            change("quantity", 3, lambda: pl.lit("n/a"), "text that is no number", in_source=True),
+            both("quantity", 3, "n/a", None, "text that is no number against a target NULL"),
+            change(
+                "quantity", 2, lambda: "0" + pl.col("quantity"), "a leading zero", in_source=True
+            ),
+        ),
+        reshapes=(
+            stored_as(
+                "quantity", pl.col("quantity").cast(pl.String), None, "source quantity as text"
+            ),
+        ),
+        pushdown_refuses="quantity",
+    ),
+    Case(
+        "date-as-timestamp",
+        _config(),
+        seeds=(
+            change(
+                "placed_at",
+                3,
+                lambda: pl.col("placed_at") + pl.duration(hours=10),
+                "a time of day the date drops",
+            ),
+            change(
+                "placed_at", 2, lambda: pl.col("placed_at") + pl.duration(days=1), "a day later"
+            ),
+        ),
+        reshapes=(_PLACED_AT_AS_DATE,),
+        pushdown_refuses="placed_at",
+    ),
+    Case(
+        "date-as-timestamp-cast",
+        _config(DiffRule(column_names=["placed_at"], cast_to="Date")),
+        seeds=(
+            change(
+                "placed_at",
+                3,
+                lambda: pl.col("placed_at") + pl.duration(hours=10),
+                "a time of day the date drops",
+                forgiven=True,
+            ),
+            change(
+                "placed_at", 2, lambda: pl.col("placed_at") + pl.duration(days=1), "a day later"
+            ),
+        ),
+        reshapes=(_PLACED_AT_AS_DATE,),
+    ),
+    pytest.param(
+        Case(
+            "empty-source-column",
+            _config(),
+            seeds=(change("status", 2, lambda: pl.lit("cancelled"), "set to cancelled"),),
+            reshapes=(empty_source("note"),),
+            pushdown_refuses="note",
+            not_held_by={"avro": "Polars writes no column without a type to an Avro file."},
+        ),
+        id="empty-source-column",
+        marks=pytest.mark.only_on(
+            "duckdb", reason="A database table holds no column without a type."
+        ),
+    ),
+    Case(
+        "integer-as-float",
+        _config(),
+        seeds=(
+            both(
+                "quantity",
+                3,
+                _PAST_THE_FLOATS,
+                float(_PAST_THE_FLOATS),
+                "an integer the float rounds to its neighbor",
+            ),
+            change("quantity", 2, lambda: pl.col("quantity") + 0.5, "half a unit more"),
+        ),
+        reshapes=(_QUANTITY_AS_FLOAT,),
+        not_held_by={"excel": _A_WORKBOOK_HOLDS_FLOATS},
+    ),
+    Case(
+        "integer-as-float-tolerance",
+        _config(DiffRule(column_names=["quantity"], absolute_tolerance=1)),
+        seeds=(
+            change(
+                "quantity", 3, lambda: pl.col("quantity") + 0.5, "half a unit more", forgiven=True
+            ),
+            change("quantity", 2, lambda: pl.col("quantity") + 2.0, "two units more"),
+        ),
+        reshapes=(_QUANTITY_AS_FLOAT,),
+    ),
+    Case(
+        "float-as-decimal",
+        _config(),
+        seeds=(
+            change(
+                "amount",
+                3,
+                lambda: pl.col("amount") + pl.lit("0.000000000000000001").cast(pl.Decimal(38, 18)),
+                "the last of 18 places, which no float writes",
+            ),
+            change(
+                "amount",
+                2,
+                lambda: pl.col("amount") + pl.lit("0.01").cast(pl.Decimal(38, 18)),
+                "a cent more",
+            ),
+        ),
+        reshapes=(_AMOUNT_AS_DECIMAL,),
+        pushdown_refuses="amount",
+        not_held_by={
+            "excel": _A_WORKBOOK_HOLDS_FLOATS,
+            "ndjson": _NDJSON_READS_NO_DECIMAL,
+            "sqlserver": _CONNECTORX_READS_TEN_PLACES,
+            "synapse": _CONNECTORX_READS_TEN_PLACES,
+        },
+    ),
+    Case(
+        "float-as-decimal-tolerance",
+        _config(DiffRule(column_names=["amount"], absolute_tolerance=0.001)),
+        seeds=(
+            change(
+                "amount",
+                3,
+                lambda: pl.col("amount") + pl.lit("0.000000000000000001").cast(pl.Decimal(38, 18)),
+                "the last of 18 places, which no float writes",
+                forgiven=True,
+            ),
+            change(
+                "amount",
+                2,
+                lambda: pl.col("amount") + pl.lit("0.01").cast(pl.Decimal(38, 18)),
+                "a cent more",
+            ),
+        ),
+        reshapes=(_AMOUNT_AS_DECIMAL,),
+        not_held_by={"ndjson": _NDJSON_READS_NO_DECIMAL},
+    ),
+    Case(
+        "timestamp-as-text",
+        _config(),
+        seeds=(
+            change(
+                "placed_at",
+                3,
+                lambda: pl.col("placed_at").str.replace_all("-", "/"),
+                "a slash for each hyphen of the date",
+            ),
+            change(
+                "placed_at",
+                2,
+                lambda: pl.col("placed_at").str.replace("T", " "),
+                "a space for the T",
+                forgiven=True,
+            ),
+            change(
+                "placed_at",
+                2,
+                lambda: pl.col("placed_at").str.replace("000$", "001"),
+                "a microsecond later",
+            ),
+            change(
+                "placed_at",
+                2,
+                lambda: pl.col("placed_at").str.replace(r"\.0+$", ""),
+                "no fraction where every digit of it is zero",
+                forgiven=True,
+            ),
+        ),
+        reshapes=(_PLACED_AT_AS_TEXT,),
+        pushdown_refuses="placed_at",
+    ),
+    Case(
         "everything-at-once",
         _config(
             DiffRule(column_names=["amount"], absolute_tolerance=0.01),
@@ -255,7 +488,14 @@ def _case_id(case: object) -> str:
 
 @pytest.mark.parametrize("case", CASES, ids=_case_id)
 def test_a_local_run_reports_exactly_the_seeded_drift(case: Case) -> None:
-    """Ensure a local run reports every seeded difference, every key, and nothing else."""
+    """Ensure a local run reports every seeded difference, every key, and nothing else.
+
+    Against a live database the run reads both tables back through the
+    database connector. A case names under `not_held_by` a backend whose read
+    loses a seed, and is skipped there alone: pushdown still runs the case.
+    """
+    if PARITY_BACKEND in case.not_held_by:
+        pytest.skip(case.not_held_by[PARITY_BACKEND])
     pair = case.build()
 
     result = run_local(case.config, pair.source, pair.target)
@@ -267,8 +507,9 @@ def test_a_local_run_reports_exactly_the_seeded_drift(case: Case) -> None:
 def test_pushdown_reports_exactly_the_seeded_drift(case: Case) -> None:
     """Ensure pushdown reports the seeded counts, per column, and the verdict.
 
-    Text against a timestamp is a pair only a local run converts, so pushdown
-    refuses it before reading a row, naming the column.
+    Text against a number or a timestamp, a date against a timestamp, and a
+    column with no type are pairs only a local run converts, so pushdown
+    refuses each before reading a row, naming the column.
     """
     pair = case.build()
     if case.pushdown_refuses is not None:
@@ -279,6 +520,124 @@ def test_pushdown_reports_exactly_the_seeded_drift(case: Case) -> None:
     result, statements = run_pushdown(case.config, pair.source, pair.target)
 
     assert grade(pair.ledger, result, every_row=False) == [], "\n".join(statements)
+
+
+_TEXT_FORMATS = frozenset({"csv", "json", "ndjson"})
+"""The formats that write a date or a timestamp as text, so the side declares the column's type."""
+
+
+def _declared(kind: SourceType, dtype: pl.DataType) -> object | None:
+    """Return the type a side must name for a column its format writes as text, or None.
+
+    A date and a timestamp are text in a CSV, a JSON, and a JSON Lines file.
+    A decimal is a string in the two JSON formats, and a number in a CSV
+    file, where the loader types it from its digits.
+    """
+    if kind not in _TEXT_FORMATS:
+        return None
+    if dtype == pl.Datetime:
+        return "Datetime"
+    if dtype == pl.Date:
+        return "Date"
+    if dtype.is_decimal() and kind != "csv":
+        return dtype
+    return None
+
+
+def _file_side(frame: pl.DataFrame, kind: SourceType, path: Path) -> SourceConfig:
+    """Write a frame in a format and return the side that reads it back.
+
+    A text format holds no type for a date or a timestamp, and JSON none for
+    a decimal, so the side names each under `schema_overrides`, as a
+    configuration file or a Python caller would.
+    """
+    FILE_WRITERS[kind](frame, path)
+    named = {name: _declared(kind, dtype) for name, dtype in frame.schema.items()}
+    overrides = {name: dtype for name, dtype in named.items() if dtype is not None}
+    if overrides:
+        return SourceConfig(path=str(path), options={"schema_overrides": overrides})
+    return SourceConfig(path=str(path))
+
+
+def test_every_format_a_file_side_reads_has_a_writer_here() -> None:
+    """Ensure a format added to the loaders joins the cases below."""
+    assert set(FILE_WRITERS) == set(get_args(SourceType))
+
+
+@pytest.mark.only_on("duckdb", reason="A file is read by the local engine, on any backend.")
+@pytest.mark.parametrize("kind", sorted(get_args(SourceType)))
+@pytest.mark.parametrize("case", CASES, ids=_case_id)
+def test_a_run_of_two_files_reports_exactly_the_seeded_drift(
+    tmp_path: Path, case: Case, kind: SourceType
+) -> None:
+    """Ensure each file loader hands the engine what the file holds, so no seed is lost.
+
+    A loader that drops a field, reads a value as empty, or types a column
+    from its first rows alone would pass the cases that go through frames. A
+    format that cannot hold a case skips it, with the reason the case gives.
+    """
+    if kind == "excel":
+        pytest.importorskip("fastexcel")
+        pytest.importorskip("xlsxwriter")
+    if kind in case.not_held_by:
+        pytest.skip(case.not_held_by[kind])
+    pair = case.build()
+    dated = pl.Date in (*pair.source.dtypes, *pair.target.dtypes)
+    if kind == "json" and dated and not JSON_READS_A_DATE:
+        pytest.skip(A_JSON_FILE_HOLDS_NO_DATE)
+    suffix = FILE_SUFFIXES.get(kind, kind)
+    source = _file_side(pair.source, kind, tmp_path / f"source.{suffix}")
+    target = _file_side(pair.target, kind, tmp_path / f"target.{suffix}")
+
+    result = DiffEngine.run_from_configs(case.config, source, target)
+
+    assert grade(pair.ledger, result, every_row=True) == []
+
+
+@pytest.mark.only_on("duckdb", reason="A file is read by the local engine, on any backend.")
+@pytest.mark.parametrize("kind", sorted(get_args(SourceType)))
+def test_drift_past_the_rows_a_reader_infers_from_is_reported(
+    tmp_path: Path, kind: SourceType
+) -> None:
+    """Ensure drift seeded only past row 200 of 300 is reported from each format.
+
+    Polars reads a text format's types and fields from its first 100 rows
+    unless told otherwise. The seeds are the three ways that hid drift: a
+    code that lost its leading zeros, a field that first holds a value late,
+    and a number that became text.
+    """
+    if kind == "excel":
+        pytest.importorskip("fastexcel")
+        pytest.importorskip("xlsxwriter")
+    rows = 300
+    clean = pl.DataFrame(
+        {
+            "id": list(range(rows)),
+            "code": [str(1000 + row) for row in range(rows)],
+            "late": [None if row < 200 else "A" for row in range(rows)],
+            "quantity": [str(row % 50) for row in range(rows)],
+        },
+        schema={"id": pl.Int64, "code": pl.String, "late": pl.String, "quantity": pl.String},
+    )
+    source = clean.with_columns(
+        pl.when(pl.col("id") == 250).then(pl.lit("001250")).otherwise("code").alias("code")
+    )
+    target = clean.with_columns(
+        pl.when(pl.col("id") == 220).then(pl.lit("B")).otherwise("late").alias("late"),
+        pl.when(pl.col("id") == 260).then(pl.lit("N/A")).otherwise("quantity").alias("quantity"),
+    )
+    suffix = FILE_SUFFIXES.get(kind, kind)
+
+    result = DiffEngine.run_from_configs(
+        _config(),
+        _file_side(source, kind, tmp_path / f"source.{suffix}"),
+        _file_side(target, kind, tmp_path / f"target.{suffix}"),
+    )
+
+    summary = result.summary
+    assert (summary.added_count, summary.removed_count) == (0, 0)
+    assert summary.column_mismatches == {"code": 1, "late": 1, "quantity": 1}
+    assert sorted(result.changed["id"].to_list()) == [220, 250, 260]
 
 
 class TestRefusals:
@@ -292,6 +651,22 @@ class TestRefusals:
             run_local(_config(), pair.source, pair.target)
         with pytest.raises(DataIntegrityError):
             run_pushdown(_config(), pair.source, pair.target)
+
+    def test_a_format_that_swaps_day_and_month_is_refused(self) -> None:
+        """Ensure a format the legacy dates do not fit stops both engines.
+
+        Each value past the twelfth day once became NULL on the source side
+        alone, and under a format wrong for both sides a whole column of NULLs
+        matched.
+        """
+        swapped = LEGACY_FORMAT.replace("%d/%m", "%m/%d")
+        config = _config(DiffRule(column_names=["placed_at"], datetime_format=swapped))
+        pair = Case("swapped", config, reshapes=(legacy_dates(forgiven=True),)).build()
+
+        with pytest.raises(DataIntegrityError, match="do not fit it in the source dataset"):
+            run_local(config, pair.source, pair.target)
+        with pytest.raises(DataIntegrityError, match="do not fit it in the source dataset"):
+            run_pushdown(config, pair.source, pair.target)
 
     def test_a_dropped_column_fails_an_exact_schema(self) -> None:
         """Ensure `exact` refuses a target that lost a column, before reading rows."""

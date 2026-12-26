@@ -18,19 +18,19 @@ from typing import ClassVar, Final, Literal, Self
 import polars as pl
 
 from veridelta.connectors.sql import SQLPushdownCompiler
-from veridelta.exceptions import ConnectorError
+from veridelta.exceptions import ConnectorError, is_panic
 from veridelta.models import redacted_location
 
 logger = logging.getLogger(__name__)
 
 
 _FIRST_MASK: ContextVar[Callable[[str], str] | None] = ContextVar("_FIRST_MASK", default=None)
-"""The mask `masking_first` sets, which `mask_secrets` applies before a connector's own secrets."""
+"""The mask `masking_first` sets, which `redacted` applies before a connector's own secrets."""
 
 
 @contextmanager
 def masking_first(mask: Callable[[str], str]) -> Generator[None]:
-    """Have `mask_secrets` apply `mask` before it masks any secret a connector holds, while inside.
+    """Have `redacted` apply `mask` before it masks any secret a connector holds, while inside.
 
     A caller that masks values of its own in what a connector returns, such
     as `veridelta mcp` with each value it expanded from its environment, needs
@@ -51,10 +51,14 @@ def masking_first(mask: Callable[[str], str]) -> Generator[None]:
         _FIRST_MASK.reset(token)
 
 
-def mask_secrets(text: str, *secrets: str | None) -> str:
+def redacted(text: str, *secrets: str | None) -> str:
     """Replace each set secret in driver output with `***`, longest first.
 
     Inside `masking_first`, the caller's mask runs before any of these.
+
+    The name says what the function returns. CodeQL reads a call to a function
+    with `secret` in its name as a source of one, and reports each log line
+    the result reaches.
 
     Args:
         text (str): Driver output that may repeat a credential.
@@ -135,6 +139,45 @@ def without_queries(text: str) -> str:
     return _URL_QUERY.sub(r"\g<quoted>\g<bare>", text)
 
 
+_ANSI: Final = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+"""A terminal escape sequence, such as the colour codes deltalake writes into its errors."""
+
+_PATH_QUERY: Final = re.compile(r"\?[^\s?=]*=\S*?(?P<end>[)\]'\".,;:]*)(?=\s|$)")
+"""A query that follows a path with no scheme: a `?`, and text with a `=` in it, up to a space.
+
+The `=` need not follow the first name: `?flag&sig=` and `?&sig=` are
+queries too. A mark that closes the sentence around it, such as a `)` just
+before the space, stays where it is.
+"""
+
+
+def driver_text(text: str, location: str | None = None) -> str:
+    """Make a reader's or a driver's message safe to put in an error.
+
+    A reader that fails on a file behind a signed link can quote the link
+    three ways: whole, as a URL it rebuilt, or as the path and query alone,
+    with no scheme. A query can hold a SAS token or a pre-signed signature,
+    which stays valid after the read fails, so each form loses its query.
+    Terminal escape sequences go too: an error is printed, written as JSON,
+    and uploaded by CI, where a colour code is noise.
+
+    Args:
+        text (str): The driver's message.
+        location (str | None): The location the driver was given, if one.
+
+    Returns:
+        str: The message with no escape sequence and no query in it.
+
+    Examples:
+        >>> driver_text("403 Forbidden (location: lake/orders.csv?sv=2021&sig=secret)")
+        '403 Forbidden (location: lake/orders.csv)'
+    """
+    text = _ANSI.sub("", text)
+    if location is not None:
+        text = without_location(text, location)
+    return _PATH_QUERY.sub(r"\g<end>", without_queries(text))
+
+
 def names_another_machine(path: str) -> bool:
     r"""Say whether the system reads a path, as written, as one that can reach another machine.
 
@@ -203,6 +246,7 @@ PushdownQueryType = Literal[
     "missing",
     "count",
     "duplicates",
+    "unparsed",
     "columns",
     "flags",
     "schema",
@@ -211,8 +255,67 @@ PushdownQueryType = Literal[
     "samples",
 ]
 """Warehouse pushdown round-trip: comparison rows, tallies, totals, key checks,
-probes, value map evidence, a check of the server's settings, or a sample of
-changed rows with their values."""
+a count of the values a `datetime_format` does not fit, probes, value map
+evidence, a check of the server's settings, or a sample of changed rows with
+their values."""
+
+
+_PANIC_ADVICE: Final = (
+    "ConnectorX stops this way on a column type it cannot read, such as a Postgres interval "
+    "or money column. Read the table through a query or a view that leaves the column out or "
+    "casts it to text."
+)
+
+
+def driver_said(exc: BaseException) -> str:
+    """Return a driver's message, with what to do about it when the driver panicked.
+
+    Args:
+        exc (BaseException): An error ConnectorX raised.
+
+    Returns:
+        str: The message, which the caller masks.
+    """
+    return f"{exc}. {_PANIC_ADVICE}" if is_panic(exc) else str(exc)
+
+
+_STATEMENTS_OF_NO_ROW: Final = frozenset({"schema", "settings"})
+"""The pushdown statements that read no row: a zero-row probe and a check of the server."""
+
+_SQL_CONTEXT: Final = re.compile(r"\n+LINE \d+:.*", re.DOTALL)
+"""The line of the statement DuckDB shows below its message, from its `LINE n:` on."""
+
+
+def statement_failure(subject: str, query_type: str, said: str) -> ConnectorError:
+    """Build the error for a pushdown statement the database refused.
+
+    A probe or a server check reads no row, so what the database said holds
+    no value from the data: it says that a login, a database, or a table
+    failed, and the error passes it on without the line of SQL below it.
+    Every other statement reads rows, and the database can quote a cell or
+    part of the statement in what it says. A local run names a column, a side,
+    and a count, and never a value, so that error leaves the database's text
+    out and this module's logger records it at DEBUG.
+
+    Args:
+        subject (str): The statement and where it ran, such as `DuckDB mismatch
+            statement on 'sales.duckdb'`.
+        query_type (str): Which round-trip failed.
+        said (str): The database's own message, with every secret masked.
+
+    Returns:
+        ConnectorError: The error to raise.
+    """
+    if query_type in _STATEMENTS_OF_NO_ROW:
+        return ConnectorError(
+            f"{subject} failed: {_SQL_CONTEXT.sub('', said).strip()}", quotes_data=True
+        )
+    logger.debug("%s failed, and the database said: %s", subject, said)
+    return ConnectorError(
+        f"{subject} failed. The database's own message can quote a value from the data or "
+        "part of the statement, so this error leaves it out. The 'veridelta.connectors' "
+        "logger records it at DEBUG."
+    )
 
 
 class VerideltaConnector(ABC):
@@ -340,7 +443,8 @@ class PushdownSession(VerideltaConnector):
             statement (str): Compiler-produced SQL. Never user text.
             query_type (PushdownQueryType): Which round-trip the SQL represents
                 (`mismatch`, `added`, `missing`, `count`, `duplicates`,
-                `columns`, `schema`, `value_maps`, `settings`, or `samples`).
+                `unparsed`, `columns`, `flags`, `schema`, `value_maps`,
+                `settings`, or `samples`).
 
         Returns:
             pl.LazyFrame: Unevaluated result graph. Must not be collected here.

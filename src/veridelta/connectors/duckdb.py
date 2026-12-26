@@ -61,9 +61,10 @@ from veridelta.connectors.base import (
     PushdownQueryType,
     PushdownSession,
     ReaderConnector,
-    mask_secrets,
     optional_module,
     read_subject,
+    redacted,
+    statement_failure,
 )
 from veridelta.connectors.sql import (
     SQLDialect,
@@ -74,7 +75,7 @@ from veridelta.connectors.sql import (
     compile_duckdb_select,
     compile_motherduck_hold,
 )
-from veridelta.exceptions import ConfigError, ConnectorError, missing_extra
+from veridelta.exceptions import ConfigError, ConnectorError, failed_import, missing_extra
 from veridelta.models import DuckDBConfig
 
 logger = logging.getLogger(__name__)
@@ -83,7 +84,8 @@ logger = logging.getLogger(__name__)
 # extras installed where it runs.
 duckdb: Any = optional_module("duckdb")
 
-_DUCKDB_EXTRA = missing_extra("duckdb", "Reading a DuckDB file")
+_NEEDS_EXTRA = "Reading a DuckDB file"
+_DUCKDB_EXTRA = missing_extra("duckdb", _NEEDS_EXTRA)
 _UNCONNECTED = "DuckDB connector is not connected. Call connect() first."
 _SESSION_UNCONNECTED = "DuckDB pushdown session is not connected. Call connect() first."
 MOTHERDUCK_TOKEN_VARIABLES: Final = ("MOTHERDUCK_TOKEN", "motherduck_token")
@@ -380,9 +382,9 @@ class DuckDBConnector(ReaderConnector):
                 _close(connection, spill)
         except ConnectorError:
             raise
-        except ImportError:
-            # A missing pyarrow surfaces here, and it is the same missing extra.
-            raise ConnectorError(_DUCKDB_EXTRA) from None
+        except ImportError as exc:
+            # A missing pyarrow surfaces here, and the message names it.
+            raise ConnectorError(failed_import("duckdb", _NEEDS_EXTRA, exc)) from None
         except Exception as exc:
             logger.warning(
                 "DuckDB read of %s from %s failed after %.3fs",
@@ -392,7 +394,7 @@ class DuckDBConnector(ReaderConnector):
             )
             raise ConnectorError(
                 f"DuckDB read of {self._subject} from '{self._config.database}' failed: "
-                f"{mask_secrets(str(exc), token)}",
+                f"{redacted(str(exc), token)}",
                 quotes_data=True,
             ) from None
         logger.info(
@@ -456,7 +458,7 @@ class DuckDBPushdownSession(PushdownSession):
             logger.warning("DuckDB connection to %s failed", self._config.database)
             raise ConnectorError(
                 f"DuckDB connection to '{self._config.database}' failed: "
-                f"{mask_secrets(str(exc), token)}"
+                f"{redacted(str(exc), token)}"
             ) from None
         logger.info("Connected to DuckDB database %s", self._config.database)
         self._connection, self._spill, self._token = connection, spill, token
@@ -497,8 +499,8 @@ class DuckDBPushdownSession(PushdownSession):
             frame = _read(self._connection, statement, f"the {query_type} statement")
         except ConnectorError:
             raise
-        except ImportError:
-            raise ConnectorError(_DUCKDB_EXTRA) from None
+        except ImportError as exc:
+            raise ConnectorError(failed_import("duckdb", _NEEDS_EXTRA, exc)) from None
         except Exception as exc:
             logger.warning(
                 "DuckDB %s statement on %s failed after %.3fs",
@@ -506,10 +508,10 @@ class DuckDBPushdownSession(PushdownSession):
                 self._config.database,
                 time.perf_counter() - started,
             )
-            raise ConnectorError(
-                f"DuckDB {query_type} statement on '{self._config.database}' failed: "
-                f"{mask_secrets(str(exc), self._token)}",
-                quotes_data=True,
+            raise statement_failure(
+                f"DuckDB {query_type} statement on '{self._config.database}'",
+                query_type,
+                redacted(str(exc), self._token),
             ) from None
         logger.info(
             "Ran DuckDB %s statement on %s in %.3fs, %d rows",

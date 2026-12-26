@@ -19,8 +19,15 @@ NOTEBOOKS = sorted((REPO_ROOT / "docs").glob("*/*.ipynb"))
 """The tutorials under `docs/examples/` and the how-to guides under `docs/how-to/`."""
 OUTPUT_MARKER = "# Output:"
 
-_VARYING_RECORD_FIELDS = re.compile(r'("(?:started_at|veridelta_version)": ?")[^"]+(")')
-"""A run record's start time and release, which the clock and the next release change."""
+_VARYING_RECORD_FIELDS = re.compile(
+    r'("(?:started_at|finished_at|veridelta_version|python_version|polars_version|platform)": ?")'
+    r'[^"]+(")'
+)
+"""A run record's times, release, and environment, which the clock, the next
+release, and the machine change."""
+
+_VARYING_ENVIRONMENT = re.compile(r"(Python `)[^`]+(`, Polars `)[^`]+(`, `)[^`]+(`)")
+"""The Python, the Polars, and the platform a Markdown summary names from the run record."""
 
 _GITHUB_ACTIONS_VARIABLES = (
     "GITHUB_SHA",
@@ -44,10 +51,16 @@ def _recorded_output(source: str) -> list[str] | None:
 def _trimmed(lines: list[str]) -> list[str]:
     """Drop trailing whitespace and trailing blank lines, which a reader cannot see.
 
-    A run record's start time and release read as `<varies>`, since the clock
-    and the next release set them.
+    A run record's times, release, and environment read as `<varies>`, since
+    the clock, the next release, and the machine set them.
     """
-    stripped = [_VARYING_RECORD_FIELDS.sub(r"\1<varies>\2", line.rstrip()) for line in lines]
+    stripped = [
+        _VARYING_ENVIRONMENT.sub(
+            r"\1<varies>\2<varies>\3<varies>\4",
+            _VARYING_RECORD_FIELDS.sub(r"\1<varies>\2", line.rstrip()),
+        )
+        for line in lines
+    ]
     while stripped and not stripped[-1]:
         stripped.pop()
     return stripped

@@ -19,6 +19,8 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 from veridelta.config import SCHEMA_URL
+from veridelta.connectors.base import driver_text
+from veridelta.exceptions import VerideltaError
 from veridelta.models import (
     Baseline,
     ConfigFinding,
@@ -161,9 +163,13 @@ def error_report(exc: BaseException) -> ErrorReport:
         exc (BaseException): What stopped the command.
 
     Returns:
-        ErrorReport: The error's class name and its message, stripped.
+        ErrorReport: The error's class name and its message, stripped. An
+            error that is none of Veridelta's own came from Polars or a
+            driver unread, so its message goes through `driver_text`, which
+            leaves out the query of a signed link.
     """
-    return ErrorReport(error=ErrorDetail(type=type(exc).__name__, message=str(exc).strip()))
+    message = str(exc) if isinstance(exc, VerideltaError) else driver_text(str(exc))
+    return ErrorReport(error=ErrorDetail(type=type(exc).__name__, message=message.strip()))
 
 
 _OUTPUTS: Final[dict[str, tuple[str, str, Callable[[], dict[str, Any]]]]] = {

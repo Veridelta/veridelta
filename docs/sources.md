@@ -24,24 +24,43 @@ Each connector accepts the fields below and rejects any other key:
 The core package reads files. Every other connector, and Excel files, needs an optional extra:
 
 ```bash
-uv add 'veridelta[snowflake]'
-uv add 'veridelta[databricks]'
-uv add 'veridelta[bigquery]'
-uv add 'veridelta[delta]'
-uv add 'veridelta[iceberg]'
-uv add 'veridelta[database]'
-uv add 'veridelta[duckdb]'
-uv add 'veridelta[excel]'
-uv add 'veridelta[all]'
+pip install 'veridelta[snowflake]'
+pip install 'veridelta[databricks]'
+pip install 'veridelta[bigquery]'
+pip install 'veridelta[delta]'
+pip install 'veridelta[iceberg]'
+pip install 'veridelta[database]'
+pip install 'veridelta[duckdb]'
+pip install 'veridelta[excel]'
+pip install 'veridelta[all]'
 ```
+
+In a uv project, `uv add` takes the same name, as in `uv add 'veridelta[snowflake]'`. Each extra installed alone brings everything its reader imports, PyArrow included.
+
+## What the tests read
+
+Each connector is tested, but not each against the service it reads. This table says what CI connects to, from `tests/integration/` and the CI workflow:
+
+| Source | What the tests read |
+| :--- | :--- |
+| Files in the seven formats, and Delta Lake and Iceberg tables | Files and tables in a local folder, on every run. |
+| A file or a lakehouse table in object storage, such as `s3://`, `gs://`, or `abfss://` | No live or emulated store. The tests check the settings Veridelta passes to the reader, so `storage_options` are tested without a live service. |
+| SQLite and DuckDB files | Real files, on every run. |
+| Postgres, MySQL, MariaDB, ClickHouse, and SQL Server | Live servers in CI: Postgres 16, MySQL 8.4, MariaDB 11.4, ClickHouse 26.8, and SQL Server 2022. |
+| Oracle, and any other scheme ConnectorX reads | No live server. Oracle is tested without a live service. |
+| MotherDuck | A live account, by hand, as [MotherDuck](#motherduck) says. |
+| Snowflake, Databricks, BigQuery, and Redshift | Not yet run against a live service. Their connectors are tested on mock drivers. Their SQL is held to golden files as text, and no test executes it. |
+| Azure SQL and Synapse | Not yet run against a live service. They take the SQL that runs in SQL Server 2022. |
+
+If you run one of the untested sources, [open an issue](https://github.com/Veridelta/veridelta/issues/new/choose) with what you saw, whether it worked or not.
 
 ## Files
 
 A file source reads `path` in one of these formats: `csv`, `parquet`, `json`, `ndjson`, `arrow`, `avro`, or `excel`. Any other `format` is rejected when the configuration loads. When `format` is absent, the file's suffix decides it, in any case and before any `?` in the path. The suffixes are `.csv`; `.parquet` or `.pq`; `.json`; `.ndjson` or `.jsonl`; `.arrow`, `.ipc`, or `.feather`; `.avro`; and `.xlsx` or `.xls`. A suffix not in that list, or none, reads as `csv`. A `format` you write always wins. A file read as the wrong format seldom holds the primary keys, and the error that stops the run names the file, the format it was read as, and the columns it found. When `format` is not one of these, or the file fails to read under it, the error also names the format the suffix names, if it names one.
 
-`options` go to the matching Polars reader. `{"separator": ";"}` reaches `scan_csv`, and `{"sheet_name": "Q3"}` reaches `read_excel`.
+`options` go to the matching Polars reader. `{"separator": ";"}` reaches `scan_csv`, and `{"sheet_name": "Q3"}` reaches `read_excel`. [Reader options](#reader-options) lists the ones that matter and the three that are refused.
 
-Most formats are read lazily, in streaming batches. Three are read whole into memory, because Polars has no lazy reader for them:
+A Parquet or Arrow file is scanned lazily, so no row is read before the comparison runs. A CSV or JSON Lines file is read through once before the comparison, to decide its columns, and is then scanned lazily too. The comparison then joins the two sides in memory, so the memory a run needs grows with the rows on each side. A pair too large for the machine ends when the operating system stops the process, with no message from Veridelta. For such a pair of Parquet files, see [Files larger than memory](pushdown.md#files-larger-than-memory). Three formats are read whole into memory when the run starts, because Polars has no lazy reader for them:
 
 - `json`: a JSON document is one array, which cannot be parsed in parts. Prefer `ndjson` for anything large.
 - `excel`: a spreadsheet is a random-access container. Reading one needs the `excel` extra.
@@ -52,6 +71,99 @@ Avro columns keep the types in the file's schema. Its `options` take `columns` a
 Veridelta reads each file's schema before the comparison starts. So a missing file, a pattern that matches none, or a file that cannot be read fails at once, with a `ConnectorError` that names it.
 
 The error for a missing local file also names the data files in its folder, up to ten, so a misspelled name shows its fix. A cloud path's bucket is not listed.
+
+### How CSV types are read
+
+A CSV file holds text and no types, so the reader decides each column's type. Veridelta reads the whole file to decide, and a column is a number only when no value in it loses text by becoming one:
+
+| The column holds | It is read as |
+| :--- | :--- |
+| Whole numbers written as a number writes itself, such as `7`, `-12`, and `0` | `Int64`, or `Int128` past 64 bits |
+| Decimals such as `10.50`, `.5`, and `1.5e3`, with whole numbers among them or not | `Float64` |
+| `true` and `false`, in any case | `Boolean` |
+| A value with a leading zero before another digit, such as `00123` | Text |
+| A value with a leading plus sign, such as `+5` | Text |
+| Numbers with more digits than a 64-bit float holds, such as `0.12345678901234567891`, each written with digits, a minus sign, and a point alone | `Decimal`, of up to 38 digits |
+| Such a number beside an exponent or a zero with a minus sign, or with more than 38 digits before and after the point together | Text |
+| A whole number past 128 bits, or a decimal past the range of a float, such as `1e400` | Text |
+| Digits around a capital `E` alone, such as the part number `1E5` | Text |
+| Anything else, in any one value | Text |
+
+An empty field is a missing value and decides nothing. A column with no value at all is text.
+
+A column kept as text is compared as text, so `00123` against `123` is a difference. A column read as a decimal is compared as the exact number, so a twentieth digit is a difference, and `162.590000000000000000` equals `162.59`. Two things stay as Polars reads them. Zeros after a decimal point are not kept: `10.50` and `10.5` are one number. The case of a boolean is not kept: `TRUE` and `true` are one value.
+
+An exponent is a way to write a number, so `1.5e3`, `1e5`, and `1.0E+5` are numbers. No program writes a float as digits around a capital `E` alone, so `1E5` is taken for a code, and its column stays text.
+
+A CSV column is read as text where the other side holds text in that column, whether the other side is a CSV file, a file of another format, or a table. Each file's own values type its columns, so one `00123` makes a column text in that file alone, and a Parquet file or a table can store text that reads as numbers, such as `250.00`. Compared across the two types, the CSV file's numbers would be converted: a `10.50` there would no longer equal the `10.50` here, and a `250.0` there would equal the text `250.00`. Read as text on both sides, cells with the same characters match, and a cell that differs in any character is reported, whichever side holds it. So a text column matches its own export to CSV, and `20` in the file differs from the text `20.0`. Columns pair by the names the comparison gives them, after `normalize_column_names` and each `rename_to`. A type you give a column with `schema_overrides` or `schema` stays as you gave it. A date that `try_parse_dates` reads comes from the column's values, as a number does, so against text it is read as the text the file holds. It stays a date where a rule on the column reads the other side's text as dates: a `datetime_format`, or a `cast_to` of `Date` or `Datetime`. Without such a rule, a file that writes `05/01/2026` differs on every row from the same dates as the ISO 8601 text `2026-01-05`, and a run warns that it read the column as text. A `datetime_format` reads the other side alone, since the option read the file's dates first, and day first: a run and `validate --schemas` warn of it. Where the file writes its dates in the format, name the column as `String` under `schema_overrides`, so the format reads both sides. A primary key that the option read stays a date too, so against a key of text the run stops and names the `cast_to` that reads both. That cast reads text in ISO 8601 form alone. For a key of text in another form, such as `05/01/2026`, the error names two more ways: set `datetime_format` in the rule too, or, where both sides write the date the same way, name the key as `String` under `schema_overrides`, so both sides hold text. As text, a date that the two sides write two ways pairs no row, and no warning says so. A key that a rule casts to `String` is read as the text the file holds, like any other column, and a run warns of it. A time of day is read as text beside text, and a `datetime_format` then reads it on both sides. To compare it as a time, have both sides hold times: set `try_parse_dates` on the other CSV file too. A CSV column against a number, a date, or any other type that is not text keeps the type its own values give it.
+
+A primary key follows the same rule. Where one of two CSV files writes a key that is no plain number, such as `00123` or a key after a space, both files read the key as text, and rows pair only where both write it with the same characters. A run warns when it reads a key that way, and names the rule that pairs such keys, such as [`pad_zeros`](rules.md#zero-padding) or `whitespace_mode`.
+
+All of this holds for a file Veridelta loads: with `veridelta run`, `load_config`, or `DiffEngine.run_from_configs`. A `LazyFrame` you scan yourself and pass to `DiffEngine` keeps the types and the columns Polars gave it, so `pl.scan_csv` reads `00123` as `123` there, and `pl.scan_ndjson` leaves out a field that first appears past its first 100 lines. Pass each side as a `SourceConfig` to `DiffEngine.run_from_configs`, or scan a CSV file with `infer_schema=False`.
+
+A decimal is a number when the float it parses to is written back with the same digits, zeros at either end aside. So a float printed in full, such as `0.30000000000000004`, stays a number.
+
+Deciding the types reads the file once before the comparison, which then scans it with every type named. `validate --schemas` and the MCP server's `describe_schema` read the file the same way, so each takes as long as that one read. A run takes about a third longer than under Polars' own inference from 100 rows. Measured on pairs of files, each as the median of three runs: 2.2 s became 2.6 s on 1,000,000 rows of 8 mixed columns, 2.2 s became 2.7 s on 1,000,000 rows of 7 amounts written with two decimals, and 3.1 s became 4.1 s on 50,000 rows of 400 whole-number columns.
+
+`run --verbose` logs each column whose values all read as numbers and that was read as text, and each column read as text because the other side holds text there. A numeric rule setting, such as `absolute_tolerance`, has no effect on a text column. A run and `validate --schemas` warn about a tolerance there, and the warning says why each CSV file reads the column as text. Give such a column a type with [`cast_to`](rules.md#casts) in a rule, or with `schema_overrides` in the file's options, when the lost text does not matter.
+
+### How JSON, JSON Lines, and Excel types are read
+
+A JSON Lines or JSON file names its fields in each record, and Veridelta reads every record to find them. A field that first appears on the last line is a column, with no value in the records before it. Finding the fields of a JSON Lines file is one more reading of the whole file, on one thread, before the comparison, which uses every core. So a run takes two to three times as long as one that takes the fields from the first 100 lines, as Polars does alone, and the share grows with the cores of the machine. On four cores, that reading took 1.1 s for each file of 1,000,000 records and 141 MB, and a run on a pair of them took 4.3 s where Veridelta 0.44.0 took 1.6 s.
+
+A field is read as one type. A field that holds two kinds of value, such as a number in one record and `true`, a list, or an object in another, stops the run with a `ConnectorError` that names the file and quotes no value, in the field or in a list or an object inside it. Write the field as one kind of value, or name its type in the file's options, as `schema_overrides` does with `String`. Text is the exception: a field that holds text in one record and a number or a boolean in another is read as text, so `1` there is the text `1`. A list or an object beside text stops a JSON file. A JSON Lines file reads that list or object as text that spells it, so `[1, 2]` there matches the text `"[1, 2]"` on the other side. Polars' reader of a JSON array reads `true` as `1` among numbers, with no error. So Veridelta reads each field of a JSON file that holds a number once more, as text, and stops on a boolean there, in the field or in a list or an object inside it. That error names the field. The second reading takes from half as long as the first to as long, by the file. On four cores, it took 1.7 s after a first reading of 1.8 s on a file of 1,000,000 records and 141 MB, and a run on a pair of such files took 9.0 s where Veridelta 0.44.0 took 4.3 s.
+
+JSON has one number type, and Polars reads it as two. A field that holds whole numbers alone is read as integers, exactly. A field that holds a fraction in any record is read as 64-bit floats, whole: each number there with more than about 17 significant digits becomes the nearest float, and so does a whole number past 2**53, such as `9007199254740993` beside a `2.5`. Two such numbers that differ past that digit match. Write an amount with that many digits, or an identifier in a field that also holds fractions, as a string.
+
+An Excel sheet's types come from every row of the sheet. A text cell under a column of numbers makes the column text. That holds for the cells the Excel reader alone would read as empty: `N/A`, `NA`, `n/a`, `null`, `NULL`, `None`, and `#N/A`. It holds for `nan` too, which the reader alone would read as the float NaN. To read such a cell as empty, clear it in the workbook. A sheet with an empty cell in a column of numbers, dates, or booleans is read once more as text to find such cells.
+
+### Reader options
+
+Veridelta checks each option's name against the installed Polars reader when the configuration loads. A name the reader does not take is a `ConfigError` that lists the names it takes. An option of another tool gets its Polars name: `delimiter` is answered with `separator`.
+
+These options matter most:
+
+| Option | Formats | What it does |
+| :--- | :--- | :--- |
+| `separator` | `csv` | The character between fields. The default is a comma. |
+| `encoding` | `csv` | The file's text encoding. The default is `utf8`. Any other name Python knows, such as `windows-1252` or `latin-1`, reads a local file whole into memory and decodes it first. |
+| `has_header` | `csv`, `excel` | Whether the first row names the columns. The default is `true`. |
+| `null_values` | `csv` | The text, or list of texts, read as a missing value, such as `NA`. |
+| `quote_char` | `csv` | The character around a quoted field. `null` turns quoting off. |
+| `decimal_comma` | `csv` | Reads `1,5` as the number 1.5. The separator is then another character. |
+| `schema_overrides` | `csv`, `ndjson`, `json`, `excel` | The type of each column you name. The other columns keep the type the file gives them. |
+| `schema` | `csv`, `ndjson`, `json` | The type of every column, in the file's order. |
+| `infer_schema` | `csv` | `false` reads every column as text. |
+| `infer_schema_length` | `csv`, `ndjson`, `json` | The number of rows that decide the types. A later row that does not fit them stops the run. Leave it out to read the whole file. |
+| `try_parse_dates` | `csv` | Reads a text column of dates, timestamps, or times of day as that type. Polars reads a date written year first, as in `2026-01-05`, or day first, as in `05/01/2026`, with `-`, `/`, or `.` between its parts, alone or before a time. It never reads the month first: `01/05/2026` is 5 January, and a column that holds `01/13/2026` stays text. A timestamp is read to the microsecond, so two timestamps that differ only past the sixth digit after the second match. A column's first 100 values decide whether it is one of these types, and the whole column is then held to that type: a column with a later value that the type does not read stays text. A column of numbers stays as it is. |
+| `truncate_ragged_lines` | `csv` | Reads a line with too many fields without the extra ones, which are then compared with nothing. |
+| `sheet_name`, `sheet_id` | `excel` | The worksheet to read. |
+| `n_rows` | most | The number of rows to read. |
+| `columns` | `avro`, `excel` | The columns to read. |
+| `storage_options` | lazy formats | Settings for object storage, as Polars takes them. |
+
+A configuration file cannot hold a Polars type, so `schema` and `schema_overrides` name each type as [`cast_to`](rules.md#casts) does: `Int64`, `Float64`, `String`, `Boolean`, `Date`, or `Datetime`. This side reads its account numbers as text and its amounts as numbers:
+
+```yaml
+source:
+  path: data/legacy_export.csv
+  options:
+    separator: ";"
+    encoding: windows-1252
+    schema_overrides:
+      account: String
+      amount: Float64
+```
+
+A type you give wins for its column. A value that the type cannot hold stops the run as the file loads, with an error that names the column. In an Excel file, that covers a type from `schema_overrides` and from the `dtypes` of `read_options`: a cell the type cannot hold is never read as empty. In a JSON file, that covers a value Polars would read under the type as empty or as another value, such as text that is no date under `Datetime`, `1.5` under `Int64`, or `true` under a number. A timestamp written with a UTC offset under `Datetime`, such as `2026-01-01T10:00:00+02:00`, is read as its instant, 08:00 UTC, on Polars 2. Polars 1.x drops the offset there, which would match two different instants, so the run stops instead: leave the type out, or compare the field as `String`. A name under a CSV file's `schema_overrides` that the file's header does not hold is a `ConfigError`.
+
+Under `infer_schema_length`, the first rows give the types, and the rest of the file is held to them. A CSV value past those rows stops the run when it does not fit its column's type, or would lose a leading zero, a plus sign, or digits as that type. A JSON Lines or JSON record past them stops the run when it holds a field or a type the first records did not. The file is still read whole, so the option saves no time: leave it out unless you want the run to stop on such a file.
+
+Three options are refused when the configuration loads:
+
+- `ignore_errors`. It reads each value that does not fit its column's type as missing, on both sides. Two missing values match, so the difference between them would pass.
+- `infer_schema_length` on an Excel file. A cell past those rows that does not fit its column's type is read as missing, with no error.
+- `encoding: utf8-lossy`. It reads every byte that is not UTF-8 as one replacement character, on both sides, so two different characters would match. Name the encoding the file was written in, or `latin-1`, which reads every byte as a character of its own.
 
 ## Lakehouse tables
 
@@ -70,12 +182,19 @@ target:
   table_uri: s3://lake/iceberg/modern_events
   snapshot_id: 883142
   storage_options:
-    AWS_REGION: us-east-1
+    s3.region: us-east-1
 
 primary_keys: ["event_id"]
 ```
 
-`storage_options` is a map of strings passed to the scanner, such as credentials, the region, and other object store settings. An Iceberg `storage_options` key that starts with `py-` or ends with `impl`, such as `py-io-impl` or `s3.retry-strategy-impl`, is refused, since PyIceberg imports the class it names.
+`storage_options` is a map of strings, such as credentials, the region, and other object store settings. The two table formats name their keys differently:
+
+- A Delta Lake table takes the names deltalake reads, such as `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_ENDPOINT_URL`.
+- An Iceberg table takes PyIceberg's names, such as `s3.region`, `s3.access-key-id`, `s3.secret-access-key`, `s3.session-token`, and `s3.endpoint`, or `adls.account-name` and `adls.account-key` in Azure. PyIceberg reads an `abfs://` or `abfss://` table through the `adlfs` package, which the `iceberg` extra does not bring: install `adlfs` beside the extra, or the read stops with an error that names the module. No reader takes a `wasbs://` URI, so write the table's URI as `abfss://`.
+
+PyIceberg reads an Iceberg table's metadata with its own names alone, and ignores any other key without a message. So an Iceberg source that sets `AWS_ENDPOINT_URL` or `AWS_ACCESS_KEY_ID` reads its metadata from the default AWS endpoint, with whatever credentials the machine holds. Polars, which reads the data files, reads PyIceberg's names for the endpoint, the keys, the session token, and the region too, so those names serve both. Neither vocabulary has run against a live or emulated store, as [What the tests read](#what-the-tests-read) says.
+
+An Iceberg `storage_options` key that starts with `py-` or ends with `impl`, such as `py-io-impl` or `s3.retry-strategy-impl`, is refused, since PyIceberg imports the class it names.
 
 An Iceberg `table_uri` is the path or URI of the table's metadata file, or of the table's folder, where `metadata/version-hint.text` names the current metadata file. A catalog identifier, such as `sales.orders`, is refused. Veridelta reads the metadata file itself, with `storage_options` alone, so the table's own properties never choose how its files are read. A property in them that starts with `py-` or ends with `impl` is dropped.
 
@@ -105,7 +224,7 @@ Two Postgres, SQL Server, or Redshift tables on one server can instead be compar
 
 ### Connection string
 
-`uri` is a ConnectorX connection string, such as one that starts with `postgresql://` or `postgres://`, `mysql://` (MariaDB too), `mssql://`, `oracle://`, `redshift://`, `clickhouse://`, or `sqlite://`.
+`uri` is a ConnectorX connection string, such as one that starts with `postgresql://` or `postgres://`, `mysql://` (MariaDB too), `mssql://`, `oracle://`, `redshift://`, `clickhouse://`, or `sqlite://`. Oracle and Redshift are tested without a live server, as [What the tests read](#what-the-tests-read) says.
 
 A SQLite URI is followed by a file path, as in `sqlite:///srv/data/legacy.db`, or `sqlite://C:/data/legacy.db` on Windows. The path must name an existing file. Veridelta refuses a missing one, which ConnectorX would otherwise create as an empty database. A relative path is read from the working directory. The whole path is a file name: `~` is not expanded, and text such as `file:` or `?mode=ro` is read as part of the name, not as a SQLite URI. Veridelta follows the links in the path before it opens the file, so a `..` after a link climbs from the folder the link leads to, as the operating system reads the path. On Windows, it opens a path on another machine, such as `sqlite:////host/share/x.db`, as written, and `veridelta mcp` refuses one. Write the scheme as `sqlite` alone: ConnectorX also reads a scheme such as `sqlite+pysqlite` as SQLite, and Veridelta refuses it.
 
@@ -145,6 +264,8 @@ Column types come from the database driver. For SQLite, that means the declared 
 A SQLite column declared without a type cannot be typed when its first rows are NULL, and the read fails.
 
 A Postgres `table` keeps the declared precision and scale of each `numeric` column, so `numeric(10, 2)` arrives as `Decimal(10, 2)` with every stored digit. Veridelta reads the declarations from the `pg_attribute` catalog before the rows, so a Postgres-compatible server without that catalog needs a `query`. A `NaN` has no decimal form and fails the read; leave it out with a `query`.
+
+ConnectorX has no type for a Postgres `interval` or `money` column, and stops on a table that holds one. The run ends with a `ConnectorError` and exit code 3, whether or not the column is ignored, since every column is read. Leave the column out or cast it to text in a `query`, or in a view when the source sets `pushdown`.
 
 Any other Postgres `numeric` arrives as `Decimal(38, 10)`. Its values are rounded to ten decimal places, and a value with more than 18 digits before the decimal point fails the read. That applies to every column of a `query`, to a `numeric` declared without a precision, and to one with a precision above 38 or a negative scale.
 
@@ -271,11 +392,13 @@ Connecting downloads MotherDuck's DuckDB extension, so the machine needs network
 
 Column types come from DuckDB: `INTEGER` arrives as `Int32`, `DECIMAL(10, 2)` as `Decimal(10, 2)`, and `TIMESTAMPTZ` as a `Datetime` in UTC. The session reads time in UTC, so a timestamp with a time zone, or a date cast in a `query`, does not depend on the machine.
 
+DuckDB hands a `HUGEINT` or a `UHUGEINT` column to Polars as a decimal of 38 digits, so a value of 39 digits stops the read. A `UHUGEINT` of 2**127 or more wraps first: it arrives as the value less 2**128, and stops the read only where that has 39 digits too. So `340282366920938463463374607431768211455`, the largest `UHUGEINT`, is read as `-1`, and matches a `-1` on the other side. Cast such a column in a `query`, as in `CAST(total AS VARCHAR)`, to compare its digits as text.
+
 Polars has no type for `INTERVAL` or `UNION`, alone or inside a `STRUCT`, list, or map. A column holding one fails the read with its name. Cast it in a `query`, as in `CAST(span AS VARCHAR)`, or in a view when the source sets `pushdown`.
 
 ## Warehouses
 
-A Snowflake, Databricks, or BigQuery source names a `table` in that warehouse. Two tables on one connection are compared inside the warehouse, and a warehouse table pairs with nothing else; see [Pushdown](pushdown.md).
+A Snowflake, Databricks, or BigQuery source names a `table` in that warehouse. Two tables on one connection are compared inside the warehouse, and a warehouse table pairs with nothing else; see [Pushdown](pushdown.md). None of the three has yet run against a live service, as [What the tests read](#what-the-tests-read) says.
 
 For Snowflake and Databricks, `table` is one to three unquoted identifier segments: `EVENTS`, `schema.table`, or `catalog.schema.table`. This pair compares two Snowflake tables:
 
@@ -400,8 +523,8 @@ logging.getLogger("veridelta.connectors").setLevel(logging.INFO)
 ```
 
 - `INFO` records a session or scan opening and closing. It also records each database read, pushdown statements included, with its row count and the URI with its password masked. Each DuckDB read, pushdown statements included, is recorded with its row count and `database`.
-- `INFO` also records each warehouse pushdown statement by its kind, with its duration. The kinds are `schema`, `duplicates`, `count`, `mismatch`, `added`, `missing`, `columns`, and `samples`.
+- `INFO` also records each warehouse pushdown statement by its kind, with its duration. The kinds are `schema`, `unparsed`, `duplicates`, `count`, `mismatch`, `added`, `missing`, `columns`, and `samples`.
 - `WARNING` records a connection, a read, or a statement that fails, before the error reports it. A warehouse session that does not close cleanly is recorded with the error's type only.
-- `DEBUG` adds the driver's traceback for a session that does not close cleanly.
+- `DEBUG` adds the driver's traceback for a session that does not close cleanly. It also adds the database's own message for a pushdown statement that fails, which the error leaves out; see [Statements](pushdown.md#statements).
 
-At `INFO` and `WARNING`, log lines never contain SQL text, row values, `storage_options`, passwords, or tokens. The `DEBUG` traceback holds the driver's own text, which can echo connection details. A warehouse session closes when the run finishes, whether the run succeeded or raised.
+At `INFO` and `WARNING`, log lines never contain SQL text, row values, `storage_options`, passwords, or tokens. The `DEBUG` traceback holds the driver's own text, which can echo connection details, and the database's message can quote a value from the data or part of the statement. A warehouse session closes when the run finishes, whether the run succeeded or raised.

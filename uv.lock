@@ -5021,6 +5021,8 @@ databricks = [
 ]
 delta = [
     { name = "deltalake" },
+    { name = "pyarrow", version = "23.0.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.14.*'" },
+    { name = "pyarrow", version = "25.0.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version != '3.14.*'" },
 ]
 duckdb = [
     { name = "duckdb" },
@@ -5035,6 +5037,8 @@ fuzzy = [
 ]
 iceberg = [
     { name = "polars-iceberg" },
+    { name = "pyarrow", version = "23.0.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.14.*'" },
+    { name = "pyarrow", version = "25.0.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version != '3.14.*'" },
     { name = "pyiceberg" },
 ]
 mcp = [
@@ -5090,19 +5094,21 @@ evals = [
 requires-dist = [
     { name = "connectorx", marker = "extra == 'database'", specifier = ">=0.4.6" },
     { name = "databricks-sql-connector", marker = "extra == 'databricks'", specifier = ">=3.0.0" },
-    { name = "deltalake", marker = "extra == 'delta'", specifier = ">=0.15.0" },
+    { name = "deltalake", marker = "extra == 'delta'", specifier = ">=1.6.1" },
     { name = "duckdb", marker = "extra == 'duckdb'", specifier = ">=1.5.0,<2" },
-    { name = "fastexcel", marker = "extra == 'excel'", specifier = ">=0.11.0" },
+    { name = "fastexcel", marker = "extra == 'excel'", specifier = ">=0.12.0" },
     { name = "google-cloud-bigquery", marker = "extra == 'bigquery'", specifier = ">=3.11.0" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.3.0,<3" },
-    { name = "polars", specifier = ">=1.39.3" },
+    { name = "polars", specifier = ">=1.39.3,<3" },
     { name = "polars-iceberg", marker = "extra == 'iceberg'", specifier = ">=0.1.0,<1" },
     { name = "pyarrow", marker = "python_full_version >= '3.14' and extra == 'snowflake'", specifier = ">=23.0.1,<24" },
     { name = "pyarrow", marker = "python_full_version < '3.14' and extra == 'snowflake'", specifier = ">=23.0.1" },
     { name = "pyarrow", marker = "extra == 'bigquery'", specifier = ">=23.0.1" },
     { name = "pyarrow", marker = "extra == 'database'", specifier = ">=23.0.1" },
     { name = "pyarrow", marker = "extra == 'databricks'", specifier = ">=23.0.1" },
+    { name = "pyarrow", marker = "extra == 'delta'", specifier = ">=23.0.1" },
     { name = "pyarrow", marker = "extra == 'duckdb'", specifier = ">=23.0.1" },
+    { name = "pyarrow", marker = "extra == 'iceberg'", specifier = ">=23.0.1" },
     { name = "pydantic", specifier = ">=2.12.5" },
     { name = "pyiceberg", marker = "extra == 'iceberg'", specifier = ">=0.12.0" },
     { name = "pyyaml", specifier = ">=6.0.3" },

@@ -394,23 +394,71 @@ class TestSnowflakeExecution:
     def test_it_logs_a_warning_when_a_statement_fails(
         self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Ensure a driver failure is logged by round-trip and re-raised with its cause."""
+        """Ensure a driver failure is logged by round-trip and re-raised without its cause.
+
+        A traceback would print the driver's message, which the error leaves out.
+        """
         _session, cursor = _patch_snowflake_session(mocker, _arrow_table())
-        cursor.execute.side_effect = RuntimeError("SQL compilation error")
+        failure = RuntimeError("SQL compilation error")
+        cursor.execute.side_effect = failure
         connector = SnowflakeConnector(_snowflake_config())
         connector.connect()
 
         with (
             caplog.at_level(logging.WARNING, logger="veridelta.connectors.warehouse"),
-            pytest.raises(ConnectorError, match="SQL compilation error"),
+            pytest.raises(ConnectorError, match=r"^Snowflake mismatch statement failed") as info,
         ):
             connector.execute_pushdown("SELECT mismatch", query_type="mismatch")
+
+        assert info.value.__cause__ is None
+        assert info.value.__suppress_context__ is True
 
         assert any(
             m.startswith("Snowflake mismatch statement failed after")
             for m in (record.getMessage() for record in caplog.records)
         )
         cursor.close.assert_called_once()
+
+    def test_a_failed_statement_that_reads_rows_leaves_out_what_the_warehouse_said(
+        self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Ensure a cell the warehouse quotes reaches no error and no shared log."""
+        _session, cursor = _patch_snowflake_session(mocker, _arrow_table())
+        cursor.execute.side_effect = RuntimeError("Numeric value 'cell-1.5' is not recognized")
+        connector = SnowflakeConnector(_snowflake_config())
+        connector.connect()
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="veridelta.connectors"),
+            pytest.raises(ConnectorError) as info,
+        ):
+            connector.execute_pushdown("SELECT mismatch", query_type="mismatch")
+
+        assert str(info.value) == (
+            "Snowflake mismatch statement failed. The database's own message can quote a "
+            "value from the data or part of the statement, so this error leaves it out. The "
+            "'veridelta.connectors' logger records it at DEBUG."
+        )
+        assert info.value.quotes_data is False
+        shared = [r.getMessage() for r in caplog.records if r.levelno > logging.DEBUG]
+        assert not any("cell-1.5" in line for line in shared)
+        debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+        assert any("Numeric value 'cell-1.5' is not recognized" in m for m in debug)
+
+    def test_a_failed_probe_says_what_the_warehouse_said(self, mocker: MockerFixture) -> None:
+        """Ensure a missing table still reads as one."""
+        _session, cursor = _patch_snowflake_session(mocker, _arrow_table())
+        cursor.execute.side_effect = RuntimeError("Object 'ORDERS' does not exist")
+        connector = SnowflakeConnector(_snowflake_config())
+        connector.connect()
+
+        with pytest.raises(ConnectorError) as info:
+            connector.execute_pushdown("SELECT probe", query_type="schema")
+
+        assert str(info.value) == (
+            "Snowflake schema statement failed: Object 'ORDERS' does not exist"
+        )
+        assert info.value.quotes_data is True
 
 
 class TestDatabricksExecution:

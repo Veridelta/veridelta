@@ -11,6 +11,7 @@ import runpy
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import get_args
 from unittest.mock import MagicMock
 from urllib.parse import quote
 
@@ -23,7 +24,7 @@ from pytest_mock import MockerFixture
 from tests.otlp_collector import running_collector
 from veridelta import __version__
 from veridelta.cli import (  # pyright: ignore[reportPrivateUsage]
-    _verbose_logging,
+    _logging,
     build_parser,
     crosswalk,
     main,
@@ -39,6 +40,7 @@ from veridelta.models import (
     DiffConfig,
     DiffRule,
     RunProvenance,
+    SchemaMode,
     ValueMapEntry,
     ValueMapProposal,
 )
@@ -55,9 +57,13 @@ _RUN_RECORD = RunProvenance(
 def recorded_run(mocker: MockerFixture) -> MagicMock:
     """Replace `collect_provenance`, which hashes files and runs git, with a fixed record.
 
+    `finished` passes the result on as it is, since most tests here give `run`
+    a mock in place of a result, and the time a run ends changes on each one.
+
     Returns:
         MagicMock: The mock, which a test reads to check what `run` passed.
     """
+    mocker.patch("veridelta.cli.finished", side_effect=lambda result, _at: result)
     return mocker.patch("veridelta.cli.collect_provenance", return_value=_RUN_RECORD)
 
 
@@ -80,6 +86,7 @@ class TestCommandLineInterface:
             config="dummy.yaml",
             files=[],
             key=None,
+            schema_mode=None,
             json=False,
             quiet=False,
             baseline=None,
@@ -130,6 +137,29 @@ class TestCommandLineInterface:
         recorded_run.assert_called_once()
         assert recorded_run.call_args.args == ("dummy.yaml", "accepted.json")
         assert recorded_run.call_args.kwargs["started_at"].tzinfo is UTC
+
+    def test_it_records_what_it_compares_and_when_it_finished(
+        self, mocker: MockerFixture, default_args: argparse.Namespace, recorded_run: MagicMock
+    ) -> None:
+        """Ensure the record gets the settings and both sides, and the reports get the stamped result."""
+        diff_config = MagicMock(output_path=None)
+        mocker.patch("veridelta.cli.load_config", return_value=(diff_config, 1, 2))
+        mock_engine = mocker.patch("veridelta.cli.DiffEngine")
+        stamped = MagicMock(summary=MagicMock(is_match=True))
+        stamp = mocker.patch("veridelta.cli.finished", return_value=stamped)
+        write_html = mocker.patch("veridelta.cli.write_html")
+        default_args.html = "report.html"
+
+        run(default_args)
+
+        kwargs = recorded_run.call_args.kwargs
+        assert (kwargs["diff"], kwargs["source"], kwargs["target"]) == (diff_config, 1, 2)
+        stamp.assert_called_once()
+        result, ended = stamp.call_args.args
+        assert result is mock_engine.run_from_configs.return_value
+        assert ended.tzinfo is UTC
+        assert ended >= kwargs["started_at"]
+        assert write_html.call_args.args[0] is stamped
 
     def test_it_records_no_configuration_file_for_two_files(
         self, mocker: MockerFixture, default_args: argparse.Namespace, recorded_run: MagicMock
@@ -305,6 +335,31 @@ class TestCommandLineInterface:
             "error": {"type": type(failure).__name__, "message": str(failure)}
         }
         assert header in captured.err
+
+    def test_it_prints_no_query_of_a_link_in_an_error_it_did_not_expect(
+        self,
+        mocker: MockerFixture,
+        default_args: argparse.Namespace,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Ensure a driver's error that no connector read first still loses a signed link's query.
+
+        Such an error reaches the terminal and `--json` as the driver wrote
+        it, and an object store quotes the link with its signature.
+        """
+        failure = OSError("403 Forbidden (location: lake/orders.csv?sv=2021&sig=sig-do-not-print)")
+        mocker.patch("veridelta.cli.load_config", side_effect=failure)
+        default_args.json = True
+
+        exit_code = run(default_args)
+        captured = capsys.readouterr()
+
+        assert exit_code == 3
+        assert json.loads(captured.out) == {
+            "error": {"type": "OSError", "message": "403 Forbidden (location: lake/orders.csv)"}
+        }
+        assert "OSError: 403 Forbidden (location: lake/orders.csv)\n" in captured.err
+        assert "sig-do-not-print" not in captured.err
 
     @pytest.mark.parametrize("flag", ["html", "markdown", "otel"])
     def test_it_prints_only_the_error_when_a_file_fails_after_the_comparison(
@@ -580,6 +635,39 @@ class TestCommandLineInterface:
         assert "Unexpected System Error\nPanicException: not yet implemented" in captured.err
         assert json.loads(captured.out)["error"]["type"] == "PanicException"
 
+    def test_main_exits_3_when_a_driver_panics(
+        self, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure a panic in any extension built on PyO3 is an error, as one in Polars is.
+
+        Each such extension raises its own `PanicException`, which Polars'
+        class does not cover: one from ConnectorX ended a run with a traceback
+        and exit code 1.
+        """
+        panic = type("PanicException", (BaseException,), {"__module__": "pyo3_runtime"})
+        mocker.patch("veridelta.cli.load_config", return_value=(MagicMock(), None, None))
+        mocker.patch(
+            "veridelta.cli.DiffEngine.run_from_configs",
+            side_effect=panic("not implemented: interval"),
+        )
+        mocker.patch("veridelta.cli.sys.argv", ["veridelta", "run", "-c", "a.yaml", "--json"])
+
+        with pytest.raises(SystemExit) as stopped:
+            main()
+
+        captured = capsys.readouterr()
+        assert stopped.value.code == 3
+        assert "Unexpected System Error\nPanicException: not implemented" in captured.err
+        assert json.loads(captured.out)["error"]["type"] == "PanicException"
+
+    def test_main_lets_an_interrupt_through(self, mocker: MockerFixture) -> None:
+        """Ensure Ctrl+C is not reported as a failed command."""
+        mocker.patch("veridelta.cli.run", side_effect=KeyboardInterrupt())
+        mocker.patch("veridelta.cli.sys.argv", ["veridelta", "run", "-c", "a.yaml"])
+
+        with pytest.raises(KeyboardInterrupt):
+            main()
+
     def test_main_parses_arguments_and_delegates_to_run(self, mocker: MockerFixture) -> None:
         """Ensure the main entrypoint correctly routes the run command and exits."""
         mock_run = mocker.patch("veridelta.cli.run", return_value=0)
@@ -769,17 +857,20 @@ class TestRunOnTwoFiles:
     def test_it_escapes_a_failure_whose_message_breaks_its_line(
         self, files: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        """Ensure an error from a driver that holds a raw line break cannot start a command."""
+        """Ensure an error from a driver that holds a raw line break cannot start a command.
+
+        A colour code is left out, and any other control character is escaped.
+        """
         mocker.patch(
             "veridelta.cli.DiffEngine.run_from_configs",
-            side_effect=RuntimeError("bad row 'a\n::error::x \x1b[31m'"),
+            side_effect=RuntimeError("bad row 'a\n::error::x \x1b[31m\x07'"),
         )
 
         code = self._main(mocker, "legacy.csv", "modern.csv", "--key", "id")
         err = capsys.readouterr().err
 
         assert code == 3
-        assert "bad row 'a\n\\x3a:error::x \\x1b[31m'" in err
+        assert "bad row 'a\n\\x3a:error::x \\x07'" in err
         assert not _acted_on(err)
 
     def test_it_escapes_a_configuration_path_in_its_progress(
@@ -820,6 +911,28 @@ class TestRunOnTwoFiles:
         assert "problem with the FILE arguments and --key" in captured.err
         assert "configuration file" not in captured.err
 
+    def test_it_says_where_a_rule_goes_when_the_error_names_one(
+        self, tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure a schema error on two files says that its rules need a configuration file.
+
+        The error advises `rename_to`, `ignore`, and `normalize_column_names`,
+        and two FILE arguments can set none of them.
+        """
+        (tmp_path / "a.csv").write_text("id,Amount\n1,5\n")
+        (tmp_path / "b.csv").write_text("id,amount\n1,5\n")
+
+        code = self._main(mocker, str(tmp_path / "a.csv"), str(tmp_path / "b.csv"), "--key", "id")
+        captured = capsys.readouterr()
+
+        assert code == 3
+        assert captured.err.rstrip().endswith(
+            "This is a problem with the FILE arguments and --key, not with the data. Correct "
+            "the setting above and run again. A rule, and normalize_column_names, go in a "
+            "configuration file, which veridelta run -c reads. With two FILE arguments, "
+            "--schema-mode alone applies."
+        )
+
     @pytest.mark.parametrize(
         ("arguments", "problem"),
         [
@@ -843,6 +956,11 @@ class TestRunOnTwoFiles:
                 ["legacy.csv", "modern.csv", "--key", "id", "-c", "veridelta.yaml"],
                 "compare two FILE arguments or the configuration file -c names, not both",
             ),
+            (
+                ["--schema-mode", "intersection"],
+                "--schema-mode applies to two FILE arguments; a configuration file sets "
+                "schema_mode",
+            ),
         ],
     )
     def test_it_refuses_arguments_that_do_not_fit_together(
@@ -861,6 +979,95 @@ class TestRunOnTwoFiles:
         assert code == 2
         assert capsys.readouterr().err == f"veridelta run: error: {problem}\n"
         load.assert_not_called()
+
+    def test_headers_that_differ_only_in_case_stop_the_run(
+        self, files: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure two files that share only their key never print a match.
+
+        Before, the columns on one side only were dropped without a word, and
+        the run printed `PASSED (Perfect Match)` with every value different.
+        """
+        (files / "upper.csv").write_text("id,NAME,AMOUNT\n1,ann,5\n2,bob,6\n")
+        (files / "lower.csv").write_text("id,name,amount\n1,zed,500\n2,yan,600\n")
+
+        code = self._main(mocker, "upper.csv", "lower.csv", "--key", "id")
+        captured = capsys.readouterr()
+
+        assert code == 3
+        assert "PASSED" not in captured.out
+        assert "only the source has 'AMOUNT' and 'NAME'" in captured.err
+        assert "'AMOUNT' with 'amount', 'NAME' with 'name'" in captured.err
+        assert "normalize_column_names: true" in captured.err
+        assert "pass --schema-mode with two files" in captured.err
+
+    def test_no_schema_mode_passes_two_files_that_share_only_their_key(
+        self, files: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure `--schema-mode intersection` cannot turn a comparison of nothing into a match."""
+        (files / "upper.csv").write_text("id,NAME,AMOUNT\n1,ann,5\n2,bob,6\n")
+        (files / "lower.csv").write_text("id,name,amount\n1,zed,500\n2,yan,600\n")
+
+        code = self._main(
+            mocker, "upper.csv", "lower.csv", "--key", "id", "--schema-mode", "intersection"
+        )
+        captured = capsys.readouterr()
+
+        assert code == 3
+        assert "PASSED" not in captured.out
+        assert "No column would be compared" in captured.err
+
+    def test_a_column_one_file_lacks_stops_the_run_until_it_is_allowed(
+        self, files: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure a target that lost a column needs one option, and the summary then names it."""
+        (files / "wide.csv").write_text("id,status,tax_code\n1,open,A\n2,shipped,B\n3,open,A\n")
+
+        refused = self._main(mocker, "wide.csv", "legacy.csv", "--key", "id")
+        refusal = capsys.readouterr()
+        allowed = self._main(
+            mocker, "wide.csv", "legacy.csv", "--key", "id", "--schema-mode", "intersection"
+        )
+        out = capsys.readouterr().out
+
+        assert refused == 3
+        assert "only the source has 'tax_code'" in refusal.err
+        assert "set schema_mode to intersection or allow_removals" in refusal.err
+        assert allowed == 0
+        assert "Status:        PASSED (1 column not compared)\n" in out
+        assert "Compared:      1 (status)\n" in out
+        assert "Source Only:   1 (tax_code)\n" in out
+        assert "Perfect Match" not in out
+
+    def test_the_json_summary_names_what_was_compared_and_what_was_not(
+        self, files: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure a script reads the scope of the verdict without parsing the text report."""
+        (files / "wide.csv").write_text("id,status,tax_code\n1,open,A\n2,shipped,B\n3,open,A\n")
+
+        self._main(
+            mocker, "legacy.csv", "wide.csv", "-k", "id", "--schema-mode", "allow_additions",
+            "--json",
+        )  # fmt: skip
+        printed = json.loads(capsys.readouterr().out)
+
+        assert printed["compared_columns"] == ["status"]
+        assert printed["ignored_columns"] == []
+        assert printed["source_only_columns"] == []
+        assert printed["target_only_columns"] == ["tax_code"]
+        assert (printed["is_perfect_match"], printed["is_complete_match"]) == (True, False)
+
+    def test_it_refuses_a_schema_mode_it_does_not_know(
+        self, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure a mistyped mode exits 2 and lists the four modes."""
+        code = self._main(mocker, "a.csv", "b.csv", "--key", "id", "--schema-mode", "loose")
+
+        err = capsys.readouterr().err
+
+        assert code == 2
+        assert "--schema-mode: invalid choice: 'loose'" in err
+        assert all(mode in err for mode in get_args(SchemaMode))
 
     def test_it_still_reads_the_default_configuration_file(
         self, files: Path, mocker: MockerFixture
@@ -1978,7 +2185,7 @@ class TestVerboseLogging:
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """Ensure a log line naming something from a source prints nothing a runner acts on."""
-        with _verbose_logging(True):
+        with _logging(verbose=True, warnings=False):
             logging.getLogger("veridelta.test").info("Read %s", "t ##[error]x\n::warning::y")
 
         err = capsys.readouterr().err
@@ -2011,6 +2218,109 @@ class TestVerboseLogging:
         printed = captured.out + captured.err
         assert _DATABASE_PASSWORD not in printed
         assert encoded not in printed
+
+
+_SKIPPED_CONFIG = """\
+source:
+  path: source.csv
+target:
+  path: target.csv
+primary_keys: [id]
+rules:
+  - column_names: [status]
+    absolute_tolerance: 0.1
+  - column_names: [status]
+    case_insensitive: true
+"""
+"""Two rules for one column of text, the first with a tolerance, which text skips."""
+
+_SHADOWED_WARNING = (
+    "WARNING veridelta.engine: rules[1] names 'status', which rules[0] governs, so its "
+    "settings do nothing for that column."
+)
+_SKIPPED_WARNING = (
+    "WARNING veridelta.engine: rules[0] sets absolute_tolerance on 'status', which holds "
+    "String in the source and String in the target, so the setting does nothing there."
+)
+
+
+class TestSkippedRuleWarnings:
+    """Validate that a run prints a rule or a setting it skips, with no flag to ask for it.
+
+    A rule that does nothing leaves the drift it was written for in the
+    report, and a user who is told nothing reads that as a wrong rule.
+    """
+
+    @pytest.fixture(autouse=True)
+    def files(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Write the configuration and two files that differ only in case."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "veridelta.yaml").write_text(_SKIPPED_CONFIG)
+        pl.DataFrame({"id": [1, 2, 3], "status": ["open", "shut", "held"]}).write_csv(
+            tmp_path / "source.csv"
+        )
+        pl.DataFrame({"id": [1, 2, 3], "status": ["OPEN", "SHUT", "HELD"]}).write_csv(
+            tmp_path / "target.csv"
+        )
+
+    @staticmethod
+    def _main(mocker: MockerFixture, *arguments: str) -> object:
+        """Run `veridelta` with the arguments given, and return its exit code."""
+        mocker.patch("veridelta.cli.sys.argv", ["veridelta", *arguments])
+        with pytest.raises(SystemExit) as stopped:
+            main()
+        return stopped.value.code
+
+    @pytest.mark.parametrize(
+        "flags", [(), ("--quiet",), ("--json",)], ids=["plain", "quiet", "json"]
+    )
+    def test_a_run_prints_both_warnings_on_stderr(
+        self, mocker: MockerFixture, capsys: pytest.CaptureFixture[str], flags: tuple[str, ...]
+    ) -> None:
+        """Ensure a plain run names the rule and the setting it skips, and stdout stays the result."""
+        logger = logging.getLogger("veridelta.engine")
+        before = (list(logger.handlers), logger.level)
+
+        code = self._main(mocker, "run", *flags)
+        captured = capsys.readouterr()
+
+        assert code == 1
+        assert _SHADOWED_WARNING in captured.err
+        assert _SKIPPED_WARNING in captured.err
+        assert "veridelta.engine" not in captured.out
+        assert (list(logger.handlers), logger.level) == before
+
+    def test_a_run_prints_no_other_record(
+        self, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure the records of a read stay behind `--verbose`."""
+        self._main(mocker, "run")
+
+        err = capsys.readouterr().err
+        assert "INFO" not in err
+        assert err.count("WARNING") == 2
+
+    def test_verbose_prints_each_warning_once_too(
+        self, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure `--verbose` adds the other records and no second copy of a warning."""
+        self._main(mocker, "run", "--verbose")
+
+        err = capsys.readouterr().err
+        assert "INFO veridelta." in err
+        assert err.count(_SHADOWED_WARNING) == 1
+        assert err.count(_SKIPPED_WARNING) == 1
+
+    def test_suggest_prints_none_unasked(
+        self, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Ensure `suggest` stays quiet: each rule it tries draws a warning the file never earned."""
+        code = self._main(mocker, "suggest")
+        err = capsys.readouterr().err
+
+        assert code == 0
+        assert "status: case_insensitive true explains 3 of 3 differing rows" in err
+        assert "WARNING" not in err
 
 
 _DRIFT_CONFIG = """\

@@ -16,7 +16,7 @@ from typing import Any, Final, NamedTuple
 
 import polars as pl
 
-from veridelta._resolution import cast_expr
+from veridelta._resolution import ColumnScope, cast_expr
 from veridelta.exceptions import ConfigError
 from veridelta.models import (
     AcceptedChange,
@@ -160,8 +160,15 @@ def build_summary(
     column_mismatches: dict[str, int],
     artifacts_written: bool,
     accepted_count: int = 0,
+    *,
+    compared_columns: Sequence[str],
+    scope: ColumnScope,
 ) -> DiffSummary:
-    """Count a comparison's discrepancies and apply the threshold, for either engine."""
+    """Count a comparison's discrepancies and apply the threshold, for either engine.
+
+    `compared_columns` and `scope` state what the verdict covers: the columns
+    compared, and the ones left out as ignored or on one side only.
+    """
     changed_count = changed.height
     added_count = added.height
     removed_count = removed.height
@@ -176,6 +183,10 @@ def build_summary(
         is_match=mismatch_ratio_of(total_mismatches, source_total) <= diff.threshold,
         threshold=diff.threshold,
         accepted_count=accepted_count,
+        compared_columns=list(compared_columns),
+        ignored_columns=scope.ignored,
+        source_only_columns=scope.source_only,
+        target_only_columns=scope.target_only,
         report_limit=diff.report_top_columns_limit,
         artifacts_written=artifacts_written,
     )

@@ -30,7 +30,15 @@ from typing import Any, Final, NamedTuple
 import polars as pl
 
 from veridelta.exceptions import ConfigError
-from veridelta.models import ColumnRules, DiffResult, DiffSummary, HashedFile, RunProvenance
+from veridelta.models import (
+    ColumnRules,
+    ComparedSide,
+    DiffResult,
+    DiffSummary,
+    HashedFile,
+    RunProvenance,
+    verdict_words,
+)
 from veridelta.outputs import output_schema_url
 
 _NUMBERS: Final = (int, float, Decimal)
@@ -169,6 +177,9 @@ tr.quiet td {{ color: var(--muted); }}
 .record dt {{ color: var(--muted); }}
 .record dd {{ margin: 0; min-width: 0; overflow-wrap: anywhere; }}
 .record .absent {{ color: var(--muted); }}
+.scope {{ margin: 0; font-size: .9rem; }}
+.scope dt {{ color: var(--muted); margin-top: .5rem; }}
+.scope dd {{ margin: 0; overflow-wrap: anywhere; }}
 .note {{
   border-left: 3px solid var(--line); padding: .5rem .9rem; margin: 1rem 0;
   color: var(--muted); font-size: .9rem;
@@ -892,14 +903,50 @@ def _hashed_file_html(file: HashedFile | None) -> str:
     return f"<code>{_escape(file.path)}</code> &middot; SHA-256 <code>{file.sha256}</code>"
 
 
+def _side_html(side: ComparedSide | None) -> str:
+    """Render one side the run compared as its name and its type, or as absent."""
+    if side is None:
+        return _ABSENT
+    name = "not named" if side.name is None else f"<code>{_escape(side.name)}</code>"
+    return f"{name} &middot; type <code>{side.type}</code>"
+
+
+def _engine_text(provenance: RunProvenance) -> str | None:
+    """Name the engine that ran, with a pushdown run's SQL dialect, or None when not recorded."""
+    if provenance.engine is None or provenance.dialect is None:
+        return provenance.engine
+    return f"{provenance.engine}, in {provenance.dialect} SQL"
+
+
+def _environment_parts(provenance: RunProvenance) -> list[tuple[str, str]]:
+    """List the Python, the Polars, and the platform the record names, each with its label."""
+    named = [
+        ("Python ", provenance.python_version),
+        ("Polars ", provenance.polars_version),
+        ("", provenance.platform),
+    ]
+    return [(label, value) for label, value in named if value is not None]
+
+
 def _run_record_html(provenance: RunProvenance | None) -> str:
     """Render what the run read and where it ran, or nothing for a result without a record.
 
     Each value is escaped, and the CI run's URL is one the model holds to https
-    with no quote, so it can sit in an `href`.
+    with no quote, so it can sit in an `href`. The model holds a side's type
+    and the dialect to lowercase words.
     """
     if provenance is None:
         return ""
+    keys = _ABSENT
+    if provenance.primary_keys is not None:
+        keys = ", ".join(f"<code>{_escape(key)}</code>" for key in provenance.primary_keys)
+    environment = ", ".join(
+        f"{label}{_escape(value)}" for label, value in _environment_parts(provenance)
+    )
+    finished = ""
+    if provenance.finished_at is not None:
+        ended = provenance.finished_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        finished = f", finished {ended}"
     commit = _ABSENT
     if provenance.commit_sha is not None:
         tree_state = _TREE_STATES[provenance.working_tree_clean]
@@ -909,12 +956,18 @@ def _run_record_html(provenance: RunProvenance | None) -> str:
         url = _escape(provenance.ci_run_url)
         ci_run = f'<a href="{url}">{url}</a>'
     started = provenance.started_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    version = _escape(provenance.veridelta_version)
     fields = [
+        ("Source", _side_html(provenance.source)),
+        ("Target", _side_html(provenance.target)),
+        ("Primary keys", keys),
+        ("Engine", _engine_text(provenance) or _ABSENT),
         ("Configuration", _hashed_file_html(provenance.config_file)),
         ("Baseline", _hashed_file_html(provenance.baseline_file)),
         ("Commit", commit),
         ("CI run", ci_run),
-        ("Run by", f"Veridelta {_escape(provenance.veridelta_version)}, started {started}"),
+        ("Run by", f"Veridelta {version}, started {started}{finished}"),
+        ("Environment", environment or _ABSENT),
     ]
     rows = "".join(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields)
     return (
@@ -977,24 +1030,44 @@ def _percent(ratio: float, places: int) -> str:
 def _headline(summary: DiffSummary, *, columns: bool = True) -> str:
     """Say in a sentence how much differs, against what, so the verdict needs no table to read it.
 
-    The Markdown summary leaves the count of drifting columns out when
-    `report_top_columns_limit` is 0, as it leaves out the drift table.
+    The sentence claims no more than the run checked: `Every row matches.`
+    stands only for a complete match, and any other run says what a baseline
+    accepted and how many columns it left out. The Markdown summary leaves the
+    count of drifting columns out when `report_top_columns_limit` is 0, as it
+    leaves out the drift table.
     """
-    if summary.is_perfect_match:
+    left_out = ""
+    if summary.columns_not_compared:
+        counted = _counted(summary.columns_not_compared, "column was", "columns were")
+        left_out = f" {counted} not compared."
+    if summary.is_complete_match:
         return "Every row matches."
+    if summary.is_perfect_match and summary.accepted_count:
+        accepted = _counted(summary.accepted_count, "row", "rows")
+        return f"No row differs outside the {accepted} of drift the baseline accepts.{left_out}"
+    if summary.is_perfect_match:
+        return f"Every compared value matches.{left_out}"
     rows = _counted(summary.total_mismatches, "row differs", "rows differ")
     side = "within" if summary.is_match else "above"
-    sentence = (
-        f"{rows}, {_percent(summary.mismatch_ratio, 2)} of the {summary.total_rows_source:,} "
-        f"source rows, {side} the threshold of {_percent(summary.threshold, 4)}."
-    )
+    if summary.mismatch_ratio > 1:
+        # Rows only in the target count too, so the share of the source rows would pass 100%.
+        share = (
+            f"more than the {_counted(summary.total_rows_source, 'source row', 'source rows')}, "
+            "since rows only in the target count too"
+        )
+    else:
+        share = (
+            f"{_percent(summary.mismatch_ratio, 2)} of the {summary.total_rows_source:,} "
+            "source rows"
+        )
+    sentence = f"{rows}, {share}, {side} the threshold of {_percent(summary.threshold, 4)}."
     if columns and summary.column_mismatches:
         drifting = len(summary.column_mismatches)
         sentence += f" {_counted(drifting, 'column drifts', 'columns drift')}."
     if summary.accepted_count:
         more = _counted(summary.accepted_count, "more row was", "more rows were")
         sentence += f" {more} accepted by the baseline."
-    return sentence
+    return sentence + left_out
 
 
 def _meter(summary: DiffSummary) -> str:
@@ -1262,17 +1335,21 @@ def _columns_section(result: DiffResult, listed: Sequence[_MismatchedValue] | No
         *sorted(set(table.ruled) - set(table.mismatches)),
     ]
     compared = len(result.rules_applied) or len(result.compared_columns)
+    scope = _scope_html(result)
     hint = ""
     if compared:
+        left_out = result.summary.columns_not_compared
         hint = (
             f"<p class='hint'>{_counted(compared, 'column compared', 'columns compared')}, "
-            f"{_counted(len(table.mismatches), 'drifts', 'drift')}.</p>"
+            f"{_counted(len(table.mismatches), 'drifts', 'drift')}"
+            + (f", {left_out:,} not compared" if left_out else "")
+            + ".</p>"
         )
     if not columns:
         words = "No column-level drift"
         if table.rules:
             words += ", and every compared column is compared exactly"
-        return f"{heading}\n{hint}<p class='empty'>{words}.</p>"
+        return f"{heading}\n{hint}<p class='empty'>{words}.</p>\n{scope}"
     header = "".join(f"<th scope='col'>{name}</th>" for name in table.headers())
     rows = "".join(table.row(column) for column in columns)
     region = _scroll_region(
@@ -1290,7 +1367,34 @@ def _columns_section(result: DiffResult, listed: Sequence[_MismatchedValue] | No
             )
             + "</p>"
         )
-    return f"{heading}\n{hint}{region}{rest}"
+    return f"{heading}\n{hint}{region}{rest}\n{scope}"
+
+
+def _names_html(names: Sequence[str], none: str = "none") -> str:
+    """Write column names as code, or a word when there are none."""
+    return ", ".join(f"<code>{_escape(name)}</code>" for name in names) or none
+
+
+def _scope_html(result: DiffResult) -> str:
+    """List what the verdict covers: the columns compared, and each one left out with the reason.
+
+    Every group shows, with `none` for an empty one, so a reader sees that
+    nothing was left out rather than inferring it from a missing line.
+    """
+    summary = result.summary
+    groups = [
+        ("Compared", _names_html(result.compared_columns, "no column besides the primary keys")),
+        ("Not compared: ignored by a rule", _names_html(summary.ignored_columns)),
+        ("Not compared: only in the source", _names_html(summary.source_only_columns)),
+        ("Not compared: only in the target", _names_html(summary.target_only_columns)),
+    ]
+    items = "".join(f"<dt>{name}</dt><dd>{names}</dd>" for name, names in groups)
+    return (
+        "<h3 id='scope'>What the verdict covers</h3>\n"
+        "<p class='hint'>The primary keys pair the rows. Every other column is compared, "
+        "or listed here with the reason it was not.</p>\n"
+        f"<dl class='scope'>{items}</dl>"
+    )
 
 
 def _kind_section(title: str, count: int, content: str) -> str:
@@ -1478,10 +1582,8 @@ def render_markdown(result: DiffResult, *, max_rows: int = 0) -> str:
     if max_rows < 0:
         raise ConfigError(f"max_rows must be zero or more, got {max_rows}.")
     summary = result.summary
-    verdict = "PASSED" if summary.is_match else "FAILED"
-    perfect = " (Perfect Match)" if summary.is_perfect_match else ""
     lines = [
-        f"### Veridelta: {verdict}{perfect}",
+        f"### Veridelta: {verdict_words(summary)}",
         "",
         _headline(summary, columns=summary.report_limit > 0),
         "",
@@ -1504,6 +1606,7 @@ def render_markdown(result: DiffResult, *, max_rows: int = 0) -> str:
             "> Pushdown compared these tables inside the database that stores them, so its "
             "artifacts list primary keys only.",
         ]
+    lines += ["", "#### Columns", "", *_scope_lines(result)]
     if summary.report_limit > 0:
         lines += ["", "#### Column-level drift", ""]
         lines += _drift_lines(summary)
@@ -1516,7 +1619,10 @@ def render_markdown(result: DiffResult, *, max_rows: int = 0) -> str:
 
 
 def _run_record_lines(provenance: RunProvenance | None) -> list[str]:
-    """Name the run record's hashes, commit, and CI run in one line, or nothing when it has none."""
+    """Name the run record's hashes, commit, and CI run in one line, or nothing when it has none.
+
+    A second line names what was compared, when the record holds it.
+    """
     if provenance is None:
         return []
     parts: list[str] = []
@@ -1530,7 +1636,33 @@ def _run_record_lines(provenance: RunProvenance | None) -> list[str]:
         parts.append(f"commit `{provenance.commit_sha}`")
     if provenance.ci_run_url is not None:
         parts.append(f"[CI run]({provenance.ci_run_url})")
-    return ["", f"Run record: {', '.join(parts)}."] if parts else []
+    lines = ["", f"Run record: {', '.join(parts)}."] if parts else []
+    compared = _compared_parts(provenance)
+    return [*lines, "", f"Compared: {'; '.join(compared)}."] if compared else lines
+
+
+def _compared_parts(provenance: RunProvenance) -> list[str]:
+    """Name the sides, the keys, the engine, and the versions the run record holds.
+
+    A name, a key, and a version are written as code, so none can open a link
+    or a comment. The model holds a side's type and the dialect to lowercase
+    words.
+    """
+    parts: list[str] = []
+    for role, side in (("source", provenance.source), ("target", provenance.target)):
+        if side is not None:
+            name = "not named" if side.name is None else _markdown_code(side.name)
+            parts.append(f"{role} {name} ({side.type})")
+    if provenance.primary_keys is not None:
+        keys = ", ".join(_markdown_code(key) for key in provenance.primary_keys)
+        parts.append(f"primary keys {keys}")
+    engine = _engine_text(provenance)
+    if engine is not None:
+        parts.append(f"engine {engine}")
+    environment = _environment_parts(provenance)
+    if environment:
+        parts.append(", ".join(f"{label}{_markdown_code(value)}" for label, value in environment))
+    return parts
 
 
 def _top_columns(summary: DiffSummary) -> list[tuple[str, int]]:
@@ -1556,20 +1688,71 @@ def _drift_lines(summary: DiffSummary) -> list[str]:
     return lines
 
 
+_SCOPE_FIELDS: Final = (
+    "compared_columns",
+    "ignored_columns",
+    "source_only_columns",
+    "target_only_columns",
+)
+"""The summary's lists of column names, which state what the verdict covers."""
+
+_SCOPE_NAMES: Final[int] = 20
+"""Column names the Markdown summary writes in each list before it counts the rest."""
+
+_SCOPE_BUDGET: Final[int] = 20_000
+"""UTF-8 bytes the column lists may take in the JSON comment before it leaves them out."""
+
+
+def _scope_line(label: str, names: Sequence[str], *, named: bool) -> str:
+    """Write one list of columns as a Markdown item: its count, then its first names as code."""
+    if not names:
+        return f"- {label}: none"
+    counted = _counted(len(names), "column", "columns")
+    if not named:
+        return f"- {label}: {counted}"
+    shown = ", ".join(_markdown_code(name) for name in names[:_SCOPE_NAMES])
+    if len(names) > _SCOPE_NAMES:
+        shown += f", and {len(names) - _SCOPE_NAMES:,} more"
+    return f"- {label}: {counted}: {shown}"
+
+
+def _scope_lines(result: DiffResult) -> list[str]:
+    """List what the verdict covers: the columns compared, and each one left out with the reason.
+
+    Names are left out when `report_top_columns_limit` is 0, as the drift
+    table is, and the counts stay.
+    """
+    summary = result.summary
+    named = summary.report_limit > 0
+    return [
+        _scope_line("Compared", result.compared_columns, named=named),
+        _scope_line("Not compared, ignored by a rule", summary.ignored_columns, named=named),
+        _scope_line("Not compared, only in the source", summary.source_only_columns, named=named),
+        _scope_line("Not compared, only in the target", summary.target_only_columns, named=named),
+    ]
+
+
 def _summary_comment(summary: DiffSummary) -> list[str]:
     """Hold the summary as JSON in an HTML comment, under the URL of the schema it follows.
 
-    The JSON is what `veridelta run --json` prints, except that
-    `column_mismatches` holds only the columns the drift table lists, and is
-    left out when the table is, so the comment names no column the page hides.
-    `<`, `>`, and `&` are written as JSON escapes, so a column name cannot close
-    the comment or open another.
+    The JSON is what `veridelta run --json` prints, with three exceptions.
+    `column_mismatches` holds only the columns the drift table lists. It and
+    the lists of column names are left out when the table is, so the comment
+    names no column the page hides. The lists are also left out when they
+    would take more than `_SCOPE_BUDGET` bytes, so a wide table cannot push a
+    pull request comment past the size GitHub takes. `<`, `>`, and `&` are
+    written as JSON escapes, so a column name cannot close the comment or open
+    another.
     """
     payload = summary.model_dump(mode="json")
     if summary.report_limit > 0:
         payload["column_mismatches"] = dict(_top_columns(summary))
     else:
         del payload["column_mismatches"]
+    lists = json.dumps({name: payload[name] for name in _SCOPE_FIELDS}, ensure_ascii=False)
+    if summary.report_limit == 0 or len(lists.encode()) > _SCOPE_BUDGET:
+        for name in _SCOPE_FIELDS:
+            del payload[name]
     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return [f"{_SUMMARY_COMMENT} {output_schema_url('run')}", text.translate(_JSON_IN_HTML), "-->"]
 

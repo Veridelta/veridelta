@@ -20,6 +20,7 @@ import pytest
 from pytest_mock import MockerFixture
 
 from veridelta.connectors import duckdb as duckdb_connector
+from veridelta.connectors.base import PushdownQueryType
 from veridelta.connectors.duckdb import DuckDBConnector, DuckDBPushdownSession, sandboxed
 from veridelta.connectors.sql import (
     SQLDialect,
@@ -1506,12 +1507,70 @@ class TestDuckDBPushdownSession:
         assert str(connecting.value) == (
             "DuckDB connection to 'md:sales' failed: refused token ***"
         )
-        assert str(running.value) == (
-            "DuckDB mismatch statement on 'md:sales' failed: expired token ***"
-        )
+        assert str(running.value).startswith("DuckDB mismatch statement on 'md:sales' failed. ")
         for error in (connecting.value, running.value):
             assert error.__cause__ is None
             assert _SECRET not in "".join(traceback.format_exception(error))
+
+    def test_a_failed_statement_that_reads_rows_leaves_out_what_duckdb_said(
+        self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Ensure a cell DuckDB quotes, and the SQL it shows, reach no error and no shared log.
+
+        DuckDB names the value a cast cannot convert and the line of the
+        statement it stood on. The error printed both on stderr and in the
+        `--json` error, where a local run names a column and a count.
+        """
+        driver = _driver(mocker)
+        said = (
+            f"Conversion Error: Could not convert string 'cell-078-05-1120' to INT64 {_SECRET}"
+            "\n\nLINE 1: WITH _src_normalized AS (SELECT"
+        )
+        config = DuckDBConfig(
+            database="md:sales", table="src", motherduck_token=_SECRET, pushdown=True
+        )
+        session = DuckDBPushdownSession(config)
+        session.connect()
+        driver.connect.return_value.sql.side_effect = RuntimeError(said)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="veridelta.connectors"),
+            pytest.raises(ConnectorError) as running,
+        ):
+            session.execute_pushdown("SELECT 1", query_type="mismatch")
+
+        assert str(running.value) == (
+            "DuckDB mismatch statement on 'md:sales' failed. The database's own message can "
+            "quote a value from the data or part of the statement, so this error leaves it "
+            "out. The 'veridelta.connectors' logger records it at DEBUG."
+        )
+        assert running.value.quotes_data is False
+        shared = [r.getMessage() for r in caplog.records if r.levelno > logging.DEBUG]
+        assert not any("cell-078-05-1120" in line or "WITH" in line for line in shared)
+        debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+        assert any("Could not convert string 'cell-078-05-1120' to INT64 ***" in m for m in debug)
+        assert _SECRET not in caplog.text
+
+    @pytest.mark.parametrize("query_type", ["schema", "settings"])
+    def test_a_failed_statement_that_reads_no_row_says_what_duckdb_said(
+        self, mocker: MockerFixture, query_type: PushdownQueryType
+    ) -> None:
+        """Ensure a missing table still reads as one, without the statement DuckDB shows."""
+        driver = _driver(mocker)
+        session = DuckDBPushdownSession(_PUSHDOWN)
+        session.connect()
+        driver.connect.return_value.sql.side_effect = RuntimeError(
+            "Catalog Error: Table with name src does not exist!\n\nLINE 1: SELECT * FROM src"
+        )
+
+        with pytest.raises(ConnectorError) as running:
+            session.execute_pushdown("SELECT 1", query_type=query_type)
+
+        assert str(running.value) == (
+            f"DuckDB {query_type} statement on 'warehouse.duckdb' failed: "
+            "Catalog Error: Table with name src does not exist!"
+        )
+        assert running.value.quotes_data is True
 
     def test_it_logs_statements_by_kind_without_their_sql(
         self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture

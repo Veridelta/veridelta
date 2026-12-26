@@ -402,4 +402,12 @@ def assert_parity(config: DiffConfig, source: pl.DataFrame, target: pl.DataFrame
     # A column silently dropped from one pipeline would otherwise still agree on
     # every count above, as long as that column happened to match everywhere.
     assert set(pushdown.compared_columns) == set(local.compared_columns), context
+    # Both summaries state the same scope: what was compared, and what was left out and why.
+    for scope in (
+        "compared_columns",
+        "ignored_columns",
+        "source_only_columns",
+        "target_only_columns",
+    ):
+        assert getattr(pushdown.summary, scope) == getattr(local.summary, scope), context
     return local.summary

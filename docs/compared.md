@@ -16,7 +16,7 @@ This page sets Veridelta beside four tools that also check data: datacompy, rela
 
 None of the four tools' documentation, read on 2026-10-28, describes these:
 
-- **A run record.** `veridelta run` records the SHA-256 of the configuration and the baseline, the commit, and the CI run, so an approval traces to the files it judged. See [Tracing a verdict](traceability.md).
+- **A run record.** `veridelta run` records the SHA-256 of the configuration and the baseline, the commit, and the CI run, so an approval traces to the files it judged. It also names each side, the primary keys, the engine, and the Python and Polars releases that ran. See [Tracing a verdict](traceability.md).
 - **What the rules forgave.** With [`count_forgiven_values`](configuration.md#counting-forgiven-values), a run counts, per column, the values its rules made match although the originals differ.
 - **Rules beyond tolerance.** Value maps, null sentinels, date formats, and fuzzy text matching apply per column; see [Rules](rules.md).
 - **A baseline of named drift.** A [baseline](cli.md#accepting-drift) accepts drift row by row and column by column, where a threshold accepts a count.

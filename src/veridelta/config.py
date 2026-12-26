@@ -12,13 +12,14 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any, cast
+from typing import IO, Any, Final, cast
 
 import yaml
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
+from veridelta._reading import LoaderFactory
 from veridelta.exceptions import ConfigError, ConfigLocation
-from veridelta.models import DiffConfig, SourceConfig, SourceRef
+from veridelta.models import DiffConfig, SchemaMode, SourceConfig, SourceRef
 
 __all__ = [
     "SCHEMA_URL",
@@ -333,8 +334,12 @@ def _check_aliases(root: yaml.Node) -> None:
     size(root)
 
 
+_MERGE_TAG: Final = "tag:yaml.org,2002:merge"
+"""The tag of a `<<` key, which brings in another mapping's keys and is no key itself."""
+
+
 class _AliasCheckingLoader(yaml.SafeLoader):
-    """The loader of `yaml.safe_load`, refusing alias loops and aliases that repeat too much."""
+    """The loader of `yaml.safe_load`, refusing alias loops, heavy aliases, and repeated keys."""
 
     def __init__(self, stream: IO[str]) -> None:
         super().__init__(stream)
@@ -363,6 +368,49 @@ class _AliasCheckingLoader(yaml.SafeLoader):
             return cast("yaml.Node", super().compose_node(parent, index))
         finally:
             self._open_anchors.discard(anchor)
+
+    def compose_mapping_node(self, anchor: Any) -> yaml.MappingNode:
+        """Compose the next mapping, refusing a key that it holds twice.
+
+        YAML's own rule is that a mapping's keys are unique, and PyYAML keeps
+        the last of two instead, with no word about the first. A rule or a
+        tolerance written under a key the file already holds would replace
+        the first one, or be replaced by it, and the run would pass on
+        settings nobody chose. A key that a `<<` merge brings in is not
+        written in the mapping, so one written beside it still overrides it.
+        The `<<` key itself is held to the rule: of two merges, PyYAML lets
+        the second override the first, and one merge takes a list of mappings.
+        """
+        # The stub types the anchor, which is the anchor's name or None, as a dict.
+        node = super().compose_mapping_node(anchor)
+        first: dict[object, int] = {}
+        for key, _ in node.value:
+            if not isinstance(key, yaml.ScalarNode):
+                continue
+            # Two spellings of one value, such as 1 and 0x1, are one key to the constructor,
+            # which builds no value for a merge key.
+            written: object = (
+                _MERGE_TAG if key.tag == _MERGE_TAG else self.construct_object(key)  # pyright: ignore[reportUnknownMemberType] - the stub leaves the node untyped
+            )
+            line = key.start_mark.line + 1
+            if written in first:
+                remedy = (
+                    "Write one merge key that lists both, as <<: [*first, *second]."
+                    if written is _MERGE_TAG
+                    else "Merge the two into one, so that neither loses what it holds, or "
+                    "rename one of them."
+                )
+                raise ConfigError(
+                    f"The key '{key.value}' is written twice in one mapping, at line "
+                    f"{first[written]} and at line {line}. YAML would keep the second and "
+                    f"drop the first with no warning. {remedy}",
+                    locations=(
+                        ConfigLocation(line=first[written]),
+                        ConfigLocation(line=line, column=key.start_mark.column + 1),
+                    ),
+                )
+            first[written] = line
+        return node
 
     def compose_document(self) -> yaml.Node:
         """Compose the next document and refuse it if its aliases repeat too much."""
@@ -410,9 +458,12 @@ def _parse_source_ref(
             unset.extend(name for name in guessed if name not in unset)
     payload.setdefault("type", "file")
     try:
-        return _SOURCE_REF_ADAPTER.validate_python(payload)
+        parsed = _SOURCE_REF_ADAPTER.validate_python(payload)
     except ValidationError as e:
         raise _validation_failure(e, guessed or (), block=label, tag=payload["type"]) from None
+    if isinstance(parsed, SourceConfig):
+        LoaderFactory.check_options(parsed, block=label)
+    return parsed
 
 
 def load_config(
@@ -509,7 +560,11 @@ def load_config_with_hook(
 
 
 def files_config(
-    source: str | Path, target: str | Path, primary_keys: Sequence[str]
+    source: str | Path,
+    target: str | Path,
+    primary_keys: Sequence[str],
+    *,
+    schema_mode: SchemaMode | None = None,
 ) -> tuple[DiffConfig, SourceConfig, SourceConfig]:
     """Build the configuration that compares two files on their primary keys.
 
@@ -522,6 +577,8 @@ def files_config(
         source (str | Path): The source file.
         target (str | Path): The target file.
         primary_keys (Sequence[str]): The columns that identify a row on both sides.
+        schema_mode (SchemaMode | None): Which columns the two files must share,
+            as `schema_mode` sets it in a file. None keeps the default, `exact`.
 
     Returns:
         tuple[DiffConfig, SourceConfig, SourceConfig]: The comparison settings, then
@@ -537,7 +594,10 @@ def files_config(
     """
     sides = [SourceConfig.model_validate({"path": str(path)}) for path in (source, target)]
     try:
-        diff = DiffConfig.model_validate({"primary_keys": list(primary_keys)})
+        settings: dict[str, object] = {"primary_keys": list(primary_keys)}
+        if schema_mode is not None:
+            settings["schema_mode"] = schema_mode
+        diff = DiffConfig.model_validate(settings)
     except ValidationError as e:
         raise _validation_failure(e) from None
     return diff, sides[0], sides[1]

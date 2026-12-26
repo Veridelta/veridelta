@@ -52,6 +52,7 @@ from packaging.version import Version
 from polars.exceptions import PanicException
 from pyarrow import fs as arrow_fs
 from pyarrow.fs import LocalFileSystem, SubTreeFileSystem
+from pydantic import ValidationError
 from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.manifest import ManifestFile, write_manifest_list
@@ -770,6 +771,61 @@ class TestRunConfiguration:
             1,
         )
 
+    def test_it_names_what_the_verdict_covers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ensure an agent reads which columns were compared and which were left out, and why."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "a.csv").write_text("id,amount,updated_at,tax_code\n1,5,x,A\n2,6,y,B\n")
+        (tmp_path / "b.csv").write_text("id,amount,updated_at,loaded_by\n1,5,p,etl\n2,6,q,etl\n")
+        _write(
+            tmp_path,
+            "source: {path: a.csv}\ntarget: {path: b.csv}\nprimary_keys: [id]\n"
+            "schema_mode: intersection\n"
+            "rules:\n  - column_names: [updated_at]\n    ignore: true\n",
+        )
+
+        report = run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+
+        assert report["verdict"] == "match"
+        assert report["compared_columns"] == ["amount"]
+        assert report["ignored_columns"] == ["updated_at"]
+        assert report["source_only_columns"] == ["tax_code"]
+        assert report["target_only_columns"] == ["loaded_by"]
+        assert (report["is_perfect_match"], report["is_complete_match"]) == (True, False)
+
+    def test_a_column_one_side_lacks_stops_the_run_and_names_the_column(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ensure the default schema mode reaches an agent as an error it can act on."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "a.csv").write_text("id,amount,tax_code\n1,5,A\n")
+        (tmp_path / "b.csv").write_text("id,amount\n1,5\n")
+        _write(tmp_path, _VALID)
+
+        with pytest.raises(ConfigError, match="only the source has 'tax_code'"):
+            run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+
+    @pytest.mark.parametrize("mode", ["exact", "intersection"])
+    def test_it_names_no_left_out_column_that_could_be_a_value(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+    ) -> None:
+        """Ensure a row read as a header reaches neither the scope nor the schema refusal.
+
+        The file's names are held to the server's own test before a run reads
+        them, so a one-sided name that could be a value never leaves.
+        """
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "a.csv").write_text("id,amount,078-05-1120\n1,5,x\n")
+        (tmp_path / "b.csv").write_text("id,amount\n1,5\n")
+        _write(tmp_path, _VALID + f"schema_mode: {mode}\n")
+
+        with pytest.raises(ConfigError) as info:
+            run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+
+        assert "may hold a row of its data where its column names should be" in str(info.value)
+        assert "078-05-1120" not in str(info.value)
+
     def test_it_writes_the_rows_that_differ_under_a_root(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1173,6 +1229,215 @@ class TestRunConfiguration:
 
         with pytest.raises(ConfigError, match="Configuration must contain both"):
             run_configuration(Settings((tmp_path,)), "veridelta.yaml")
+
+
+_CATEGORIES = ["hiv positive", "diabetes", 'it\'s "none" ])']
+"""An Enum column's categories: a value of the data, and one that holds each mark a list is
+written with."""
+
+
+def _enum_project(root: Path, suffix: str, rules: str = "") -> Path:
+    """Write one file with an Enum column, in the format `suffix` names, and a file on it."""
+    frame = pl.DataFrame(
+        {"id": [1, 2], "diagnosis": _CATEGORIES[:2], "codes": [["diabetes"], []]},
+        schema={
+            "id": pl.Int64,
+            "diagnosis": pl.Enum(_CATEGORIES),
+            "codes": pl.List(pl.Enum(_CATEGORIES)),
+        },
+    )
+    if suffix == "parquet":
+        frame.write_parquet(root / "patients.parquet")
+    else:
+        frame.write_ipc(root / "patients.arrow")
+    return _write(
+        root,
+        f"source:\n  path: patients.{suffix}\ntarget:\n  path: patients.{suffix}\n"
+        f"primary_keys: [id]\n{rules}",
+    )
+
+
+_ON_AN_ENUM = [
+    pytest.param("rules:\n  - column_names: [diagnosis]\n    timezone: UTC\n", id="timezone"),
+    pytest.param("rules:\n  - column_names: [diagnosis]\n    null_values: [5]\n", id="null_values"),
+]
+"""Rules a check refuses on an Enum column, with a message that names the column's type."""
+
+
+@pytest.mark.parametrize("suffix", ["parquet", "arrow"])
+class TestEnumCategories:
+    """Validate that a server gives an Enum column's categories only with `--allow-row-values`.
+
+    Polars names an Enum type with its categories, which are the values the
+    column can hold, and a type's name reaches a schema and a refused rule's
+    message.
+    """
+
+    def test_a_schema_names_an_enum_without_its_categories(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+    ) -> None:
+        """Ensure `describe_schema` names the type alone, also inside a list."""
+        monkeypatch.chdir(tmp_path)
+        _enum_project(tmp_path, suffix)
+
+        described = _call(
+            Settings((tmp_path,)), {"path": "veridelta.yaml", "side": "source"}, "describe_schema"
+        )
+
+        assert described.structured_content == {
+            "side": "source",
+            "columns": {"id": "Int64", "diagnosis": "Enum", "codes": "List(Enum)"},
+        }
+        assert all(category not in _text(described) for category in _CATEGORIES)
+
+    @pytest.mark.parametrize("rules", _ON_AN_ENUM)
+    def test_a_refused_rule_names_an_enum_without_its_categories(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str, rules: str
+    ) -> None:
+        """Ensure a failed run and a finding both name the type alone, and keep their advice."""
+        monkeypatch.chdir(tmp_path)
+        _enum_project(tmp_path, suffix, rules)
+        settings = Settings((tmp_path,))
+
+        run = _call(settings, {"path": "veridelta.yaml"}, "run_comparison")
+        checked = _call(settings, {"path": "veridelta.yaml", "schemas": True})
+
+        assert run.is_error is True
+        assert "Column 'diagnosis'" in _text(run)
+        assert " Enum" in _text(run)
+        assert checked.structured_content is not None
+        assert checked.structured_content["valid"] is False
+        assert " Enum" in checked.structured_content["errors"][0]
+        for answer in (_text(run), _text(checked)):
+            assert "categories" not in answer
+            assert all(category not in answer for category in _CATEGORIES)
+
+    def test_a_server_that_allows_row_values_names_the_categories(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+    ) -> None:
+        """Ensure the type's full name comes back where the operator allows values."""
+        monkeypatch.chdir(tmp_path)
+        _enum_project(tmp_path, suffix)
+        settings = Settings((tmp_path,), allow_row_values=True)
+
+        described = _call(settings, {"path": "veridelta.yaml", "side": "source"}, "describe_schema")
+
+        assert described.structured_content is not None
+        assert described.structured_content["columns"]["diagnosis"] == str(pl.Enum(_CATEGORIES))
+
+
+class TestTwoEnumTypes:
+    """Validate that a refusal over two Enum types tells them apart without a category."""
+
+    def test_keys_of_two_enum_types_are_named_apart(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ensure the message says the target's Enum type holds other categories."""
+        monkeypatch.chdir(tmp_path)
+        for name, other in (("source", "diabetes"), ("target", "cancer")):
+            categories = ["hiv positive", other]
+            pl.DataFrame({"d": categories}, schema={"d": pl.Enum(categories)}).write_parquet(
+                tmp_path / f"{name}.parquet"
+            )
+        _write(
+            tmp_path,
+            "source:\n  path: source.parquet\ntarget:\n  path: target.parquet\nprimary_keys: [d]\n",
+        )
+
+        run = _call(Settings((tmp_path,)), {"path": "veridelta.yaml"}, "run_comparison")
+
+        assert run.is_error is True
+        assert "'d' (Enum in the source, Enum (other categories) in the target)" in _text(run)
+        assert all(value not in _text(run) for value in ("hiv", "diabetes", "cancer"))
+
+
+class TestWithoutCategories:
+    """Validate how a text loses the categories of each Enum type it names."""
+
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            pl.Enum(_CATEGORIES),
+            pl.Enum([]),
+            pl.Enum(["", "a\\b", "line\nbreak", "'", '"', "Enum(categories=['x'])"]),
+            pl.Enum([f"v{number}" for number in range(2000)]),
+        ],
+        ids=["marks", "empty", "escapes", "many"],
+    )
+    def test_it_names_the_type_alone_as_polars_writes_it(self, kind: pl.Enum) -> None:
+        """Ensure the type Polars names leaves `Enum`, alone and inside another type's name."""
+        nested = pl.Struct({"a": pl.List(kind), "b": kind})
+        text = f"Column 'x' holds {kind}, not a timestamp; 'y' holds {nested}."
+
+        assert mcp_server._without_categories(text) == (
+            "Column 'x' holds Enum, not a timestamp; "
+            "'y' holds Struct({'a': List(Enum), 'b': Enum})."
+        )
+
+    def test_it_names_a_type_with_other_categories_apart(self) -> None:
+        """Ensure a type says so when its categories differ from those of the first one."""
+        first, other = pl.Enum(["open", "closed"]), pl.Enum(["open", "shut"])
+        text = f"'a' holds {first}, 'b' holds {other}, 'c' holds {first}, 'd' holds {pl.Enum([])}."
+
+        assert mcp_server._without_categories(text) == (
+            "'a' holds Enum, 'b' holds Enum (other categories), 'c' holds Enum, "
+            "'d' holds Enum (other categories)."
+        )
+
+    def test_it_keeps_a_text_that_names_no_enum(self) -> None:
+        """Ensure any other text passes as written, a `Categorical` type included."""
+        text = "Column 'x' holds Categorical, and Enum is a word here."
+
+        assert mcp_server._without_categories(text) == text
+
+    @pytest.mark.parametrize(
+        "written",
+        [
+            "Enum(categories=[\\'hiv positive\\'])",
+            "Enum(categories=['hiv positive', ***])",
+            "Enum(categories=['hiv positive'",
+        ],
+        ids=["quoted-again", "masked", "cut-short"],
+    )
+    def test_it_ends_a_text_at_a_type_it_cannot_read(self, written: str) -> None:
+        """Ensure a type written any other way hides the categories, and the text after it."""
+        shown = mcp_server._without_categories(f"Column 'x' holds {written}, not a timestamp.")
+
+        assert shown == "Column 'x' holds Enum, and what follows this type is left out"
+
+
+class TestCountsFollowTheRows:
+    """Pin what the threat model in `docs/agents.md` says a server's counts leave open.
+
+    The counts a comparison returns are computed from the rows. So a guess
+    written to a file under a root is answered by them, on a server started
+    with its roots alone. The docs state this limit; a change that closes it
+    changes this test and that section together.
+    """
+
+    @pytest.mark.parametrize(("guess", "mismatches"), [("Oncology", {}), ("Surgery", {"ward": 1})])
+    def test_a_count_answers_whether_a_guess_matches(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        guess: str,
+        mismatches: dict[str, int],
+    ) -> None:
+        """Ensure the limit is the one stated: a count says whether a written guess equals a row."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "patients.csv").write_text("id,ward\n1,Oncology\n2,Cardiology\n")
+        (tmp_path / "guess.csv").write_text(f"id,ward\n1,{guess}\n")
+        _write(
+            tmp_path,
+            "source:\n  path: patients.csv\ntarget:\n  path: guess.csv\nprimary_keys: [id]\n",
+        )
+
+        answer = _call(Settings((tmp_path,)), {"path": "veridelta.yaml"}, "run_comparison")
+
+        assert answer.structured_content is not None
+        assert answer.structured_content["column_mismatches"] == mismatches
+        assert "Oncology" not in _text(answer)
+        assert "Cardiology" not in _text(answer)
 
 
 class TestDescribeSide:
@@ -10162,7 +10427,7 @@ _OPTION_PROBES: dict[str, list[object]] = {
     "drop_empty_cols": [True, False],
     "has_header": [True, False],
     "separator": [",", ";", "\t", "|", " ", "1", "i", "\n", "\r", '"'],
-    "encoding": ["utf8", "utf8-lossy"],
+    "encoding": ["utf8"],
     "new_columns": [["a", "b"]],
     "row_index_name": ["row"],
     "row_index_offset": [5],
@@ -10173,7 +10438,6 @@ _OPTION_PROBES: dict[str, list[object]] = {
     "null_values": ["id", ["id", "name"], {"name": "x"}],
     "empty_string_is_null": [True, False],
     "missing_utf8_is_empty_string": [True, False],
-    "ignore_errors": [True],
     "truncate_ragged_lines": [True],
     "raise_if_empty": [False],
     "decimal_comma": [True],
@@ -10295,6 +10559,28 @@ class TestRowsAsNames:
             assert result.is_error is True, tool
             assert f"ConfigError: The source reader option '{option}'" in _text(result), tool
             assert _CANARY not in _text(result), tool
+
+    def test_it_refuses_an_encoding_that_moves_the_line_breaks(self, tmp_path: Path) -> None:
+        """Ensure no tool decodes a CSV file with an encoding that runs its header over its rows.
+
+        The loader decodes any encoding but UTF-8 before the reader
+        splits the file, and `cp037` reads the byte that ends a line as a
+        letter. The loader is asked first, so a change in what it does fails here.
+        """
+        _rows(tmp_path, "a.csv")
+        options = {"encoding": "cp037"}
+        _reading_rows(tmp_path, "a.csv", options)
+        read = DiffEngine.read_schema(SourceConfig(path="a.csv", options=options)).names()
+
+        assert any(_CANARY.encode().decode("cp037") in column for column in read)
+        for tool, arguments in self._TOOLS:
+            result = _call(Settings((tmp_path,)), arguments, tool=tool)
+
+            assert result.is_error is True, tool
+            assert (
+                "ConfigError: The source reader option 'encoding' takes only utf8 on this server"
+                in _text(result)
+            ), tool
 
     @pytest.mark.parametrize(("name", "options", "option"), _ROWS_AS_NAMES)
     def test_it_passes_such_an_option_on_where_rows_may_come_back(
@@ -10463,7 +10749,8 @@ class TestRowsAsNames:
         Each option is tried with each reader of the installed Polars, on a file
         whose first row holds `_CANARY`. An option joins `_NO_ROW_OPTIONS` with
         values here, and every option but those the installed Polars lacks is
-        one some reader takes, so no probe passes by asking nothing.
+        one some reader takes, so no probe passes by asking nothing. A value
+        that `SourceConfig` refuses for a format reaches no reader.
         """
         taken: set[str] = set()
         for kind in get_args(SourceType):
@@ -10471,7 +10758,11 @@ class TestRowsAsNames:
             _rows(tmp_path, name)
             for option, values in _OPTION_PROBES.items():
                 for value in values:
-                    read = _names(SourceConfig(path=name, format=kind, options={option: value}))
+                    try:
+                        side = SourceConfig(path=name, format=kind, options={option: value})
+                    except ValidationError:
+                        continue
+                    read = _names(side)
                     if read is not None:
                         taken.add(option)
                         assert not any(_CANARY in column for column in read), (kind, option)
@@ -11145,15 +11436,20 @@ class TestServer:
         passes through the check that a failed call's message gets.
         """
         monkeypatch.chdir(tmp_path)
-        rows = ",".join(f'{{"id": {i}, "v": "x"}}' for i in range(200))
-        (tmp_path / "a.json").write_text(f'[{rows}, {{"id": 999, "v": {{"ssn": "{_CANARY}"}}}}]')
-        (tmp_path / "b.json").write_text(f"[{rows}]")
+        (tmp_path / "a.json").write_text('[{"id": 1}]')
+        (tmp_path / "b.json").write_text('[{"id": 1}]')
         _write(
             tmp_path,
             "source: {path: a.json, format: json}\ntarget: {path: b.json, format: json}\n"
             "primary_keys: [id]\n",
         )
         arguments = {"path": "veridelta.yaml", "schemas": True}
+
+        def stopped(*_args: object, **_options: object) -> pl.DataFrame:
+            """Fail as a reader does whose message quotes a value, which no known failure does."""
+            raise pl.exceptions.ComputeError(f"a reader stopped at the value {_CANARY}")
+
+        monkeypatch.setattr(pl, "read_json", stopped)
 
         default = _call(Settings((tmp_path,)), arguments)
         allowed = _call(Settings((tmp_path,), allow_row_values=True), arguments)
@@ -11184,16 +11480,21 @@ class TestServer:
     def test_it_leaves_out_a_cell_that_fails_to_parse_unless_rows_are_allowed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Ensure a CSV value past the rows the reader infers types from stays out by default.
+        """Ensure a CSV value past the rows the reader infers types from stays out of any answer.
 
-        Polars quotes the value it cannot parse, and a third party who writes
-        the file chooses that text.
+        A third party who writes the file chooses that text. The file's own
+        message names the column, which a server without row values leaves out
+        too, and never the value.
         """
         monkeypatch.chdir(tmp_path)
         rows = "".join(f"{i},{i}\n" for i in range(200))
         (tmp_path / "a.csv").write_text(f"id,amount\n{rows}200,{_CANARY}\n")
         (tmp_path / "b.csv").write_text(f"id,amount\n{rows}")
-        _write(tmp_path, _VALID)
+        _write(
+            tmp_path,
+            "source:\n  path: a.csv\n  options: {infer_schema_length: 100}\n"
+            "target:\n  path: b.csv\nprimary_keys: [id]\n",
+        )
 
         default = _call(Settings((tmp_path,)), {"path": "veridelta.yaml"}, tool="run_comparison")
         allowed = _call(
@@ -11204,30 +11505,38 @@ class TestServer:
 
         assert default.is_error is True
         assert _text(default).endswith(
-            "ComputeError: its message is left out, since it can quote values from the data, "
+            "ConnectorError: its message is left out, since it can quote values from the data, "
             "and this server was started without --allow-row-values. Run the configuration "
             "with veridelta run to read the message."
         )
         assert allowed.is_error is True
-        assert _CANARY in _text(allowed)
+        assert "first 100 rows alone gave 'amount' a type" in _text(allowed)
+        assert _CANARY not in _text(allowed)
 
-    def test_it_leaves_out_a_cell_a_pushdown_cast_cannot_convert_unless_rows_are_allowed(
+    def test_it_leaves_out_a_cell_a_pushdown_cast_cannot_convert(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Ensure DuckDB's error for a failed `CAST`, which quotes the value, stays out by default."""
+        """Ensure DuckDB's error for a failed `CAST`, which quotes the value, reaches no answer.
+
+        The cast sits in a view, where no rule can count its values first. The
+        session leaves the database's message out of its error on any server,
+        as it does for `veridelta run`.
+        """
         monkeypatch.chdir(tmp_path)
         with duckdb.connect(str(tmp_path / "warehouse.duckdb")) as connection:
             connection.execute(
-                f"CREATE TABLE src AS SELECT * FROM (VALUES (1, '10'), (2, '{_CANARY}')) t(id, amount)"
+                f"CREATE TABLE raw AS SELECT * FROM (VALUES (1, '10'), (2, '{_CANARY}')) t(id, amount)"
             )
             connection.execute(
-                "CREATE TABLE tgt AS SELECT * FROM (VALUES (1, '10'), (2, '11')) t(id, amount)"
+                "CREATE VIEW src AS SELECT id, CAST(amount AS INTEGER) AS amount FROM raw"
+            )
+            connection.execute(
+                "CREATE TABLE tgt AS SELECT * FROM (VALUES (1, 10), (2, 11)) t(id, amount)"
             )
         side = "  type: duckdb\n  database: warehouse.duckdb\n  pushdown: true\n"
         _write(
             tmp_path,
-            f"source:\n{side}  table: src\ntarget:\n{side}  table: tgt\nprimary_keys: [id]\n"
-            "rules: [{column_names: [amount], cast_to: Int64}]\n",
+            f"source:\n{side}  table: src\ntarget:\n{side}  table: tgt\nprimary_keys: [id]\n",
         )
 
         default = _call(Settings((tmp_path,)), {"path": "veridelta.yaml"}, tool="run_comparison")
@@ -11237,9 +11546,10 @@ class TestServer:
             tool="run_comparison",
         )
 
-        assert "ConnectorError: its message is left out" in _text(default)
-        assert _CANARY not in _text(default)
-        assert _CANARY in _text(allowed)
+        for answer in (default, allowed):
+            assert "ConnectorError: DuckDB mismatch statement on" in _text(answer)
+            assert "so this error leaves it out" in _text(answer)
+            assert _CANARY not in _text(answer)
 
     def test_it_leaves_out_a_driver_message_unless_rows_are_allowed(
         self, tmp_path: Path, mocker: MockerFixture

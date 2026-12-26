@@ -179,6 +179,116 @@ class TestYAMLConfigurationParsing:
         assert info.value.locations == (ConfigLocation(line=line, column=column),)
         assert f"line {line}, column {column}" in str(info.value)
 
+    @pytest.mark.parametrize(
+        ("text", "key", "first", "second", "column"),
+        [
+            pytest.param(
+                "source: {path: a.csv}\ntarget: {path: b.csv}\nprimary_keys: [id]\n"
+                "rules:\n  - column_names: [amount]\n    absolute_tolerance: 0.01\n"
+                "rules:\n  - column_names: [status]\n    case_insensitive: true\n",
+                "rules",
+                4,
+                7,
+                1,
+                id="root",
+            ),
+            pytest.param(
+                "source: {path: a.csv}\ntarget: {path: b.csv}\nprimary_keys: [id]\n"
+                "rules:\n  - column_names: [amount]\n    absolute_tolerance: 0.01\n"
+                "    absolute_tolerance: 100\n",
+                "absolute_tolerance",
+                6,
+                7,
+                5,
+                id="inside-a-rule",
+            ),
+            pytest.param(
+                "source: {path: a.csv, path: c.csv}\ntarget: {path: b.csv}\nprimary_keys: [id]\n",
+                "path",
+                1,
+                1,
+                23,
+                id="on-one-line",
+            ),
+            pytest.param(
+                "source: {path: a.csv}\ntarget: {path: b.csv}\nprimary_keys: [id]\n"
+                "rules:\n  - column_names: [code]\n    value_map:\n      1: one\n      0x1: uno\n",
+                "0x1",
+                7,
+                8,
+                7,
+                id="two-spellings-of-one-key",
+            ),
+            pytest.param(
+                "primary_keys: [id]\nsource: {path: a.csv}\n"
+                "target:\n  <<: {path: b.csv}\n  <<: {path: a.csv}\n",
+                "<<",
+                4,
+                5,
+                3,
+                id="two-merges",
+            ),
+        ],
+    )
+    def test_it_refuses_a_key_written_twice(
+        self, tmp_path: Path, text: str, key: str, first: int, second: int, column: int
+    ) -> None:
+        """Ensure a second `rules:` block, or a setting given twice, stops the load.
+
+        PyYAML keeps the last of two keys and says nothing, so a tolerance or
+        a whole list of rules would be dropped, and the run would still pass.
+        """
+        with pytest.raises(ConfigError) as info:
+            _load_yaml(tmp_path, text)
+
+        remedy = (
+            "Write one merge key that lists both, as <<: [*first, *second]."
+            if key == "<<"
+            else "Merge the two into one, so that neither loses what it holds, or rename one "
+            "of them."
+        )
+        assert str(info.value) == (
+            f"The key '{key}' is written twice in one mapping, at line {first} and at line "
+            f"{second}. YAML would keep the second and drop the first with no warning. {remedy}"
+        )
+        assert info.value.locations == (
+            ConfigLocation(line=first),
+            ConfigLocation(line=second, column=column),
+        )
+
+    def test_a_key_beside_a_merge_overrides_the_merged_one(self, tmp_path: Path) -> None:
+        """Ensure `<<` still works: a key written beside it replaces the one it brings in."""
+        _, source, target = _load_yaml(
+            tmp_path,
+            "source: &side {path: a.parquet, format: parquet}\n"
+            "target:\n  <<: *side\n  path: b.data\n"
+            "primary_keys: [id]\n",
+        )
+
+        assert isinstance(source, SourceConfig)
+        assert isinstance(target, SourceConfig)
+        assert (source.path, source.format) == ("a.parquet", "parquet")
+        assert (target.path, target.format) == ("b.data", "parquet")
+
+    def test_a_key_that_is_a_list_is_left_to_yaml(self, tmp_path: Path) -> None:
+        """Ensure a key that is no single value gets YAML's own refusal, and no repeat check."""
+        with pytest.raises(ConfigError, match="found unhashable key"):
+            _load_yaml(
+                tmp_path,
+                "source: {path: a.csv}\ntarget: {path: b.csv}\nprimary_keys: [id]\n? [a, b]\n: 1\n",
+            )
+
+    def test_the_same_key_in_two_mappings_is_no_repeat(self, tmp_path: Path) -> None:
+        """Ensure a key is compared only with the others of its own mapping."""
+        _, source, target = _load_yaml(
+            tmp_path,
+            "source: {path: a.csv}\ntarget: {path: b.csv}\nprimary_keys: [id]\n",
+        )
+
+        assert isinstance(source, SourceConfig)
+        assert isinstance(target, SourceConfig)
+        assert (source.path, target.path) == ("a.csv", "b.csv")
+
     @pytest.mark.parametrize("levels", [6, 7, 8])
     @pytest.mark.parametrize("key", ["junk", "primary_keys", "rules"])
     def test_a_loop_cannot_hide_what_aliases_repeat(
@@ -239,13 +349,13 @@ class TestYAMLConfigurationParsing:
         """Ensure a file whose aliases repeat about 100,000 characters still loads."""
         _, source, _ = _load_yaml(
             tmp_path,
-            "source:\n  path: a.csv\n  options:\n    junk:\n"
+            "source:\n  path: a.csv\n  options:\n    storage_options:\n"
             + _alias_chain(2, indent=" " * 6)
             + "target:\n  path: b.csv\nprimary_keys: [id]\n",
         )
 
         assert isinstance(source, SourceConfig)
-        assert source.options["junk"]["l2"][9][9] == "x" * 1000
+        assert source.options["storage_options"]["l2"][9][9] == "x" * 1000
 
     @pytest.mark.parametrize(
         ("blocks", "location"),
@@ -722,14 +832,18 @@ class TestEnvironmentExpansion:
 
         diff, source, _ = _load_yaml(
             tmp_path,
-            "source:\n  path: a.csv\n  options:\n    ${VD_KEY}: ${VD_KEY}\n    skip_rows: 2\n"
-            "    has_header: true\ntarget:\n  path: b.csv\nprimary_keys: [id]\n"
+            "source:\n  path: a.csv\n  options:\n    storage_options:\n      ${VD_KEY}: ${VD_KEY}\n"
+            "    skip_rows: 2\n    has_header: true\ntarget:\n  path: b.csv\nprimary_keys: [id]\n"
             "output_path: ${VD_KEY}\nrules:\n  - column_names: [code]\n"
             "    regex_replace:\n      '(\\d+)': '${1}'\n",
         )
 
         assert isinstance(source, SourceConfig)
-        assert source.options == {"${VD_KEY}": "expanded", "skip_rows": 2, "has_header": True}
+        assert source.options == {
+            "storage_options": {"${VD_KEY}": "expanded"},
+            "skip_rows": 2,
+            "has_header": True,
+        }
         assert diff.output_path == "${VD_KEY}"
         assert diff.rules[0].regex_replace == {"(\\d+)": "${1}"}
 
@@ -989,6 +1103,25 @@ class TestFilesConfig:
         _, source, _ = files_config("${UNSET_VD_VARIABLE}.csv", "b.csv", ["id"])
 
         assert source.path == "${UNSET_VD_VARIABLE}.csv"
+
+    def test_it_holds_the_schema_mode_a_file_would_set(self, tmp_path: Path) -> None:
+        """Ensure `--schema-mode` builds what the file with that one more setting loads."""
+        path = tmp_path / "veridelta.yaml"
+        path.write_text(
+            "primary_keys: [id]\nsource:\n  path: a.csv\ntarget:\n  path: b.csv\n"
+            "schema_mode: allow_removals\n"
+        )
+
+        built = files_config("a.csv", "b.csv", ["id"], schema_mode="allow_removals")
+
+        assert built == load_config(path)
+        assert built[0].schema_mode == "allow_removals"
+
+    def test_two_files_must_hold_the_same_columns_unless_told(self) -> None:
+        """Ensure the form with no configuration file takes the default a file takes."""
+        diff, _, _ = files_config("a.csv", "b.csv", ["id"])
+
+        assert diff.schema_mode == "exact"
 
     def test_it_refuses_no_keys(self) -> None:
         """Ensure an empty key list fails as an empty `primary_keys` in a file does."""

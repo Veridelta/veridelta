@@ -281,6 +281,7 @@ class _Snowflake(_Service):
     """Snowflake, signed in with a key pair."""
 
     name = "snowflake"
+    refused_rules = frozenset({"cast_to"})
     connector = SnowflakeConnector
 
     def __init__(self) -> None:
@@ -383,6 +384,7 @@ class _Databricks(_Service):
     """Databricks SQL, in the `workspace` catalog of a Free Edition workspace."""
 
     name = "databricks"
+    refused_rules = frozenset({"cast_to"})
     connector = DatabricksConnector
 
     def __init__(self) -> None:
@@ -497,6 +499,7 @@ class _BigQuery(_Service):
     """BigQuery, in a sandbox project or any other."""
 
     name = "bigquery"
+    refused_rules = frozenset({"cast_to"})
     connector = BigQueryConnector
 
     def __init__(self) -> None:
@@ -611,7 +614,9 @@ class _Redshift(_DatabaseService):
 
     name = "redshift"
     # A replacement that refers to a group is refused; plain replacements run.
-    refused_rules = frozenset({"datetime_format", "max_levenshtein_distance", "regex_replace"})
+    refused_rules = frozenset(
+        {"cast_to", "datetime_format", "max_levenshtein_distance", "regex_replace"}
+    )
     connector = RedshiftPushdownSession
 
     def __init__(self) -> None:

@@ -9,8 +9,8 @@ this module sits below the other private modules and imports none of them.
 
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
-from typing import Final, TypedDict, TypeGuard
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Final, NamedTuple, TypedDict, TypeGuard, cast
 
 import polars as pl
 
@@ -58,6 +58,45 @@ def unusable_sentinel_error(
     )
 
 
+def unparsed_values_error(
+    column: str, fmt: str, side: str, count: int, *, two_forms: bool = False
+) -> DataIntegrityError:
+    """Build the error for a `datetime_format` that meets values it does not fit.
+
+    Such a value read as NULL would match every other one, so a format with a
+    typo would pass a whole column. Like `unconverted_values_error`, this one
+    counts the values and quotes none.
+
+    Args:
+        column (str): The column the rule governs.
+        fmt (str): The format the rule sets.
+        side (str): The side that holds the values, `source` or `target`.
+        count (int): How many values do not fit.
+        two_forms (bool): Whether the other side holds the column as text too,
+            and every value of it fits. One format then reads one side alone,
+            and correcting it would move the stop to the other side.
+    """
+    counted = "1 value does" if count == 1 else f"{count} values do"
+    opening = (
+        f"Column '{column}' sets datetime_format='{fmt}', but {counted} not fit it in the "
+        f"{side} dataset"
+    )
+    if two_forms:
+        other = "target" if side == "source" else "source"
+        return DataIntegrityError(
+            f"{opening}, while every value of the {other} dataset fits it. If the two sides "
+            "write the column in two forms, one format reads one of them alone. Keep the "
+            f"format for the {other}, and read the {side} as a date where it is read: a csv "
+            "file whose dates are ISO 8601, such as 2026-01-05, takes schema_overrides with "
+            "Date or Datetime in its options. Or rewrite one side's form into the other's "
+            "with regex_replace. If the values are placeholders, map them to null with "
+            "null_values."
+        )
+    return DataIntegrityError(
+        f"{opening}. Correct the format, or map such values to null with null_values."
+    )
+
+
 def duplicate_keys_error(keys: list[str], side: str, count: int) -> DataIntegrityError:
     """Build the error for primary keys that repeat within one dataset."""
     return DataIntegrityError(
@@ -80,6 +119,19 @@ def unconverted_values_error(column: str, target: str, side: str, count: int) ->
     )
 
 
+def uncastable_error(column: str, target: str, dtype: pl.DataType) -> ConfigError:
+    """Build the error for a `cast_to` that no value of the column's type can take."""
+    return ConfigError(
+        f"Column '{column}' sets cast_to='{target}', but holds {dtype}, which "
+        f"cannot be cast to {target}. Convert it where it is read, such as in "
+        "a database query."
+    )
+
+
+_ISO_EXAMPLES: Final = {"Date": "2026-01-05", "Datetime": "2026-01-05T10:30:00"}
+"""The text a `cast_to` of each temporal type reads, as the key error shows it."""
+
+
 def mixed_key_types_error(
     mixed: Sequence[tuple[str, pl.DataType, pl.DataType]],
 ) -> ConfigError:
@@ -95,11 +147,47 @@ def mixed_key_types_error(
     described = ", ".join(
         f"'{key}' ({source} in the source, {target} in the target)" for key, source, target in mixed
     )
+    name = _cast_name(*mixed[0][1:])
+    remedy = (
+        "Convert the key where it is read, so both sides hold one type: cast_to names no "
+        f"type that holds a {mixed[0][1]} and a {mixed[0][2]}."
+        if name is None
+        else f"Give each a rule with cast_to, such as cast_to: {name}, so both sides hold one type."
+    )
+    # Any key of a date or a timestamp against text gets the rest, whatever its place.
+    for key, source, target in mixed:
+        reads = _cast_name(source, target)
+        text = isinstance(source, pl.String) or isinstance(target, pl.String)
+        if reads in _ISO_EXAMPLES and text:
+            opening = "That cast" if reads == name else f"For '{key}', a cast_to of {reads}"
+            remedy += (
+                f" {opening} reads text in ISO 8601 form alone, such as {_ISO_EXAMPLES[reads]}. For "
+                "text in another form, set datetime_format in the rule too. Or, where a file's "
+                "options read the key as dates and both sides write the date the same way, name "
+                "it as String under schema_overrides there, so both sides hold text."
+            )
+            break
     return ConfigError(
         "Rows pair only on keys of one type, or of two integer or two float types, "
-        f"and these primary keys hold two other types: {described}. Give each "
-        "a rule with cast_to, such as cast_to: Int64, so both sides hold one type."
+        f"and these primary keys hold two other types: {described}. {remedy}"
     )
+
+
+def _cast_name(source: pl.DataType, target: pl.DataType) -> str | None:
+    """Name the `cast_to` type that fits a key of two types: the type of the side that is no text.
+
+    Text usually writes the other side's values, so the other side's type
+    reads both. A type that `cast_to` does not name, such as a time of day,
+    or reads from no text, such as a boolean, has none.
+    """
+    dtype = target if isinstance(source, pl.String) else source
+    if dtype.is_integer():
+        return "Int64"
+    if dtype.is_float() or dtype.is_decimal():
+        return "Float64"
+    if isinstance(dtype, pl.Date):
+        return "Date"
+    return "Datetime" if isinstance(dtype, pl.Datetime) else None
 
 
 def reject_unzoned_timezone(column: str, dtype: pl.DataType, zone: str) -> None:
@@ -117,6 +205,105 @@ def reject_unzoned_timezone(column: str, dtype: pl.DataType, zone: str) -> None:
             "timezone, or parse it with a datetime_format carrying an offset such as "
             "'%z', or compare it without a timezone rule."
         )
+
+
+def _carries_zone(dtype: object) -> bool:
+    """Whether a type is a timestamp that carries its timezone."""
+    return isinstance(dtype, pl.Datetime) and dtype.time_zone is not None
+
+
+_MAP: Final[type[pl.DataType] | None] = getattr(pl, "Map", None)
+"""The map type, which Polars has from 2.0. An older Polars has no such type."""
+
+
+def entries_type(dtype: object) -> pl.List | None:
+    """Return the list of key and value structs that holds a map type's values, or None.
+
+    Polars 2 reads a map of a Parquet file or a table as `Map`, where an
+    older Polars reads a list of structs with the fields `key` and `value`.
+    A map casts to that list with every entry in its place, so a map is
+    compared as the list on either Polars.
+
+    Args:
+        dtype (object): A type, as a schema holds it or as a nested type names a member.
+
+    Returns:
+        pl.List | None: The list type of the map's entries, or None for a type
+            that is no map.
+    """
+    if _MAP is None or not isinstance(dtype, _MAP):
+        return None
+    held = cast("pl.Map", dtype)
+    return pl.List(pl.Struct({"key": held.key, "value": held.value}))
+
+
+def _guesses_zone(source: object, target: object) -> bool:
+    """Whether converting between two types reads a date or a naive timestamp as UTC.
+
+    A list, an array, or a struct converts its values one by one, so the pair
+    is read at every depth, and a struct by the fields both sides name. Polars
+    types a nested member as an instance or a bare class, and a schema holds
+    instances. A map is read as the list of its entries.
+    """
+    source, target = entries_type(source) or source, entries_type(target) or target
+    if isinstance(source, (pl.List, pl.Array)) and isinstance(target, (pl.List, pl.Array)):
+        return _guesses_zone(source.inner, target.inner)
+    if isinstance(source, pl.Struct) and isinstance(target, pl.Struct):
+        fields = {field.name: field.dtype for field in target.fields}
+        return any(
+            field.name in fields and _guesses_zone(field.dtype, fields[field.name])
+            for field in source.fields
+        )
+    if _carries_zone(source) == _carries_zone(target):
+        return False
+    return all(isinstance(dtype, (pl.Date, pl.Datetime)) for dtype in (source, target))
+
+
+def reject_zone_guess(column: str, source: pl.DataType, target: pl.DataType) -> None:
+    """Raise when one side's timestamps carry a timezone and the other side's carry none.
+
+    Converting between the two would read the side with no zone, a date or a
+    naive timestamp, as UTC, which `reject_unzoned_timezone` refuses to assume
+    for a `timezone` rule. The same holds for the values of a list, an array,
+    or a struct.
+
+    Raises:
+        ConfigError: If exactly one of the two types is a timestamp with a zone,
+            and the other is a date or a timestamp, at any depth.
+    """
+    if not _guesses_zone(source, target):
+        return
+    # `cast_to` names no nested type, so it resolves only a column of plain timestamps.
+    cast = (
+        "or give the column a rule with cast_to, such as cast_to: Datetime, which reads a "
+        "zoned timestamp in UTC, "
+        if isinstance(source, (pl.Date, pl.Datetime))
+        else ""
+    )
+    raise ConfigError(
+        f"Column '{column}' holds {source} in the source and {target} in the target, and "
+        "only one of them carries a timezone. Veridelta assumes no zone for the other "
+        f"side, since a wrong guess shifts every value. Store both sides with a timezone, {cast}"
+        "or set strict_types: true to report the column as type drift."
+    )
+
+
+def type_name(dtype: object) -> str:
+    """Name a type without the categories of an Enum, which are values of the column.
+
+    A warning goes to a log, which may show no value. A list, an array, or a
+    struct is named with its members, each named the same way.
+    """
+    if isinstance(dtype, pl.Enum):
+        return "Enum"
+    if isinstance(dtype, pl.List):
+        return f"List({type_name(dtype.inner)})"
+    if isinstance(dtype, pl.Array):
+        return f"Array({type_name(dtype.inner)}, shape={dtype.shape})"
+    if isinstance(dtype, pl.Struct):
+        fields = ", ".join(f"{field.name!r}: {type_name(field.dtype)}" for field in dtype.fields)
+        return f"Struct({{{fields}}})"
+    return str(dtype)
 
 
 def quoted_list(names: Sequence[str]) -> str:
@@ -148,16 +335,176 @@ def _rule_spellings(pairs: Mapping[str, str], column: str) -> tuple[str, ...]:
     return (column, source)
 
 
+def named_rule(rules: Sequence[DiffRule], column: str) -> tuple[int, DiffRule] | None:
+    """Resolve the rule that governs a column by naming it, with its place in the list."""
+    for name in _rule_spellings(rename_pairs(rules), column):
+        for index, rule in enumerate(rules):
+            if name in rule.column_names:
+                return index, rule
+    return None
+
+
+def _governing_rule(rules: Sequence[DiffRule], column: str) -> tuple[int, DiffRule] | None:
+    """Resolve the single rule governing a column, with its place in the list.
+
+    A rule that names the column comes before one whose pattern matches it.
+    """
+    named = named_rule(rules, column)
+    if named is not None:
+        return named
+    for index, rule in enumerate(rules):
+        if rule.pattern and re.match(rule.pattern, column):
+            return index, rule
+    return None
+
+
 def match_rule(rules: Sequence[DiffRule], column: str) -> DiffRule | None:
     """Resolve the single rule governing a column, exact names before patterns."""
-    for name in _rule_spellings(rename_pairs(rules), column):
-        for rule in rules:
-            if name in rule.column_names:
-                return rule
-    for rule in rules:
-        if rule.pattern and re.match(rule.pattern, column):
-            return rule
-    return None
+    governing = _governing_rule(rules, column)
+    return None if governing is None else governing[1]
+
+
+RuleNote = tuple[tuple[str | int, ...], str]
+"""Where a rule, or a setting of one, sits in the configuration, and why a run skips it."""
+
+_NAMING_FIELDS: Final = frozenset({"column_names", "pattern", "rename_to"})
+"""The fields that say which column a rule is for, and set nothing on it."""
+
+
+def shadowed_rules(rules: Sequence[DiffRule]) -> list[RuleNote]:
+    """Describe each rule that names a column another rule governs.
+
+    One rule governs each column, so the settings of the other are skipped. A
+    rule that only renames sets nothing, and a pattern behind a rule that names
+    the column is the documented order, so neither is described.
+    """
+    pairs = rename_pairs(rules)
+    notes: list[RuleNote] = []
+    for index, rule in enumerate(rules):
+        if not rule.model_fields_set - _NAMING_FIELDS:
+            continue
+        for name in rule.column_names:
+            governing = named_rule(rules, pairs.get(name, name))
+            if governing is not None and governing[0] != index:
+                notes.append(
+                    (
+                        ("rules", index),
+                        f"rules[{index}] names '{name}', which rules[{governing[0]}] governs, "
+                        "so its settings do nothing for that column. One rule governs each "
+                        "column: merge the two.",
+                    )
+                )
+    return notes
+
+
+_CHANGES_TEXT: Final = "It changes text alone."
+_LOOSENS_NUMBERS: Final = (
+    "It loosens only a column whose source holds numbers, or one that cast_to turns into numbers."
+)
+_SCORES_TEXT: Final = (
+    "It scores only a column whose source holds text, or one that cast_to turns into text."
+)
+_TOLERANCES: Final = frozenset({"absolute_tolerance", "relative_tolerance"})
+"""The settings that loosen numbers, which a file's author sets on a column of amounts."""
+
+
+def skipped_settings(
+    diff: DiffConfig,
+    columns: Iterable[tuple[str, pl.DataType, pl.DataType]],
+    *,
+    why_text: Callable[[str], str] | None = None,
+    why_dates: Callable[[str], str] | None = None,
+) -> list[RuleNote]:
+    """Describe each setting that a rule writes for a column whose types skip it.
+
+    Each column comes under the name both sides share once renamed, with the
+    type the source stores and the type the target stores. Only a rule that
+    names the column is read: a pattern, like a global default, is written for
+    columns of several types. The note of `why_dates` is the exception, since
+    it speaks of one column's dates and not of a setting that does nothing.
+
+    A tolerance on a column that a file reader made text is the case its
+    author least expects, since the file holds numbers there. So `why_text`,
+    when the caller knows how each side was read, is asked why the column is
+    text, and its answer ends the note.
+
+    A `datetime_format` reads text alone, so beside a side that a file reader
+    made dates it reads the other side only. So `why_dates`, when the caller
+    knows how each side was read, is asked which side the reader's
+    `try_parse_dates` read, and its answer makes a note of its own. A rule
+    whose pattern matches the column gets that note too.
+    """
+    notes: list[RuleNote] = []
+    for column, source, target in columns:
+        governing = _governing_rule(diff.rules, column)
+        if governing is None or governing[1].ignore:
+            continue
+        index, rule = governing
+        named = named_rule(diff.rules, column) is not None
+        text = isinstance(source, pl.String) or isinstance(target, pl.String)
+        # As `_build_match_expr` does, a tolerance and a similarity limit read the
+        # type the source holds after normalization.
+        compared = normalized_dtype(fold_rule_defaults(rule, diff), source) or source
+        loosened = compared.is_numeric()
+        scored = isinstance(compared, pl.String)
+        skipped = {
+            "regex_replace": (bool(rule.regex_replace) and not text, _CHANGES_TEXT),
+            "whitespace_mode": (
+                rule.whitespace_mode not in (None, "none") and not text,
+                _CHANGES_TEXT,
+            ),
+            "case_insensitive": (bool(rule.case_insensitive) and not text, _CHANGES_TEXT),
+            "value_map": (
+                bool(rule.value_map) and not isinstance(source, pl.String),
+                "It translates text in the source alone.",
+            ),
+            "datetime_format": (
+                bool(rule.datetime_format) and not text and rule.pad_zeros is None,
+                "It parses text alone.",
+            ),
+            "absolute_tolerance": (
+                bool(rule.absolute_tolerance) and not loosened,
+                _LOOSENS_NUMBERS,
+            ),
+            "relative_tolerance": (
+                bool(rule.relative_tolerance) and not loosened,
+                _LOOSENS_NUMBERS,
+            ),
+            "max_levenshtein_distance": (
+                rule.max_levenshtein_distance is not None and not scored,
+                _SCORES_TEXT,
+            ),
+            "min_jaro_winkler_similarity": (
+                rule.min_jaro_winkler_similarity is not None and not scored,
+                _SCORES_TEXT,
+            ),
+        }
+        found = [setting for setting, (is_skipped, _) in skipped.items() if is_skipped and named]
+        explained = ""
+        if why_text is not None and text and _TOLERANCES.intersection(found):
+            explained = why_text(column)
+        notes.extend(
+            (
+                ("rules", index, setting),
+                f"rules[{index}] sets {setting} on '{column}', which holds "
+                f"{type_name(source)} in the source and {type_name(target)} in the target, "
+                "so the setting does nothing there. "
+                f"{skipped[setting][1]}{explained if setting in _TOLERANCES else ''}",
+            )
+            for setting in found
+        )
+        read = why_dates(column) if why_dates is not None and rule.datetime_format and text else ""
+        if read:
+            reads = "source" if isinstance(source, pl.String) else "target"
+            notes.append(
+                (
+                    ("rules", index, "datetime_format"),
+                    f"rules[{index}] sets datetime_format on '{column}', which holds "
+                    f"{type_name(source)} in the source and {type_name(target)} in the target, "
+                    f"so the format reads the {reads} alone. {read}",
+                )
+            )
+    return notes
 
 
 def alignment_maps(
@@ -175,6 +522,44 @@ def alignment_maps(
         elif aligned != column:
             rename_map[column] = aligned
     return rename_map, to_drop
+
+
+class ColumnScope(NamedTuple):
+    """The columns a run leaves out, named as the run sees them once source columns are renamed."""
+
+    ignored: list[str]
+    """Columns an `ignore` rule drops, on either side, source order first."""
+    source_only: list[str]
+    """Columns only the source has, in source order."""
+    target_only: list[str]
+    """Columns only the target has, in target order."""
+
+
+def column_scope(
+    rules: list[DiffRule], source_columns: Sequence[str], target_columns: Sequence[str]
+) -> ColumnScope:
+    """Say which of two sides' columns a run does not compare, and why.
+
+    The columns are read as `drop_and_rename` reads them: after
+    `normalize_column_names`, and before any rule applies.
+    """
+    renames, source_dropped = alignment_maps(rules, source_columns, rename=True)
+    _, target_dropped = alignment_maps(rules, target_columns, rename=False)
+    pairs = rename_pairs(rules)
+    ignored = [pairs.get(column, column) for column in source_columns if column in source_dropped]
+    ignored += [
+        column for column in target_columns if column in target_dropped and column not in ignored
+    ]
+    source = [
+        renames.get(column, column) for column in source_columns if column not in source_dropped
+    ]
+    target = [column for column in target_columns if column not in target_dropped]
+    in_source, in_target = set(source), set(target)
+    return ColumnScope(
+        ignored,
+        [column for column in source if column not in in_target],
+        [column for column in target if column not in in_source],
+    )
 
 
 def normalize_header_names(frame: pl.LazyFrame) -> pl.LazyFrame:
@@ -347,7 +732,7 @@ every Polars: before 2.0 the cast returned the dictionary codes, not the values.
 
 
 def cast_expr(
-    expr: pl.Expr, dtype: pl.DataType | None, target: pl.DataType, *, strict: bool = True
+    expr: pl.Expr, dtype: pl.DataType, target: pl.DataType, *, strict: bool = True
 ) -> pl.Expr:
     """Cast `expr`, a column holding `dtype`, to `target`.
 
@@ -356,9 +741,13 @@ def cast_expr(
     `str.to_datetime`, with the formats the cast took before 2.0: `2026-01-01`
     for a date, and `2026-01-01T10:30:00` with optional fractional seconds for
     a timestamp. A fixed format keeps a value such as `01/02/2026` from being
-    read as a date, which inferring the format would do. Every other pair goes
-    through `cast`. With `strict` off, a value that does not convert becomes
-    null instead of failing the run.
+    read as a date, which inferring the format would do.
+
+    A decimal reaches an integer toward zero, as a float does. Polars rounded
+    a decimal half to even before 2.1 and truncates it since, so the fraction
+    is dropped here first, and one configuration gives one verdict on every
+    release. Every other pair goes through `cast`. With `strict` off, a value
+    that does not convert becomes null instead of failing the run.
     """
     if isinstance(dtype, pl.String):
         if isinstance(target, pl.Date):
@@ -370,6 +759,8 @@ def cast_expr(
                 time_zone=target.time_zone,
                 strict=strict,
             )
+    if dtype.is_decimal() and target.is_integer():
+        expr = pl.when(expr < 0).then(expr.ceil()).otherwise(expr.floor())
     return expr.cast(target, strict=strict)
 
 
@@ -381,6 +772,11 @@ def normalized_dtype(effective: EffectiveRule, dtype: pl.DataType | None) -> pl.
     """Predict a column's dtype after stages 1 through 7, from its stored dtype."""
     if effective["cast_to"] is not None:
         return CAST_TARGETS[effective["cast_to"]]
+    return cast_source_dtype(effective, dtype)
+
+
+def cast_source_dtype(effective: EffectiveRule, dtype: pl.DataType | None) -> pl.DataType | None:
+    """Predict the dtype `cast_to` reads: a column's dtype after stages 1 through 6."""
     dtype = parsed_dtype(effective, dtype)
     if effective["timezone"] and isinstance(dtype, pl.Datetime):
         dtype = pl.Datetime(dtype.time_unit, effective["timezone"])
@@ -426,6 +822,16 @@ def drop_and_rename(
     tgt_cols = target.collect_schema().names()
 
     src_rename, src_drop = alignment_maps(rules, src_cols, rename=True)
+    kept = [name for name in src_cols if name not in src_drop]
+    named = [src_rename.get(name, name) for name in kept]
+    for old, new in src_rename.items():
+        if named.count(new) > 1:
+            raise ConfigError(
+                f"A rule renames the source column '{old}' to '{new}', and the source would "
+                f"then hold two columns named '{new}'. Give rename_to a name that no other "
+                "source column has or takes, or leave the other column out where the source "
+                "is read."
+            )
     # The target already carries the post-rename spellings, which the
     # resolver matches under either name.
     _, tgt_drop = alignment_maps(rules, tgt_cols, rename=False)
@@ -461,10 +867,86 @@ def missing_keys(
     shown = ", ".join(repr(column)[:60] for column in columns[:10])
     if len(columns) > 10:
         shown += f", and {len(columns) - 10} more"
+    near = _near_pairs(missing, columns)
+    hint = ""
+    if near:
+        listed = ", ".join(f"{key!r} with {column!r}" for key, column in near)
+        hint = (
+            f" These would pair if case and spacing were ignored: {listed}. Set "
+            "normalize_column_names: true in a configuration file, or write the key as "
+            "the column is named."
+        )
     return (
         f"The primary {noun} {keys} {verb} not among the columns of {where}. "
-        f"The columns read are: {shown}."
+        f"The columns read are: {shown}.{hint}"
     )
+
+
+def _near_pairs(only_source: Sequence[str], only_target: Sequence[str]) -> list[tuple[str, str]]:
+    """Pair each source-only column with a target-only one that differs only in case or spacing."""
+    folded: dict[str, str] = {}
+    for name in only_target:
+        folded.setdefault(normalize_column_name(name), name)
+    return [
+        (name, folded[normalize_column_name(name)])
+        for name in only_source
+        if normalize_column_name(name) in folded
+    ]
+
+
+def _pairing_hint(only_source: Sequence[str], only_target: Sequence[str], *, in_place: bool) -> str:
+    """Say how to pair one-sided columns that may hold the same data under two names.
+
+    Columns that differ only in case or spacing are named pair by pair. A pair
+    compared where it is stored keeps its stored names, so there the way is a
+    `rename_to` rule, never `normalize_column_names`. With no such pair, a
+    column on each side still earns a word about `rename_to`.
+    """
+    if not (only_source and only_target):
+        return ""
+    pairs = _near_pairs(only_source, only_target)
+    if not pairs:
+        return (
+            " If a source column holds a target column's data under another name, give it "
+            "a rule with rename_to."
+        )
+    listed = ", ".join(f"{source!r} with {target!r}" for source, target in pairs)
+    if in_place:
+        way = (
+            "Pushdown reads names as they are stored, so give each of these source columns "
+            "a rule with rename_to."
+        )
+    else:
+        way = (
+            "Set normalize_column_names: true to compare them, or give each of these "
+            "source columns a rule with rename_to."
+        )
+    return f" These would pair if case and spacing were ignored: {listed}. {way}"
+
+
+def _ways_to_proceed(only_source: Sequence[str], only_target: Sequence[str]) -> str:
+    """Name the settings under which a run with these one-sided columns starts."""
+    modes = ["intersection"]
+    if not only_source:
+        modes.append("allow_additions")
+    if not only_target:
+        modes.append("allow_removals")
+    return (
+        " To leave a column out, give it a rule with ignore: true. To compare only the "
+        f"columns both sides have, set schema_mode to {' or '.join(modes)} in the "
+        "configuration, or pass --schema-mode with two files. Either way the report "
+        "names each column left out."
+    )
+
+
+def one_sided_columns(only_source: Sequence[str], only_target: Sequence[str]) -> str:
+    """Name the columns each side alone has, as `only the source has 'a'; only the target has 'b'`."""
+    parts: list[str] = []
+    if only_source:
+        parts.append(f"only the source has {quoted_list(only_source)}")
+    if only_target:
+        parts.append(f"only the target has {quoted_list(only_target)}")
+    return "; ".join(parts)
 
 
 def check_schema(
@@ -472,8 +954,16 @@ def check_schema(
     source: pl.LazyFrame,
     target: pl.LazyFrame,
     sides: Mapping[str, str] | None,
+    *,
+    in_place: bool = False,
 ) -> None:
-    """Enforce the primary keys and the configured `SchemaMode` on two aligned sides."""
+    """Enforce the primary keys and the configured `SchemaMode` on two aligned sides.
+
+    A refusal names the columns on each side, the ones that would pair if case
+    and spacing were ignored, and the settings under which the run starts.
+    `in_place` says the pair is compared where it is stored, which
+    `normalize_column_names` cannot rename.
+    """
     source_names = source.collect_schema().names()
     target_names = target.collect_schema().names()
     source_cols, target_cols = set(source_names), set(target_names)
@@ -488,27 +978,59 @@ def check_schema(
     only_target = sorted(target_cols - source_cols)
     mode = config.schema_mode
     if mode == "exact" and (only_source or only_target):
-        parts: list[str] = []
-        if only_source:
-            parts.append(f"only the source has {quoted_list(only_source)}")
-        if only_target:
-            parts.append(f"only the target has {quoted_list(only_target)}")
-        message = f"EXACT schema match failed: {'; '.join(parts)}."
+        message = f"EXACT schema match failed: {one_sided_columns(only_source, only_target)}."
     elif mode == "allow_additions" and only_source:
         message = f"Target is missing required source columns: {quoted_list(only_source)}."
     elif mode == "allow_removals" and only_target:
         message = f"Target contains unauthorized additional columns: {quoted_list(only_target)}."
     else:
         return
+    message += _pairing_hint(only_source, only_target, in_place=in_place)
+    message += _ways_to_proceed(only_source, only_target)
+    if sides is not None:
+        message += f" The source is {sides['source']}, and the target is {sides['target']}."
+    raise ConfigError(message)
+
+
+def refuse_nothing_compared(
+    compared: Sequence[object],
+    scope: ColumnScope,
+    sides: Mapping[str, str] | None,
+    *,
+    in_place: bool = False,
+) -> None:
+    """Refuse a run that leaves a one-sided column out and compares nothing besides the keys.
+
+    Two tables that hold their keys alone still compare, and so does a pair
+    whose other columns each have an `ignore` rule: neither leaves a column out
+    that the configuration does not name.
+
+    Raises:
+        ConfigError: If no column is compared and at least one is on one side only.
+    """
+    if compared or not (scope.source_only or scope.target_only):
+        return
+    message = (
+        "No column would be compared: besides the primary keys, no column is left to "
+        f"compare, since {one_sided_columns(scope.source_only, scope.target_only)}."
+    )
+    message += _pairing_hint(scope.source_only, scope.target_only, in_place=in_place)
+    message += (
+        " To compare the primary keys alone, give each of these columns a rule with ignore: true."
+    )
     if sides is not None:
         message += f" The source is {sides['source']}, and the target is {sides['target']}."
     raise ConfigError(message)
 
 
 def validate_probe_schemas(config: DiffConfig, source: pl.LazyFrame, target: pl.LazyFrame) -> None:
-    """Align two column probes and enforce `schema_mode`, as `DiffEngine.validate_schemas` does."""
+    """Align two column probes and enforce `schema_mode`, as `DiffEngine.validate_schemas` does.
+
+    The probes come from a pair compared where it is stored, so a refusal
+    names `rename_to` for columns that differ only in case or spacing.
+    """
     if config.normalize_column_names:
         source = normalize_header_names(source)
         target = normalize_header_names(target)
     source, target = drop_and_rename(config.rules, source, target)
-    check_schema(config, source, target, None)
+    check_schema(config, source, target, None, in_place=True)

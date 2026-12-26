@@ -8,23 +8,36 @@ cannot compare as a local run does, and leaves every statement to the compiler
 in `veridelta.connectors.sql`.
 """
 
+import logging
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Final, NamedTuple
+from typing import Final, NamedTuple, cast
 
 import polars as pl
 
 from veridelta._matching import pairable
 from veridelta._resolution import (
+    UNCASTABLE,
+    ColumnScope,
     EffectiveRule,
+    RuleNote,
+    cast_source_dtype,
+    column_scope,
     duplicate_keys_error,
     fold_rule_defaults,
     match_rule,
     mixed_key_types_error,
     normalized_dtype,
     parsed_dtype,
+    refuse_nothing_compared,
     reject_unzoned_timezone,
+    reject_zone_guess,
     rename_pairs,
     rules_applied,
+    shadowed_rules,
+    skipped_settings,
+    uncastable_error,
+    unconverted_values_error,
+    unparsed_values_error,
     unusable_sentinel_error,
     validate_probe_schemas,
 )
@@ -36,11 +49,19 @@ from veridelta._results import (
 )
 from veridelta.connectors import database as database_connectors
 from veridelta.connectors.base import PushdownQueryType, PushdownSession
-from veridelta.connectors.sql import SampleQuery, SQLPushdownCompiler
-from veridelta.exceptions import ConfigError, ConnectorError
+from veridelta.connectors.sql import (
+    SampleQuery,
+    SQLPushdownCompiler,
+    UnparsedQuery,
+    compares_as_bigint,
+    rounded_side,
+)
+from veridelta.exceptions import ConfigError, ConnectorError, DataIntegrityError
 from veridelta.models import (
+    SQL_IDENTIFIER_SEGMENT,
     AcceptedChange,
     Baseline,
+    CastTarget,
     DiffConfig,
     DiffResult,
     DiffRule,
@@ -48,16 +69,120 @@ from veridelta.models import (
 )
 from veridelta.sentinels import usable_sentinels
 
+logger = logging.getLogger("veridelta.engine")
+
+
+_NUMBER_CASTS: Final[frozenset[CastTarget]] = frozenset({"Int64", "Float64", "String", "Boolean"})
+_TEXT_CASTS: Final[frozenset[CastTarget]] = frozenset(
+    {"Int64", "Float64", "String", "Date", "Datetime"}
+)
+_TEMPORAL_CASTS: Final[frozenset[CastTarget]] = frozenset({"String", "Date", "Datetime"})
+
+
+def _sql_casts(dtype: pl.DataType) -> frozenset[CastTarget]:
+    """Return the `cast_to` targets a database reaches as Polars does from one column type.
+
+    Any other pair is refused. Polars reads a date as its day number and a
+    timestamp as its count of microseconds, where a database refuses the cast
+    or counts another unit. Polars writes a time of day without its fraction,
+    and binary data as the text its bytes spell, where a database writes
+    hexadecimal.
+    """
+    if dtype.is_numeric() or isinstance(dtype, pl.Boolean):
+        return _NUMBER_CASTS
+    if isinstance(dtype, pl.String):
+        return _TEXT_CASTS
+    if isinstance(dtype, pl.Date | pl.Datetime):
+        return _TEMPORAL_CASTS
+    return frozenset()
+
+
+def _text_as_polars(dtype: pl.DataType) -> bool:
+    """Whether a database writes the type as the text Polars writes, so it meets any other text."""
+    return (
+        dtype.is_integer()
+        or dtype.is_decimal()
+        or isinstance(dtype, pl.Boolean | pl.String | pl.Date)
+    )
+
+
+def _text_of_its_own(dtype: pl.DataType) -> bool:
+    """Whether a database writes the type as other text than Polars, yet one text per value.
+
+    Polars writes the float one as `1.0` and Postgres as `1`. Polars writes a
+    timestamp with every fraction digit of its unit and a database with only
+    those that are not zero. Each is still one text per value, so two sides of
+    one such type reach the local verdict, and a side of another type does not.
+    """
+    return dtype.is_float() or isinstance(dtype, pl.Datetime)
+
+
+def _refuse_other_text(setting: str, held: Sequence[tuple[str, pl.DataType]]) -> None:
+    """Refuse a setting that writes a column as text a database writes another way than Polars.
+
+    Raises:
+        ConfigError: If a side holds a type no database writes as Polars
+            does, unless both sides hold that one type and each value has one text.
+    """
+    for name, dtype in held:
+        if _text_as_polars(dtype):
+            continue
+        if _text_of_its_own(dtype) and all(other == dtype for _, other in held):
+            continue
+        others = [str(other) for _, other in held if other != dtype]
+        beside = f" beside {others[0]}" if others else ""
+        raise ConfigError(
+            f"Column '{name}' sets {setting}, which writes {dtype}{beside} as text, and a "
+            "database writes it another way than a local run does. Pushdown compares such "
+            "text only where both sides hold one type and each value has one text, as two "
+            "columns of floats or of timestamps do. Convert the column in a view, or compare "
+            "locally (pushdown: false)."
+        )
+
+
+def _enforce_cast_preconditions(
+    effective: EffectiveRule, sides: tuple[tuple[str, pl.Schema], ...]
+) -> None:
+    """Fail a `cast_to` or a `pad_zeros` that a database would apply another way than Polars.
+
+    Raises:
+        ConfigError: If the column's type cannot be cast to the target, with
+            the error a local run raises, or if a database converts the type
+            by other rules than Polars.
+    """
+    if effective["pad_zeros"] is not None:
+        _refuse_other_text("pad_zeros", [(name, schema[name]) for name, schema in sides])
+    target = effective["cast_to"]
+    if target is None:
+        return
+    # A stored type always leaves a type behind; only a column no probe saw leaves None.
+    held = [
+        (name, cast("pl.DataType", cast_source_dtype(effective, schema[name])))
+        for name, schema in sides
+    ]
+    for name, dtype in held:
+        if target in UNCASTABLE.get(type(dtype), frozenset()):
+            raise uncastable_error(name, target, dtype)
+        if target not in _sql_casts(dtype):
+            raise ConfigError(
+                f"Column '{name}' sets cast_to='{target}' on {dtype}, which pushdown cannot "
+                "convert as a local run does: a database converts it by its own rules, or "
+                "not at all. Convert the column in a view, or compare locally "
+                "(pushdown: false)."
+            )
+    if target == "String":
+        _refuse_other_text("cast_to='String'", held)
+
 
 def _enforce_pushdown_preconditions(
     effective: EffectiveRule, sides: tuple[tuple[str, pl.Schema], ...]
 ) -> None:
     """Fail a pushdown rule that the probed column types can never satisfy."""
     if effective["null_values_explicit"] and effective["null_values"]:
-        for name, schema in sides:
-            dtype = schema.get(name)
-            if dtype is not None and not usable_sentinels(effective["null_values"], dtype):
-                raise unusable_sentinel_error(name, dtype, effective["null_values"])
+        held = [(name, dtype) for name, schema in sides if (dtype := schema.get(name)) is not None]
+        # A list that fits one side alone stands, as on text compared with stored dates.
+        if held and not any(usable_sentinels(effective["null_values"], dtype) for _, dtype in held):
+            raise unusable_sentinel_error(*held[0], effective["null_values"])
     if effective["timezone"]:
         for name, schema in sides:
             # The zone rule reads the column after padding and parsing, as locally.
@@ -66,6 +191,7 @@ def _enforce_pushdown_preconditions(
             # still holds, so pushdown never compares columns a local run refuses.
             if dtype is not None:
                 reject_unzoned_timezone(name, dtype, effective["timezone"])
+    _enforce_cast_preconditions(effective, sides)
 
 
 def pushdown_rule(
@@ -239,11 +365,32 @@ def type_drift_columns(
     return frozenset(drift)
 
 
+def _same_inside(source: object, target: object) -> bool:
+    """Whether two types hold one plain type at every depth, as a list and an array of it do."""
+    sequences = (pl.List, pl.Array)
+    if isinstance(source, sequences) and isinstance(target, sequences):
+        return _same_inside(source.inner, target.inner)
+    return source == target
+
+
 def _comparable_in_sql(source: pl.DataType, target: pl.DataType) -> bool:
-    """Whether a database compares the pair as a local run does: one type, or two numbers."""
+    """Whether a database compares the pair as a local run does: one type, or two numbers.
+
+    A list, an array, a struct, or a map is one type only where the values
+    inside are, numbers included: a local run compares each value inside by
+    the rule its type follows, and a database converts the whole value.
+    """
+    if source.is_nested() or target.is_nested():
+        return _same_inside(source, target)
     if source.is_numeric() and target.is_numeric():
         return True
     return source.base_type() == target.base_type()
+
+
+def _rounds(source: pl.DataType, target: pl.DataType) -> bool:
+    """Whether a database rounds one side, a decimal or an integer no BIGINT holds, to a float."""
+    side = rounded_side(source, target)
+    return side is not None and not compares_as_bigint(source if side == "source" else target)
 
 
 def refuse_mixed_pushdown_types(
@@ -251,31 +398,63 @@ def refuse_mixed_pushdown_types(
 ) -> None:
     """Refuse a compared column whose two sides hold types a database would convert itself.
 
-    A local run casts the target to the source type, and a database converts
-    one side by its own rules, so text against a number, a date against a
-    timestamp, or text against a timestamp can reach different verdicts.
-    Two numeric types compare by value in both, and `strict_types` fails a
-    pair of types in both.
+    A local run converts the target to the source type and counts a value only
+    when it converts back to itself. A database converts one side by its own
+    rules, so text against a number, a date against a timestamp, or text
+    against a timestamp can reach different verdicts. Two numeric types
+    compare by value in both. A database rounds an integer or a decimal to
+    compare it with a float, where a local run compares the two exactly, so
+    the compiler writes that comparison for an integer `BIGINT` holds, and a
+    decimal or a wider integer needs a tolerance or a cast. A list, an array,
+    a struct, or a map is refused where a value inside holds two types, numbers
+    included, since the compiler writes no comparison of the values inside.
+    `strict_types` fails a pair of types in both.
 
     Raises:
-        ConfigError: If a compared column holds two such types.
+        ConfigError: If a compared column holds two such types, or holds a
+            timestamp with a timezone on one side only, as a local run refuses.
     """
     if diff.strict_types:
         return
     mixed: list[str] = []
+    rounded: list[str] = []
+    nested = False
     for rule in rules:
         source, target = _compared_dtypes(diff, rule, source_schema, target_schema)
-        if source is not None and target is not None and not _comparable_in_sql(source, target):
-            mixed.append(
-                f"'{rule.rename_to or rule.column_names[0]}' ({source} in the source, "
-                f"{target} in the target)"
-            )
+        if source is None or target is None or source == target:
+            continue
+        name = rule.rename_to or rule.column_names[0]
+        reject_zone_guess(name, source, target)
+        described = f"'{name}' ({source} in the source, {target} in the target)"
+        if not _comparable_in_sql(source, target):
+            mixed.append(described)
+            nested = nested or source.is_nested() or target.is_nested()
+        elif not (rule.absolute_tolerance or rule.relative_tolerance) and _rounds(source, target):
+            rounded.append(described)
     if mixed:
+        # No cast names a nested type, so such a column has one way less.
+        inside = (
+            " A list, an array, a struct, or a map takes no cast_to, and counts as two types where "
+            "a value inside does, numbers included: compare such a column locally "
+            "(pushdown: false)."
+            if nested
+            else ""
+        )
         raise ConfigError(
             f"Pushdown compares two types only when both are numeric, and these columns "
             f"hold two other types: {', '.join(mixed)}. A database would convert one side "
-            "by its own rules, where a local run casts the target to the source type. "
-            "Give each a rule with cast_to, or set strict_types: true."
+            "by its own rules, where a local run converts the target to the source type "
+            "and counts only a value that converts back to itself. Give each a rule with "
+            f"cast_to, or set strict_types: true.{inside}"
+        )
+    if rounded:
+        raise ConfigError(
+            "Pushdown cannot compare a decimal, or an integer past the 64-bit signed range, "
+            f"with a float exactly, and these columns hold such a pair: {', '.join(rounded)}. "
+            "A database rounds the decimal or integer to a float first, so a value the "
+            "float cannot hold would match, where a local run reports it. Give each a "
+            "rule with a tolerance or with cast_to, or set strict_types: true, or compare "
+            "locally (pushdown: false)."
         )
 
 
@@ -330,6 +509,103 @@ def _pushdown_scalar(
         return int(frame.item())
     except (TypeError, ValueError) as exc:
         raise ConnectorError(f"{label} returned a non-numeric value.") from exc
+
+
+def unparsed_statements(
+    compiler: SQLPushdownCompiler,
+    diff: DiffConfig,
+    key_rules: Sequence[DiffRule],
+    rules: Sequence[DiffRule],
+    tables: tuple[str, str],
+    schemas: tuple[pl.Schema, pl.Schema],
+) -> tuple[UnparsedQuery | None, UnparsedQuery | None]:
+    """Compile the count of values no `datetime_format` fits, for the source, then the target.
+
+    A side that parses no column has no statement.
+    """
+    source_table, target_table = tables
+    source_types, target_types = schemas
+    return (
+        compiler.compile_unparsed_query(
+            source_table,
+            diff.primary_keys,
+            list(rules),
+            is_source=True,
+            key_rules=key_rules,
+            types=source_types,
+        ),
+        compiler.compile_unparsed_query(
+            target_table,
+            diff.primary_keys,
+            list(rules),
+            is_source=False,
+            key_rules=key_rules,
+            types=target_types,
+        ),
+    )
+
+
+def _raise_unparsed(unparsed: dict[str, dict[str, tuple[str, int]]]) -> None:
+    """Raise for the first column a side's `datetime_format` does not fit, source first.
+
+    Args:
+        unparsed (dict[str, dict[str, tuple[str, int]]]): For each side, each
+            parsed column's format and the count of its values that do not fit.
+
+    Raises:
+        DataIntegrityError: If a side holds such a value.
+    """
+    for side, columns in unparsed.items():
+        other = unparsed.get("target" if side == "source" else "source", {})
+        for column, (fmt, count) in columns.items():
+            if count:
+                # The other side's text all fits: the two sides write two forms.
+                two_forms = other.get(column, (fmt, None))[1] == 0
+                raise unparsed_values_error(column, fmt, side, count, two_forms=two_forms)
+
+
+def reject_unparsed_pushdown_values(
+    connector: PushdownSession,
+    tables: tuple[str, str],
+    statements: tuple[UnparsedQuery | None, UnparsedQuery | None],
+) -> None:
+    """Fail a pair that holds a value its `datetime_format` or `cast_to` cannot read.
+
+    A local run stops on both, and checks every format before any cast.
+
+    Raises:
+        DataIntegrityError: If a side holds such a value. The error counts the
+            values and quotes none.
+        ConnectorError: If a count comes back in another shape than the
+            statement selects, or is no number.
+    """
+    unparsed: dict[str, dict[str, tuple[str, int]]] = {}
+    unconverted: list[DataIntegrityError] = []
+    for table, query, side in zip(tables, statements, ("source", "target"), strict=True):
+        if query is None:
+            continue
+        label = f"Unparsed value query for '{table}'"
+        frame = connector.execute_pushdown(query.statement, query_type="unparsed").collect()
+        if frame.height != 1:
+            raise ConnectorError(f"{label} did not return exactly one row.")
+        counted = (*query.columns, *query.casts)
+        values = by_position(frame, [name for name, _setting in counted], label).row(0)
+        try:
+            counts = [int(value) for value in values]
+        except (TypeError, ValueError) as exc:
+            raise ConnectorError(f"{label} returned a non-numeric value.") from exc
+        parsed = len(query.columns)
+        unparsed[side] = {
+            column: (fmt, count)
+            for (column, fmt), count in zip(query.columns, counts[:parsed], strict=True)
+        }
+        for (column, target), count in zip(query.casts, counts[parsed:], strict=True):
+            if count:
+                unconverted.append(unconverted_values_error(column, target, side, count))
+    # A local run checks every format on both sides before any cast.
+    _raise_unparsed(unparsed)
+    if unconverted:
+        raise unconverted[0]
 
 
 def duplicate_key_statements(
@@ -421,6 +697,56 @@ def _with_declared_types(schema: pl.Schema, declared: Mapping[str, pl.DataType])
     return pl.Schema({name: declared.get(name, dtype) for name, dtype in schema.items()})
 
 
+def _pushdown_scope(
+    diff: DiffConfig, source_schema: pl.Schema, target_schema: pl.Schema
+) -> ColumnScope:
+    """Say which stored columns a warehouse run leaves out, as a local run's summary names them.
+
+    The names are the stored ones: `normalize_column_names` is refused where
+    it would rename a column.
+    """
+    return column_scope(diff.rules, source_schema.names(), target_schema.names())
+
+
+def _refuse_unwritable_names(key_rules: Sequence[DiffRule], rules: Sequence[DiffRule]) -> None:
+    """Name each column a statement would hold whose name the compiler cannot write.
+
+    The compiler writes a name into SQL only when the allowlist admits it:
+    ASCII letters, digits, and underscores. It refuses any other name without
+    saying which, since it sees one segment at a time. This check runs before
+    it, and names every such key and compared column with its side.
+
+    Args:
+        key_rules (Sequence[DiffRule]): The resolved rule of each primary key.
+        rules (Sequence[DiffRule]): The resolved rule of each compared column.
+
+    Raises:
+        ConnectorError: If a key or a compared column has such a name.
+    """
+    named: list[str] = []
+    for kind, resolved in (("primary key", key_rules), ("column", rules)):
+        for rule in resolved:
+            stored = rule.column_names[0]
+            sides = {"source": stored, "target": rule.rename_to or stored}
+            refused: dict[str, list[str]] = {}
+            for side, name in sides.items():
+                if SQL_IDENTIFIER_SEGMENT.fullmatch(name) is None:
+                    refused.setdefault(name, []).append(side)
+            named.extend(
+                f"{kind} '{name}' of the {' and the '.join(where)}"
+                for name, where in refused.items()
+            )
+    if not named:
+        return
+    listed = named[0] if len(named) == 1 else f"{', '.join(named[:-1])}, and {named[-1]}"
+    raise ConnectorError(
+        f"Pushdown cannot write {listed} into SQL: a statement holds a name only when it is "
+        "ASCII letters, digits, and underscores, and starts with no digit. Leave a column out "
+        "with ignore: true, compare a view that renames it, or compare locally "
+        "(pushdown: false). A primary key cannot be left out."
+    )
+
+
 class _PushdownPlan(NamedTuple):
     """What a warehouse run learns before it reads a row."""
 
@@ -428,6 +754,20 @@ class _PushdownPlan(NamedTuple):
     target_schema: pl.Schema
     key_rules: list[DiffRule]
     rules: list[DiffRule]
+
+
+def skipped_pushdown_settings(diff: DiffConfig, plan: _PushdownPlan) -> list[RuleNote]:
+    """Describe each setting a rule writes for a column whose probed types skip it."""
+    source, target = plan.source_schema, plan.target_schema
+    pairs = rename_pairs(diff.rules)
+    return skipped_settings(
+        diff,
+        (
+            (aligned, dtype, target[aligned])
+            for column, dtype in source.items()
+            if (aligned := pairs.get(column, column)) in target
+        ),
+    )
 
 
 def plan_pushdown(
@@ -440,13 +780,19 @@ def plan_pushdown(
     # Keys first, as a local run pairs rows before it compares a column.
     key_rules = resolve_pushdown_keys(diff, source_schema, target_schema)
     rules = resolve_pushdown_rules(diff, source_schema, target_schema)
+    refuse_nothing_compared(
+        rules, _pushdown_scope(diff, source_schema, target_schema), None, in_place=True
+    )
     refuse_mixed_pushdown_types(diff, rules, source_schema, target_schema)
+    _refuse_unwritable_names(key_rules, rules)
     return _PushdownPlan(source_schema, target_schema, key_rules, rules)
 
 
 class _PushdownStatements(NamedTuple):
     """Every statement a pushdown run executes, compiled once from its plan."""
 
+    unparsed: tuple[UnparsedQuery | None, UnparsedQuery | None]
+    """The count of values no `datetime_format` fits in the source, then the target."""
     duplicates: tuple[str, str]
     """The count of repeated normalized keys in the source, then the target."""
     counts: tuple[str, str]
@@ -490,6 +836,9 @@ def compile_pushdown(
         else None
     )
     return _PushdownStatements(
+        unparsed=unparsed_statements(
+            compiler, diff, key_rules, rules, tables, (source_types, target_types)
+        ),
         duplicates=duplicate_key_statements(
             compiler, diff, key_rules, tables, (source_types, target_types)
         ),
@@ -655,10 +1004,15 @@ def collect_pushdown_summary(
     if baseline is not None:
         check_baseline_keys(baseline, list(diff.primary_keys))
     plan = plan_pushdown(connector, source_table, target_table, diff)
+    # A run returns no findings, so a rule or a setting it skips goes to the log.
+    for _path, message in (*shadowed_rules(diff.rules), *skipped_pushdown_settings(diff, plan)):
+        logger.warning("%s", message)
     # As in a local run, a ConfigError from rule resolution or compiling wins
-    # over repeated keys, and repeated keys stop the run before any count or
-    # join executes.
+    # over a value no format fits and over repeated keys, and either of those
+    # stops the run before any count or join executes. The formats come first:
+    # a key that does not parse is NULL in the database, and would repeat.
     statements = compile_pushdown(connector.compiler, tables, diff, plan)
+    reject_unparsed_pushdown_values(connector, tables, statements.unparsed)
     reject_duplicate_pushdown_keys(connector, diff, tables, statements.duplicates)
 
     source_total, target_total = (
@@ -717,6 +1071,8 @@ def collect_pushdown_summary(
             kept.column_mismatches,
             artifacts_written,
             kept.accepted_count,
+            compared_columns=compared_columns,
+            scope=_pushdown_scope(diff, plan.source_schema, plan.target_schema),
         ),
         added=kept.added,
         removed=kept.removed,
