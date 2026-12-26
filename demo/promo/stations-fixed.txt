@@ -4,8 +4,8 @@ Comparing...
 
 Veridelta Execution Summary
 ===========================
-Status:        PASSED (Perfect Match)
-Match Rate:    100.0%
+Status:        PASSED (31 rows of drift accepted)
+Match Rate:    100.0% (0 issues over 124 source rows)
 Source Rows:   124
 Target Rows:   124
 Volume Shift:  +0 rows
@@ -17,6 +17,13 @@ Removed:       0
 Changed:       0
 Total Issues:  0
 Accepted:      31
+
+Columns:
+---------------------------
+Compared:      3 (temperature_c, pressure_hpa, humidity)
+Ignored:       0
+Source Only:   0
+Target Only:   0
 
 > echo "exit code: $?"
 exit code: 0

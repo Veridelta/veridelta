@@ -6,9 +6,11 @@
 import contextlib
 import json
 import os
+import platform
 import sqlite3
 import subprocess
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 import duckdb
@@ -267,6 +269,61 @@ primary_keys: [id]
         assert result.returncode == 0
         assert "Total Issues:  0" in result.stdout
 
+    def test_e2e_run_record_names_the_data_one_configuration_was_run_on(
+        self, tmp_path: Path
+    ) -> None:
+        """Ensure two runs of one configuration on different data leave different records.
+
+        A configuration that names its sides through `${NAME}` has one hash
+        for every pair it is run on, so the record names each side as read,
+        the keys, the engine, and the versions, in the JSON and in both reports.
+        """
+        frame = pl.DataFrame({"id": [1, 2], "val": ["A", "B"]})
+        for folder in ("staging", "production"):
+            (tmp_path / folder).mkdir()
+            frame.write_csv(tmp_path / folder / "source.csv")
+            frame.write_csv(tmp_path / folder / "target.csv")
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text(
+            "source:\n  path: ${VERIDELTA_E2E_DIR}/source.csv\n"
+            "target:\n  path: ${VERIDELTA_E2E_DIR}/target.csv\nprimary_keys: [id]\n"
+        )
+
+        def record(folder: str) -> dict[str, Any]:
+            result = subprocess.run(
+                [
+                    *("veridelta", "run", "-c", str(config_file), "--json", "--quiet"),
+                    *("--html", str(tmp_path / folder / "report.html")),
+                    *("--markdown", str(tmp_path / folder / "summary.md")),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env={**os.environ, "VERIDELTA_E2E_DIR": str(tmp_path / folder)},
+            )
+            assert result.returncode == 0, result.stderr
+            provenance: dict[str, Any] = json.loads(result.stdout)["provenance"]
+            return provenance
+
+        staging, production = record("staging"), record("production")
+
+        assert staging["config_file"] == production["config_file"]
+        assert staging["source"] == {"type": "file", "name": f"{tmp_path / 'staging'}/source.csv"}
+        assert production["target"] == {
+            "type": "file",
+            "name": f"{tmp_path / 'production'}/target.csv",
+        }
+        assert staging["primary_keys"] == ["id"]
+        assert (staging["engine"], staging["dialect"]) == ("local", None)
+        assert staging["python_version"] == platform.python_version()
+        assert staging["polars_version"] == pl.__version__
+        assert staging["platform"] == platform.platform()
+        assert staging["started_at"] <= staging["finished_at"]
+        for report in ("report.html", "summary.md"):
+            text = (tmp_path / "production" / report).read_text(encoding="utf-8")
+            assert f"{tmp_path / 'production'}/source.csv" in text
+            assert f"Polars {pl.__version__}" in text.replace("`", "")
+
     def test_e2e_database_source_reads_its_uri_from_the_environment(self, tmp_path: Path) -> None:
         """Ensure a database source connects through a URI the environment supplies."""
         config_file, env = _sqlite_comparison(tmp_path)
@@ -450,9 +507,9 @@ primary_keys: [id]
     def test_e2e_missing_key_names_the_format_the_file_was_read_as(self, tmp_path: Path) -> None:
         """Ensure a Parquet file under a suffix that names no format fails naming the cause.
 
-        With no `format` and no suffix to read one from, the file is read as CSV and
-        the key is not among the columns. The message used to name only the missing
-        key, which sent the user to the wrong setting.
+        With no `format` and no suffix to read one from, the file is read as CSV, and
+        a Parquet file is not text. The message names `format` first, where it once
+        named only a missing key, which sent the user to the wrong setting.
         """
         legacy, modern = tmp_path / "legacy.data", tmp_path / "modern.data"
         pl.DataFrame({"id": [1], "status": ["open"]}).write_parquet(legacy)
@@ -474,8 +531,12 @@ primary_keys: [id]
         )
 
         assert result.returncode == 3
-        assert "Configuration Error" in result.stderr
-        assert f"`{legacy}` read as csv since `format` is not set" in result.stderr
+        assert "ConnectorError" in result.stderr
+        assert (
+            f"`{legacy}` was read as csv since `format` is not set, and it is not UTF-8"
+            in result.stderr
+        )
+        assert "If it is no CSV file, set format to the format it holds." in result.stderr
 
     def test_e2e_unset_environment_variable_is_a_configuration_error(self, tmp_path: Path) -> None:
         """Ensure a missing variable stops the run with a configuration error that names it."""
@@ -611,3 +672,68 @@ primary_keys: [id]
         assert broken.returncode == 1
         assert "error: rules[0] regex_replace pattern" in broken.stdout
         assert broken.stderr == ""
+
+
+class TestWhatAFileReadCannotHide:
+    """Hold the commands to what a CSV file and a configuration file hold, as written."""
+
+    def _run(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["veridelta", *arguments], capture_output=True, text=True, check=False
+        )
+
+    def test_lost_leading_zeros_fail_a_run_of_two_files(self, tmp_path: Path) -> None:
+        """Ensure ZIP codes and account numbers that lost their zeros are a difference."""
+        legacy, modern = tmp_path / "legacy.csv", tmp_path / "modern.csv"
+        legacy.write_text("id,zip,acct\n1,00123,0004501\n2,02134,0000077\n")
+        modern.write_text("id,zip,acct\n1,123,4501\n2,2134,77\n")
+
+        result = self._run("run", str(legacy), str(modern), "--key", "id", "--json")
+
+        summary = json.loads(result.stdout)
+        assert result.returncode == 1
+        assert summary["is_match"] is False
+        assert summary["changed_count"] == 2
+        assert summary["column_mismatches"] == {"zip": 2, "acct": 2}
+
+    @pytest.mark.parametrize("command", ["run", "validate"])
+    @pytest.mark.parametrize(
+        ("options", "settings", "said"),
+        [
+            pytest.param(
+                "{}",
+                "rules:\n  - column_names: [amount]\n    absolute_tolerance: 0.01\n"
+                "rules:\n  - column_names: [amount]\n    absolute_tolerance: 100\n",
+                "The key 'rules' is written twice in one mapping, at line 4 and at line 7.",
+                id="a-key-written-twice",
+            ),
+            pytest.param(
+                "{ignore_errors: true}",
+                "",
+                "The reader option ignore_errors is refused.",
+                id="ignore-errors",
+            ),
+            pytest.param(
+                "{delimiter: ';'}",
+                "",
+                "The csv reader takes no option 'delimiter'. Its name for that is 'separator'.",
+                id="an-option-of-another-reader",
+            ),
+        ],
+    )
+    def test_a_setting_that_would_hide_a_difference_stops_both_commands(
+        self, tmp_path: Path, command: str, options: str, settings: str, said: str
+    ) -> None:
+        """Ensure `run` and `validate` refuse the same file, with the same reason."""
+        (tmp_path / "a.csv").write_text("id,amount\n1,10\n")
+        (tmp_path / "b.csv").write_text("id,amount\n1,60\n")
+        config_file = tmp_path / "veridelta.yaml"
+        config_file.write_text(
+            f"source: {{path: {tmp_path / 'a.csv'}, options: {options}}}\n"
+            f"target: {{path: {tmp_path / 'b.csv'}}}\nprimary_keys: [id]\n{settings}"
+        )
+
+        result = self._run(command, "-c", str(config_file))
+
+        assert result.returncode == (3 if command == "run" else 1)
+        assert said in result.stdout + result.stderr

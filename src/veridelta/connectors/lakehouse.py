@@ -41,13 +41,13 @@ from urllib.request import url2pathname
 
 import polars as pl
 
-from veridelta.connectors.base import ReaderConnector, shown_location, without_location
+from veridelta.connectors.base import ReaderConnector, driver_text, shown_location
 from veridelta.exceptions import (
     ConfigError,
     ConnectorError,
     VerideltaError,
+    failed_import,
     may_quote_data,
-    missing_extra,
 )
 from veridelta.models import DeltaLakeConfig, IcebergConfig, names_a_pyiceberg_class
 
@@ -59,8 +59,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _UNCONNECTED = "Lakehouse connector is not connected. Call connect() first."
-_DELTA_EXTRA = missing_extra("delta", "Reading a Delta Lake table")
-_ICEBERG_EXTRA = missing_extra("iceberg", "Reading an Iceberg table")
 # Before 2.2, Polars reads a Delta Lake partition's value from the file's
 # folder, so a text value of `''` stays `''`. From 2.2 it reads the value from
 # the log, as deltalake does, which reads `''` as null.
@@ -761,19 +759,20 @@ class DeltaLakeConnector(ReaderConnector):
             # version then fails here, named, instead of partway through a run.
             frame.collect_schema()
         except ImportError as exc:
-            raise ConnectorError(_DELTA_EXTRA) from exc
+            raise ConnectorError(failed_import("delta", "Reading a Delta Lake table", exc)) from exc
         except VerideltaError:
             # A refusal of a file the table lists, which names the file itself.
             raise
         except Exception as exc:
             where = shown_location(self._config.table_uri)
             logger.warning("Delta Lake scan of %s failed", where)
-            # deltalake and Polars can quote a value from the table's files.
+            # deltalake and Polars can quote a value from the table's files. The error is
+            # not chained: a traceback would print the driver's message with a link's query.
             raise ConnectorError(
                 f"Delta Lake scan of '{where}' failed: "
-                f"{without_location(str(exc), self._config.table_uri)}",
+                f"{driver_text(str(exc), self._config.table_uri)}",
                 quotes_data=True,
-            ) from exc
+            ) from None
         self._frame = frame
         logger.info(
             "Opened Delta Lake scan of %s (version=%s)",
@@ -893,17 +892,18 @@ class IcebergConnector(ReaderConnector):
             else:
                 frame.head(1).collect()
         except ImportError as exc:
-            raise ConnectorError(_ICEBERG_EXTRA) from exc
+            raise ConnectorError(failed_import("iceberg", "Reading an Iceberg table", exc)) from exc
         except Exception as exc:
             where = shown_location(self._config.table_uri)
             logger.warning("Iceberg scan of %s failed", where)
             # PyIceberg and Polars can quote a value from the table's files, where a
-            # refusal of a file in Veridelta's words quotes none.
+            # refusal of a file in Veridelta's words quotes none. The error is not
+            # chained: a traceback would print the driver's message with a link's query.
             raise ConnectorError(
                 f"Iceberg scan of '{where}' failed: "
-                f"{without_location(str(exc), self._config.table_uri)}",
+                f"{driver_text(str(exc), self._config.table_uri)}",
                 quotes_data=may_quote_data(exc),
-            ) from exc
+            ) from None
         self._frame = frame
         logger.info(
             "Opened Iceberg scan of %s (snapshot_id=%s)",

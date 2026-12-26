@@ -17,7 +17,7 @@ Comparing...
 Veridelta Execution Summary
 ===========================
 Status:        FAILED
-Match Rate:    71.77%
+Match Rate:    71.77% (35 issues over 124 source rows)
 Source Rows:   124
 Target Rows:   124
 Volume Shift:  +0 rows
@@ -28,6 +28,13 @@ Added:         0
 Removed:       0
 Changed:       35
 Total Issues:  35
+
+Columns:
+---------------------------
+Compared:      3 (temperature_c, pressure_hpa, humidity)
+Ignored:       0
+Source Only:   0
+Target Only:   0
 
 Top Column-Level Drifts:
 ---------------------------

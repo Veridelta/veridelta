@@ -3,7 +3,7 @@
 Veridelta Execution Summary
 ===========================
 Status:        FAILED
-Match Rate:    0.0%
+Match Rate:    0.0% (3 issues over 3 source rows)
 Source Rows:   3
 Target Rows:   3
 Volume Shift:  +0 rows
@@ -14,6 +14,13 @@ Added:         1
 Removed:       1
 Changed:       1
 Total Issues:  3
+
+Columns:
+---------------------------
+Compared:      2 (status, amount)
+Ignored:       0
+Source Only:   0
+Target Only:   0
 
 Top Column-Level Drifts:
 ---------------------------

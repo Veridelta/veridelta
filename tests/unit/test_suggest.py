@@ -317,11 +317,14 @@ class TestSentinelSuggestions:
         assert suggestion.settings == {"null_values": ["N/A"]}
         assert suggestion.rule.null_values == ["-", "N/A"]
 
-    def test_it_suggests_nothing_the_configuration_refuses(self) -> None:
-        """Ensure a text sentinel for a column that is a number on the other side is left out."""
+    def test_it_suggests_a_text_sentinel_beside_numbers_on_the_other_side(self) -> None:
+        """Ensure a sentinel that fits the text side alone is suggested, and explains its row."""
         engine = _engine({"id": [1, 2], "x": ["N/A", "5"]}, {"id": [1, 2], "x": [None, 5]})
 
-        assert engine.suggest_rules() == []
+        (suggestion,) = engine.suggest_rules()
+
+        assert suggestion.settings == {"null_values": ["N/A"]}
+        assert suggestion.explained == 1
 
     def test_it_suggests_nothing_when_null_never_equals_null(self) -> None:
         """Ensure a sentinel that would only turn a match into NULL against NULL is left out."""
@@ -372,12 +375,21 @@ class TestFormatSuggestions:
         """Ensure text on the target, beside timestamps on the source, gets a format too."""
         engine = _engine(
             {"id": [1], "at": [datetime(2024, 1, 5, 13, 45)]},
-            {"id": [1], "at": ["2024-01-05 13:45:00"]},
+            {"id": [1], "at": ["2024-01-05 13:45"]},
         )
 
         (suggestion,) = engine.suggest_rules()
 
-        assert suggestion.settings == {"datetime_format": "%Y-%m-%d %H:%M:%S"}
+        assert suggestion.settings == {"datetime_format": "%Y-%m-%d %H:%M"}
+
+    def test_it_proposes_no_format_for_text_that_already_matches(self) -> None:
+        """Ensure ISO 8601 text, which matches a timestamp with no rule, draws no suggestion."""
+        engine = _engine(
+            {"id": [1], "at": [datetime(2024, 1, 5, 13, 45)]},
+            {"id": [1], "at": ["2024-01-05 13:45:00"]},
+        )
+
+        assert engine.suggest_rules() == []
 
     @pytest.mark.parametrize(
         ("text", "other"),
@@ -397,6 +409,30 @@ class TestFormatSuggestions:
         engine = _engine({"id": [1], "day": text}, {"id": [1], "day": other})
 
         assert engine.suggest_rules() == []
+
+    def test_it_suggests_no_format_that_some_value_does_not_fit(self) -> None:
+        """Ensure a format that would stop the run on another value is not suggested.
+
+        A rule with it raises `DataIntegrityError`, so it explains nothing.
+        """
+        engine = _engine(
+            {"id": [1, 2, 3], "day": ["05/01/2024", "13/02/2024", "soon"]},
+            {"id": [1, 2, 3], "day": [date(2024, 1, 5), date(2024, 2, 13), date(2024, 3, 1)]},
+        )
+
+        assert engine.suggest_rules() == []
+
+    def test_it_joins_a_format_and_a_sentinel_in_one_rule(self) -> None:
+        """Ensure a placeholder beside the dates is declared null, so the format fits the rest."""
+        engine = _engine(
+            {"id": [1, 2, 3], "day": ["05/01/2024", "13/02/2024", "N/A"]},
+            {"id": [1, 2, 3], "day": [date(2024, 1, 5), date(2024, 2, 13), None]},
+        )
+
+        (suggestion,) = engine.suggest_rules()
+
+        assert suggestion.settings == {"datetime_format": "%d/%m/%Y", "null_values": ["N/A"]}
+        assert suggestion.explained == 3
 
 
 class TestSuggestCommand:

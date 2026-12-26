@@ -3,6 +3,8 @@
 
 """Differential parity tests between the local engine and compiled pushdown SQL."""
 
+import logging
+import warnings
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -18,12 +20,36 @@ from tests.integration.duckdb_harness import (
     run_pushdown,
     run_value_map_pushdown,
 )
-from veridelta.connectors.sql import _EDIT_DISTANCE_FUNCTIONS, SQLDialect
+from veridelta.connectors.sql import _EDIT_DISTANCE_FUNCTIONS, _NAMED_CLASSES, SQLDialect
 from veridelta.engine import DiffEngine
 from veridelta.exceptions import ConfigError, DataIntegrityError
-from veridelta.models import Baseline, DiffConfig, DiffResult, DiffRule, ValueMapProposal
+from veridelta.models import (
+    Baseline,
+    CastTarget,
+    DiffConfig,
+    DiffResult,
+    DiffRule,
+    ValueMapProposal,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
+
+_CLASS_TEXT = "".join(chr(code) for code in range(1, 128)) + "üÉé\u00a0\u0663\uff11ß\u00a1\u3000"
+"""Every ASCII character a column stores, then letters, digits, and spaces past ASCII."""
+
+
+def _regex_config(pattern: str) -> DiffConfig:
+    """Build a configuration that removes a pattern from `value`.
+
+    Python's `re`, which the model checks a pattern with, warns that `[[`,
+    `&&`, `--`, and `~~` inside a class may come to mean what they mean to
+    Polars already.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        rule = DiffRule(column_names=["value"], regex_replace={pattern: ""})
+    return DiffConfig(primary_keys=["id"], rules=[rule])
+
 
 _NON_FINITE = pytest.mark.skip_on(
     "sqlserver", "synapse", reason="SQL Server's FLOAT holds no NaN or infinity."
@@ -316,6 +342,33 @@ class TestCastParity:
                 {"is_perfect_match": True},
                 id="float-to-integer-truncates",
             ),
+            # Polars rounded half to even before 2.0 and truncates since; a database rounds.
+            pytest.param(
+                pl.DataFrame(
+                    {"id": [1, 2, 3, 4, 5]},
+                ).with_columns(
+                    pl.Series(
+                        "n",
+                        [
+                            Decimal("10.70"),
+                            Decimal("-10.70"),
+                            Decimal("10.50"),
+                            Decimal("11.50"),
+                            Decimal("-0.50"),
+                        ],
+                        dtype=pl.Decimal(10, 2),
+                    )
+                ),
+                pl.DataFrame({"id": [1, 2, 3, 4, 5], "n": [10, -10, 10, 11, 0]}),
+                DiffRule(column_names=["n"], cast_to="Int64"),
+                {"is_perfect_match": True},
+                id="decimal-to-integer-truncates",
+                marks=pytest.mark.skip_on(
+                    "sqlserver",
+                    "synapse",
+                    reason="ConnectorX reads every SQL Server DECIMAL as Decimal(38, 10).",
+                ),
+            ),
             pytest.param(
                 pl.DataFrame({"id": [1, 2], "code": [7, -42]}),
                 pl.DataFrame({"id": [1, 2], "code": ["7", "-42"]}),
@@ -347,6 +400,318 @@ class TestCastParity:
 
         assert {key: getattr(summary, key) for key in expected} == expected
 
+    @pytest.mark.parametrize(
+        ("src", "tgt", "rule", "expected"),
+        [
+            pytest.param(
+                pl.DataFrame({"id": [1, 2, 3, 4, 5], "n": ["+7", "007", "-0", "12", None]}),
+                pl.DataFrame({"id": [1, 2, 3, 4, 5], "n": [7, 7, 0, 13, None]}),
+                DiffRule(column_names=["n"], cast_to="Int64"),
+                {"changed_count": 1},
+                id="text-written-as-an-integer",
+            ),
+            pytest.param(
+                pl.DataFrame({"id": [1, 2], "n": ["9223372036854775807", "-9223372036854775808"]}),
+                pl.DataFrame({"id": [1, 2], "n": [9223372036854775807, -9223372036854775807]}),
+                DiffRule(column_names=["n"], cast_to="Int64"),
+                {"changed_count": 1},
+                id="text-at-the-ends-of-the-integer-range",
+            ),
+            pytest.param(
+                pl.DataFrame({"id": [1, 2, 3, 4, 5], "n": ["1e3", ".5", "5.", "-1.5E-2", "0.1"]}),
+                pl.DataFrame({"id": [1, 2, 3, 4, 5], "n": [1000.0, 0.5, 5.0, -0.015, 0.2]}),
+                DiffRule(column_names=["n"], cast_to="Float64"),
+                {"changed_count": 1},
+                id="text-written-as-a-float",
+            ),
+            pytest.param(
+                pl.DataFrame(
+                    {"id": [1, 2, 3], "at": ["2026-01-02T03:04:05", "2026-01-02T03:04:05.25", None]}
+                ),
+                pl.DataFrame(
+                    {
+                        "id": [1, 2, 3],
+                        "at": [
+                            datetime(2026, 1, 2, 3, 4, 5),
+                            datetime(2026, 1, 2, 3, 4, 5, 260000),
+                            None,
+                        ],
+                    }
+                ),
+                DiffRule(column_names=["at"], cast_to="Datetime"),
+                {"changed_count": 1},
+                id="text-written-as-a-timestamp",
+            ),
+            pytest.param(
+                pl.DataFrame({"id": [1, 2, 3], "n": ["N/A", " 7 ", "8"]}),
+                pl.DataFrame({"id": [1, 2, 3], "n": [None, 7, 9]}),
+                DiffRule(
+                    column_names=["n"],
+                    null_values=["N/A"],
+                    whitespace_mode="both",
+                    cast_to="Int64",
+                    treat_null_as_equal=True,
+                ),
+                {"changed_count": 1},
+                id="a-sentinel-and-a-trim-run-ahead-of-the-cast",
+            ),
+            pytest.param(
+                pl.DataFrame({"id": [1, 2, 3], "on": [True, False, None]}),
+                pl.DataFrame({"id": [1, 2, 3], "on": [1, 1, None]}),
+                DiffRule(column_names=["on"], cast_to="Int64"),
+                {"changed_count": 1},
+                id="boolean-to-integer",
+            ),
+            pytest.param(
+                pl.DataFrame({"id": [1, 2], "on": [True, False]}),
+                pl.DataFrame({"id": [1, 2], "on": [1.0, 0.5]}),
+                DiffRule(column_names=["on"], cast_to="Float64"),
+                {"changed_count": 1},
+                id="boolean-to-float",
+            ),
+            pytest.param(
+                pl.DataFrame({"id": [1, 2, 3], "n": [1.0, 1e-7, 2.5]}),
+                pl.DataFrame({"id": [1, 2, 3], "n": [1.0, 1e-7, 2.25]}),
+                DiffRule(column_names=["n"], cast_to="String"),
+                {"changed_count": 1},
+                id="two-float-columns-to-text",
+                marks=pytest.mark.skip_on(
+                    "sqlserver", "synapse", reason="SQL Server refuses to write a float as text."
+                ),
+            ),
+            pytest.param(
+                pl.DataFrame(
+                    {"id": [1, 2], "at": [datetime(2026, 1, 2), datetime(2026, 1, 2, 3, 4, 5)]}
+                ),
+                pl.DataFrame(
+                    {
+                        "id": [1, 2],
+                        "at": [datetime(2026, 1, 2), datetime(2026, 1, 2, 3, 4, 5, 1)],
+                    }
+                ),
+                DiffRule(column_names=["at"], cast_to="String"),
+                {"changed_count": 1},
+                id="two-timestamp-columns-to-text",
+                marks=pytest.mark.skip_on(
+                    "sqlserver",
+                    "synapse",
+                    reason="No run has shown how SQL Server writes a DATETIME2 as text.",
+                ),
+            ),
+        ],
+    )
+    def test_it_agrees_on_what_a_cast_reads(
+        self, src: pl.DataFrame, tgt: pl.DataFrame, rule: DiffRule, expected: dict[str, object]
+    ) -> None:
+        """Ensure text a local cast reads, and each type it converts, compare alike in SQL."""
+        summary = assert_parity(DiffConfig(primary_keys=["id"], rules=[rule]), src, tgt)
+
+        assert {key: getattr(summary, key) for key in expected} == expected
+
+    @pytest.mark.parametrize(
+        ("src", "tgt", "target", "side"),
+        [
+            pytest.param(["1.5"], ["1.6"], "Int64", "source", id="a-fraction-for-an-integer"),
+            pytest.param(["7"], [" 7 "], "Int64", "target", id="spaces-around-an-integer"),
+            pytest.param(["12.5"], [13], "Int64", "source", id="a-fraction-beside-an-integer"),
+            pytest.param(
+                ["9223372036854775808"], ["1"], "Int64", "source", id="past-the-integer-range"
+            ),
+            pytest.param([""], ["1"], "Int64", "source", id="empty-text"),
+            pytest.param([" 1.0"], ["1"], "Float64", "source", id="a-space-before-a-float"),
+            pytest.param(["1,5"], ["1.5"], "Float64", "source", id="a-decimal-comma"),
+            pytest.param(
+                ["2026-02-28"], ["2026-02-30"], "Date", "target", id="a-day-the-month-lacks"
+            ),
+            pytest.param(["02/01/2026"], ["2026-01-02"], "Date", "source", id="another-date-form"),
+            pytest.param(
+                ["2026-01-02 03:04:05"],
+                ["2026-01-02T03:04:05"],
+                "Datetime",
+                "source",
+                id="a-space-for-the-separator",
+            ),
+            pytest.param(
+                ["2026-01-02T03:04:05"],
+                ["2026-01-02T03:04:05+00:00"],
+                "Datetime",
+                "target",
+                id="a-utc-offset",
+            ),
+            pytest.param(
+                [float("nan")],
+                [1],
+                "Int64",
+                "source",
+                id="a-nan-for-an-integer",
+                marks=_NON_FINITE,
+            ),
+            pytest.param(
+                [1e19],
+                [1],
+                "Int64",
+                "source",
+                id="a-float-past-the-integer-range",
+                marks=pytest.mark.skip_on(
+                    "sqlserver",
+                    "synapse",
+                    reason="SQL Server counts no such value first, and its own cast fails.",
+                ),
+            ),
+        ],
+    )
+    def test_both_engines_stop_on_a_value_the_cast_cannot_read(
+        self, src: list[object], tgt: list[object], target: CastTarget, side: str
+    ) -> None:
+        """Ensure a value Polars refuses stops a pushdown run too, with the count and no value.
+
+        A database's own cast reads more than Polars does: DuckDB rounds the
+        text `1.5` to 2, and Postgres and DuckDB both read ` 7 ` as 7. A
+        column cast to compare it would pass on text a local run refuses.
+        """
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["val"], cast_to=target)]
+        )
+        source = pl.DataFrame({"id": [1, 2], "val": [None, *src]})
+        target_frame = pl.DataFrame({"id": [1, 2], "val": [None, *tgt]})
+        expected = (
+            f"Column 'val' sets cast_to='{target}', but 1 value does not convert to it in "
+            f"the {side} dataset. Map such values to null with null_values, or convert the "
+            "column where it is read."
+        )
+
+        with pytest.raises(DataIntegrityError) as local:
+            run_local(config, source, target_frame)
+        with pytest.raises(DataIntegrityError) as pushdown:
+            run_pushdown(config, source, target_frame)
+
+        assert str(local.value) == expected
+        assert str(pushdown.value) == expected
+
+    @pytest.mark.parametrize(
+        ("src", "tgt"),
+        [
+            pytest.param(["yes", "true"], ["true", "true"], id="text"),
+            pytest.param([date(2026, 1, 2)], [date(2026, 1, 3)], id="dates"),
+        ],
+    )
+    def test_both_engines_refuse_a_cast_no_value_can_take(
+        self, src: list[object], tgt: list[object]
+    ) -> None:
+        """Ensure a cast a local run refuses for the column's type is refused in pushdown too.
+
+        A database would read the text `yes` and `true` as one boolean and
+        pass the column.
+        """
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["val"], cast_to="Boolean")]
+        )
+        source = pl.DataFrame({"id": list(range(len(src))), "val": src})
+        target = pl.DataFrame({"id": list(range(len(tgt))), "val": tgt})
+
+        with pytest.raises(ConfigError, match="cannot be cast to Boolean") as local:
+            run_local(config, source, target)
+        with pytest.raises(ConfigError, match="cannot be cast to Boolean") as pushdown:
+            run_pushdown(config, source, target)
+
+        assert str(local.value) == str(pushdown.value)
+
+    @pytest.mark.parametrize(
+        ("src", "tgt", "rule", "match"),
+        [
+            pytest.param(
+                [datetime(2026, 1, 2, 3, 4, 5)],
+                ["2026-01-02 03:04:05"],
+                {"cast_to": "String"},
+                "cast_to='String', which writes Datetime.* beside String as text",
+                id="a-timestamp-beside-text",
+            ),
+            pytest.param(
+                [1.0],
+                ["1.0"],
+                {"cast_to": "String"},
+                "cast_to='String', which writes Float64 beside String as text",
+                id="a-float-beside-text",
+            ),
+            pytest.param(
+                [datetime(2026, 1, 2, 3, 4, 5)],
+                ["2026-01-02 03:04:05"],
+                {"pad_zeros": 3},
+                "pad_zeros, which writes Datetime.* beside String as text",
+                id="a-padded-timestamp-beside-text",
+            ),
+            pytest.param(
+                [date(2026, 1, 2)],
+                [20455],
+                {"cast_to": "Int64"},
+                "cast_to='Int64' on Date, which pushdown cannot convert as a local run does",
+                id="a-date-as-its-day-number",
+            ),
+            pytest.param(
+                [20455],
+                [date(2026, 1, 2)],
+                {"cast_to": "Date"},
+                "cast_to='Date' on Int64, which pushdown cannot convert as a local run does",
+                id="a-day-number-as-its-date",
+            ),
+        ],
+    )
+    def test_pushdown_refuses_a_cast_a_database_converts_another_way(
+        self, src: list[object], tgt: list[object], rule: dict[str, Any], match: str
+    ) -> None:
+        """Ensure pushdown stops where a local run compares, and never guesses the conversion.
+
+        Polars writes a timestamp with six fraction digits and the float one
+        as `1.0`, and reads a date as its day number. A database writes and
+        reads each another way, so the pushdown guide lists these as refused.
+        """
+        config = DiffConfig(primary_keys=["id"], rules=[DiffRule(column_names=["val"], **rule)])
+        source = pl.DataFrame({"id": [1], "val": src})
+        target = pl.DataFrame({"id": [1], "val": tgt})
+
+        local = run_local(config, source, target)
+        with pytest.raises(ConfigError, match=match):
+            run_pushdown(config, source, target)
+
+        assert local.summary.total_rows_source == 1
+
+    @pytest.mark.only_on(
+        "duckdb", "postgres", "motherduck", reason="Every other backend refuses to cast text."
+    )
+    @pytest.mark.parametrize(
+        ("value", "target"),
+        [
+            pytest.param("2026-1-5", "Date", id="a-day-without-its-zero"),
+            pytest.param(" 2026-01-05", "Date", id="a-space-before-a-date"),
+            pytest.param("inf", "Float64", id="infinity"),
+            pytest.param("NaN", "Float64", id="not-a-number"),
+            pytest.param("1e1000", "Float64", id="a-four-digit-exponent"),
+            pytest.param("2026-01-05T10:00:00.1234567", "Datetime", id="a-seventh-fraction-digit"),
+            pytest.param("2026-01-05T10:00:60", "Datetime", id="a-leap-second"),
+        ],
+    )
+    def test_pushdown_reads_less_text_than_a_local_cast(
+        self, value: str, target: CastTarget
+    ) -> None:
+        """Ensure text Polars reads and a database reads otherwise stops a pushdown run.
+
+        The pushdown guide lists the difference. Stopping is the side that
+        hides nothing: DuckDB rounds a seventh fraction digit away and
+        Postgres rounds it up, and neither reads `2026-1-5` as Polars does.
+        """
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["val"], cast_to=target)]
+        )
+        frame = pl.DataFrame({"id": [1], "val": [value]})
+
+        local = run_local(config, frame, frame)
+        with pytest.raises(
+            DataIntegrityError, match="1 value does not convert to it in the source"
+        ):
+            run_pushdown(config, frame, frame)
+
+        assert local.summary.is_match is True
+
 
 class TestDatetimeFormatParity:
     """Validate stage 6a.
@@ -372,13 +737,23 @@ class TestDatetimeFormatParity:
                 {"changed_count": 1},
                 id="parsed-timestamp",
             ),
-            # Polars parses non-strictly, while a strict SQL parse fails the whole query.
+            # A declared sentinel is NULL before the parse, so the format never reads it.
             pytest.param(
-                pl.DataFrame({"id": [1, 2], "ts": ["2026-01-02", "not a date"]}),
-                pl.DataFrame({"id": [1, 2], "ts": ["2026-01-02", "also not a date"]}),
-                DiffRule(column_names=["ts"], datetime_format="%Y-%m-%d", treat_null_as_equal=True),
+                pl.DataFrame({"id": [1, 2, 3], "ts": ["2026-01-02", "N/A", None]}),
+                pl.DataFrame({"id": [1, 2, 3], "ts": ["2026-01-02", None, "N/A"]}),
+                DiffRule(column_names=["ts"], datetime_format="%Y-%m-%d", null_values=["N/A"]),
                 {"is_perfect_match": True},
-                id="unparseable-text-becomes-null",
+                id="sentinel-is-null-before-the-parse",
+            ),
+            # The sentinel fits the text side alone, and the side of real dates lets it pass.
+            pytest.param(
+                pl.DataFrame({"id": [1, 2, 3], "ts": ["2026-01-02", "N/A", "2026-01-04"]}),
+                pl.DataFrame(
+                    {"id": [1, 2, 3], "ts": [datetime(2026, 1, 2), None, datetime(2026, 1, 5)]}
+                ),
+                DiffRule(column_names=["ts"], datetime_format="%Y-%m-%d", null_values=["N/A"]),
+                {"changed_count": 1},
+                id="sentinel-against-stored-timestamps",
             ),
             pytest.param(
                 pl.DataFrame({"id": [1], "ts": [20260102]}),
@@ -431,11 +806,139 @@ class TestDatetimeFormatParity:
 
         assert {key: getattr(summary, key) for key in expected} == expected
 
+    @pytest.mark.parametrize(
+        ("source", "target", "side", "count", "other_fits"),
+        [
+            pytest.param(
+                ["2026-01-05", "2026-03-01", None],
+                ["2026-02-07", "1999-12-31", None],
+                "source",
+                "2 values do",
+                False,
+                id="format-fits-no-value",
+            ),
+            pytest.param(
+                ["05/01/2026", "01/03/2026", None],
+                ["05/01/2026", "not a date", None],
+                "target",
+                "1 value does",
+                True,
+                id="one-value-in-the-target",
+            ),
+            pytest.param(
+                ["05/01/2026 ", "01/03/2026\t", "02/03/2026\n"],
+                ["05/01/2026", "01/03/2026", "02/03/2026"],
+                "source",
+                "3 values do",
+                True,
+                id="whitespace-after-a-date",
+            ),
+        ],
+    )
+    def test_a_value_the_format_does_not_fit_stops_both_paths(
+        self,
+        source: list[str | None],
+        target: list[str | None],
+        side: str,
+        count: str,
+        other_fits: bool,
+    ) -> None:
+        """Ensure neither path reads such a value as NULL, which would match another one.
+
+        A day-first format on ISO dates once passed the whole column on both
+        paths. Both now stop with the same count, and quote no value. Where
+        the other side's values all fit, both say so in the same words.
+        """
+        src = pl.DataFrame({"id": [1, 2, 3], "ts": source}, schema_overrides={"ts": pl.String})
+        tgt = pl.DataFrame({"id": [1, 2, 3], "ts": target}, schema_overrides={"ts": pl.String})
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["ts"], datetime_format="%d/%m/%Y")]
+        )
+        other = "target" if side == "source" else "source"
+        advice = (
+            f", while every value of the {other} dataset fits it. If the two sides write the "
+            "column in two forms, one format reads one of them alone. Keep the format for the "
+            f"{other}, and read the {side} as a date where it is read: a csv file whose dates "
+            "are ISO 8601, such as 2026-01-05, takes schema_overrides with Date or Datetime in "
+            "its options. Or rewrite one side's form into the other's with regex_replace. If "
+            "the values are placeholders, map them to null with null_values."
+            if other_fits
+            else ". Correct the format, or map such values to null with null_values."
+        )
+        expected = (
+            f"Column 'ts' sets datetime_format='%d/%m/%Y', but {count} not fit it in the "
+            f"{side} dataset{advice}"
+        )
+
+        with pytest.raises(DataIntegrityError) as local:
+            run_local(config, src, tgt)
+        with pytest.raises(DataIntegrityError) as pushdown:
+            run_pushdown(config, src, tgt)
+
+        assert str(local.value) == expected
+        assert str(pushdown.value) == expected
+
+    @pytest.mark.only_on("duckdb", "motherduck", reason="It pins what DuckDB's own parser reads.")
+    def test_a_format_that_ends_in_a_space_reads_whitespace_after_a_date(self) -> None:
+        """Ensure whitespace the format itself asks for stops neither path."""
+        src = pl.DataFrame({"id": [1, 2, 3], "ts": ["05/01/2026 ", "01/03/2026\t", "02/03/2026  "]})
+        tgt = pl.DataFrame({"id": [1, 2, 3], "ts": ["05/01/2026 ", "01/03/2026 ", "03/03/2026 "]})
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["ts"], datetime_format="%d/%m/%Y ")]
+        )
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.changed_count == 1
+
+    @pytest.mark.only_on("duckdb", "motherduck", reason="It pins what DuckDB's own parser reads.")
+    @pytest.mark.parametrize(
+        ("value", "datetime_format"),
+        [
+            pytest.param("+2026-01-05", "%Y-%m-%d", id="a-sign-before-the-year"),
+            pytest.param("2026- 01-05", "%Y-%m-%d", id="a-space-before-a-month"),
+            pytest.param("2026-01-05 10:00:60", "%Y-%m-%d %H:%M:%S", id="the-second-60"),
+            pytest.param("2026-01-05", "%Y-%m-%d ", id="no-space-where-the-format-ends-in-one"),
+            pytest.param(" 2026-01-05", " %Y-%m-%d", id="a-format-that-starts-with-a-space"),
+        ],
+    )
+    def test_duckdb_reads_less_text_than_a_local_parse(
+        self, value: str, datetime_format: str
+    ) -> None:
+        """Pin the documented difference: text only Polars' parser reads stops a pushdown run.
+
+        Stopping hides nothing, where reading the value another way could.
+        """
+        frame = pl.DataFrame({"id": [1], "ts": [value]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[DiffRule(column_names=["ts"], datetime_format=datetime_format)],
+        )
+
+        local = run_local(config, frame, frame)
+        with pytest.raises(DataIntegrityError, match="1 value does not fit it in the source"):
+            run_pushdown(config, frame, frame)
+
+        assert local.summary.is_match is True
+
+    def test_a_key_the_format_does_not_fit_stops_both_paths(self) -> None:
+        """Ensure a parsed key fails as a value the format does not fit, not as a repeated key."""
+        frame = pl.DataFrame({"day": ["2026-01-05", "nope", "never"], "n": [1, 2, 3]})
+        config = DiffConfig(
+            primary_keys=["day"], rules=[DiffRule(column_names=["day"], datetime_format="%Y-%m-%d")]
+        )
+
+        with pytest.raises(DataIntegrityError, match="2 values do not fit it in the source"):
+            run_local(config, frame, frame)
+        with pytest.raises(DataIntegrityError, match="2 values do not fit it in the source"):
+            run_pushdown(config, frame, frame)
+
     def test_it_differs_on_fractions_longer_than_six_digits(self) -> None:
         """Pin the documented difference: only a local run reads seven to nine digits.
 
         Polars' `%.f` keeps the microseconds of a longer fraction, while DuckDB's
-        `%f`, like Python's, reads at most six digits and yields NULL.
+        `%f`, like Python's, reads at most six digits, so the format does not fit
+        the value there and the run stops.
         """
         src = pl.DataFrame({"id": [1], "ts": ["2026-01-02 01:02:03.1234567"]})
         tgt = pl.DataFrame({"id": [1], "ts": [datetime(2026, 1, 2, 1, 2, 3, 123456)]})
@@ -445,10 +948,43 @@ class TestDatetimeFormatParity:
         )
 
         local = run_local(config, src, tgt).summary
-        pushdown, _ = run_pushdown(config, src, tgt)
 
         assert local.changed_count == 0
-        assert pushdown.summary.changed_count == 1
+        with pytest.raises(DataIntegrityError, match="1 value does not fit it in the source"):
+            run_pushdown(config, src, tgt)
+
+
+class TestSkippedRuleParity:
+    """Validate that both paths log the same rule, and the same setting, that a run skips."""
+
+    def test_both_paths_log_a_second_rule_and_a_setting_the_types_skip(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Ensure a tolerance on dates and a second rule for one column reach the log once each."""
+        frame = pl.DataFrame(
+            {"id": [1, 2], "day": [date(2026, 1, 5), date(2026, 1, 6)], "amount": [1.0, 2.0]}
+        )
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[
+                DiffRule(column_names=["day"], absolute_tolerance=1),
+                DiffRule(column_names=["amount"], absolute_tolerance=0.5),
+                DiffRule(column_names=["amount"], relative_tolerance=0.5),
+            ],
+        )
+        logged: list[list[str]] = []
+
+        for run in (run_local, run_pushdown):
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="veridelta.engine"):
+                run(config, frame, frame)
+            logged.append([message for message in caplog.messages if "rules[" in message])
+
+        assert logged[0] == logged[1]
+        assert [message.split(",")[0] for message in logged[0]] == [
+            "rules[2] names 'amount'",
+            "rules[0] sets absolute_tolerance on 'day'",
+        ]
 
 
 class TestStrictTypesParity:
@@ -556,6 +1092,37 @@ class TestMixedTypesParity:
 
         with pytest.raises(ConfigError, match=r"'val' \(.* in the source, .* in the target\)"):
             run_pushdown(DiffConfig(primary_keys=["id"]), src, tgt)
+
+    @pytest.mark.only_on(
+        "duckdb", "motherduck", reason="Only DuckDB's harness stores a list column."
+    )
+    def test_it_refuses_a_list_whose_values_hold_two_types(self) -> None:
+        """Ensure a list of integers against a list of floats stops, where DuckDB compared it whole.
+
+        DuckDB rounds the integers to floats, so `9007199254740993` matched
+        the float `9007199254740992.0` in place, and a local run reports it.
+        """
+        src = pl.DataFrame({"id": [1, 2], "val": [[1], [9007199254740993]]})
+        tgt = pl.DataFrame({"id": [1, 2], "val": [[1.0], [9007199254740992.0]]})
+        config = DiffConfig(primary_keys=["id"])
+
+        assert DiffEngine(config, src.lazy(), tgt.lazy()).run().summary.changed_count == 1
+        with pytest.raises(ConfigError, match=r"takes no cast_to.*pushdown: false"):
+            run_pushdown(config, src, tgt)
+
+    @pytest.mark.only_on(
+        "duckdb", "motherduck", reason="Only DuckDB's harness stores a list column."
+    )
+    def test_a_list_against_an_array_of_one_type_compares_by_value(self) -> None:
+        """Ensure two sequences of one plain type reach one verdict on both paths."""
+        src = pl.DataFrame({"id": [1, 2, 3], "val": [[1, 2], [3, 4], [5, 6]]})
+        tgt = src.with_columns(
+            pl.Series("val", [[1, 2], [3, 5], [5, 6]], dtype=pl.Array(pl.Int64, 2))
+        )
+
+        summary = assert_parity(DiffConfig(primary_keys=["id"]), src, tgt)
+
+        assert summary.column_mismatches == {"val": 1}
 
     def test_numbers_of_two_types_still_compare_by_value(self) -> None:
         """Ensure an integer and a float meet by value on both paths, as before."""
@@ -1011,9 +1578,319 @@ class TestEdgeCaseParity:
         assert summary.changed_count == expected_changed
 
     @pytest.mark.parametrize(
+        ("pattern", "source", "target", "expected_changed"),
+        [
+            pytest.param("^.*$", "a\nb", "", 1, id="a-dot-stops-at-a-line-break"),
+            pytest.param("^.*$", "ab", "", 0, id="a-dot-reads-one-line"),
+            pytest.param("b.c", "ab\ncd", "ad", 1, id="a-dot-between-two-lines"),
+            pytest.param("(?s)b.c", "ab\ncd", "ad", 0, id="a-dot-told-to-cross-lines"),
+            pytest.param("[^a]", "a\nb", "a", 0, id="a-negated-class-reads-a-line-break"),
+            pytest.param("\\.", "a.b\nc", "ab\nc", 0, id="an-escaped-dot"),
+            pytest.param("[.]", "a.b\nc", "ab\nc", 0, id="a-dot-in-a-class"),
+            pytest.param("b$", "ab\n", "a\n", 1, id="an-end-anchor-is-the-end-of-the-text"),
+            pytest.param("^b", "a\nb", "a\n", 1, id="a-start-anchor-is-the-start-of-the-text"),
+        ],
+    )
+    def test_it_agrees_on_patterns_over_text_of_several_lines(
+        self, pattern: str, source: str, target: str, expected_changed: int
+    ) -> None:
+        """Ensure a `.` and an anchor read a line break in a database as in a local run.
+
+        Postgres read `.` as any character, a line break included, so `^.*$`
+        emptied a value of two lines and matched an empty target, where a local
+        run keeps the value and reports the row.
+        """
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [target]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[DiffRule(column_names=["value"], regex_replace={pattern: ""})],
+        )
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.changed_count == expected_changed
+
+    @pytest.mark.parametrize(
+        ("pattern", "source"),
+        [
+            pytest.param("(?i)é", "É", id="an-accented-letter"),
+            pytest.param("(?i)straße", "STRAßE", id="a-word"),
+        ],
+    )
+    def test_it_agrees_on_a_pattern_that_ignores_case(self, pattern: str, source: str) -> None:
+        """Ensure `(?i)` pairs a letter with its other case in a database as in a local run."""
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [""]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[DiffRule(column_names=["value"], regex_replace={pattern: ""})],
+        )
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.changed_count == 0
+
+    @pytest.mark.only_on("postgres", reason="It pins how Postgres itself folds case.")
+    def test_postgres_folds_a_letter_to_one_other_case_where_polars_folds_by_unicode(self) -> None:
+        """Ensure the one known difference under `(?i)` stays as the pushdown guide says.
+
+        Polars folds case as Unicode does, so `k` also reads the Kelvin sign.
+        Postgres pairs a letter only with its upper and lower case.
+        """
+        src = pl.DataFrame({"id": [1], "value": ["\u212a"]})
+        tgt = pl.DataFrame({"id": [1], "value": [""]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[DiffRule(column_names=["value"], regex_replace={"(?i)k": ""})],
+        )
+
+        local = run_local(config, src, tgt)
+        pushdown, _ = run_pushdown(config, src, tgt)
+
+        assert local.summary.changed_count == 0
+        assert pushdown.summary.changed_count == 1
+
+    @pytest.mark.parametrize(
+        ("pattern", "source", "target", "expected_changed"),
+        [
+            pytest.param("[^A-Za-z0-9_]", "Müller", "M?ller", 0, id="a-letter-outside-ascii"),
+            pytest.param("[^A-Za-z0-9_]+", "São Paulo", "S Paulo", 1, id="a-run-outside-ascii"),
+            pytest.param("[^0-9]", "a\uff11b2", "2", 0, id="a-full-width-digit-is-no-digit"),
+            pytest.param("[0-9]", "\u06612", "\u0661", 0, id="an-arabic-digit-stays"),
+            pytest.param(
+                "[^ \\t\\n\\r\\f\\v]+", "a\u00a0b c", " ", 0, id="a-no-break-space-is-no-space"
+            ),
+            pytest.param(
+                "[ \\t\\n\\r\\f\\v]", "a\u00a0b c", "a\u00a0bc", 0, id="only-ascii-spaces-go"
+            ),
+            pytest.param("[üé]", "Müller é", "Mller ", 0, id="letters-named-in-a-class"),
+            pytest.param("^.", "éa", "xa", 0, id="a-dot-is-one-character"),
+            pytest.param("é+$", "caféé", "caf", 0, id="a-repeated-letter"),
+        ],
+    )
+    def test_it_agrees_on_explicit_classes_over_text_outside_ascii(
+        self, pattern: str, source: str, target: str, expected_changed: int
+    ) -> None:
+        r"""Ensure a class that names its characters reads the same text in both engines.
+
+        This is the class the refusal of `\w`, `\d`, and `\s` tells a user to
+        write. Accented letters, digits of other scripts, and a no-break
+        space are the text those shorthand classes read two ways.
+        """
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [target]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[DiffRule(column_names=["value"], regex_replace={pattern: ""})],
+        )
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.changed_count == expected_changed
+
+    @pytest.mark.parametrize(
+        ("pattern", "source", "target", "local_changed"),
+        [
+            pytest.param("\\W", "Müller", "M?ller", 1, id="word"),
+            pytest.param("\\D", "\uff11", "", 1, id="digit"),
+            pytest.param("\\s", "a\u00a0b", "ab", 0, id="space"),
+            pytest.param("\\bx", "éx", "éx", 0, id="boundary"),
+        ],
+    )
+    def test_pushdown_refuses_a_shorthand_class_that_a_local_run_reads(
+        self, pattern: str, source: str, target: str, local_changed: int
+    ) -> None:
+        r"""Ensure pushdown stops on `\W`, `\D`, `\s`, and `\b`, which a local run reads by Unicode.
+
+        DuckDB reads each as ASCII. It dropped the `ü` of `Müller` as no word
+        character and so matched `M?ller`, where a local run reports the row.
+        """
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [target]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            rules=[DiffRule(column_names=["value"], regex_replace={pattern: ""})],
+        )
+
+        local = run_local(config, src, tgt)
+        with pytest.raises(ConfigError, match=r"^regex_replace pattern .* holds "):
+            run_pushdown(config, src, tgt)
+
+        assert local.summary.changed_count == local_changed
+
+    @pytest.mark.only_on(
+        "duckdb",
+        "motherduck",
+        "postgres",
+        reason="No run has shown what the other engines read in these classes.",
+    )
+    @pytest.mark.parametrize("name", sorted(_NAMED_CLASSES))
+    def test_it_agrees_on_the_characters_a_named_class_stands_for(self, name: str) -> None:
+        """Ensure the class a refusal tells a user to write removes what the name removes locally.
+
+        The text holds every ASCII character and letters, digits, and spaces
+        past it, which Postgres reads into `[[:alpha:]]` and its like.
+        """
+        kept = pl.DataFrame({"value": [_CLASS_TEXT]}).select(
+            pl.col("value").str.replace_all(f"[[:{name}:]]", "")
+        )
+        src = pl.DataFrame({"id": [1], "value": [_CLASS_TEXT]})
+        tgt = pl.DataFrame({"id": [1], "value": [kept.item()]})
+        config = _regex_config(f"[{_NAMED_CLASSES[name]}]")
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.changed_count == 0
+
+    @pytest.mark.only_on("duckdb", "motherduck", reason="It pins what DuckDB's own engine reads.")
+    @pytest.mark.parametrize("name", sorted(_NAMED_CLASSES))
+    @pytest.mark.parametrize("form", ["[[:{}:]]", "[[:^{}:]]", "[^[:{}:]]", "(?i)[[:{}:]]"])
+    def test_duckdb_reads_a_named_class_over_ascii_as_a_local_run_does(
+        self, name: str, form: str
+    ) -> None:
+        """Ensure DuckDB, the one engine that takes a named class, reads each name as Polars does."""
+        pattern = form.format(name)
+        kept = pl.DataFrame({"value": [_CLASS_TEXT]}).select(
+            pl.col("value").str.replace_all(pattern, "")
+        )
+        src = pl.DataFrame({"id": [1], "value": [_CLASS_TEXT]})
+        tgt = pl.DataFrame({"id": [1], "value": [kept.item()]})
+
+        summary = assert_parity(_regex_config(pattern), src, tgt)
+
+        assert summary.changed_count == 0
+
+    @pytest.mark.skip_on(
+        "duckdb", "motherduck", reason="DuckDB reads a named class over ASCII, as a local run does."
+    )
+    @pytest.mark.parametrize(
+        ("pattern", "source", "target"),
+        [
+            pytest.param("[[:alpha:]]+", "Müller 12", " 12", id="letters"),
+            pytest.param("[[:alnum:]]+", "é1", "", id="letters-and-digits"),
+            pytest.param("[[:upper:]]", "É", "", id="capitals"),
+            pytest.param("[[:punct:]]", "a\u00a1b", "ab", id="punctuation"),
+            pytest.param("[[:word:]]+", "é", "", id="word-characters"),
+        ],
+    )
+    def test_pushdown_refuses_a_named_class_that_a_database_reads_by_its_locale(
+        self, pattern: str, source: str, target: str
+    ) -> None:
+        """Ensure pushdown stops on `[[:alpha:]]` and its like, which a local run reads over ASCII.
+
+        Postgres read each by the database's locale. It removed the `ü` of
+        `Müller` as a letter and so matched ` 12`, where a local run reports
+        the row.
+        """
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [target]})
+        config = _regex_config(pattern)
+
+        local = run_local(config, src, tgt)
+        with pytest.raises(ConfigError, match=r"^regex_replace pattern .* holds \[:[a-z]+:\], "):
+            run_pushdown(config, src, tgt)
+
+        assert local.summary.changed_count == 1
+
+    @pytest.mark.parametrize(
+        ("pattern", "source", "target", "found"),
+        [
+            pytest.param("[a[bc]]", "abc]x", "]x", "a class inside a class", id="nested"),
+            pytest.param("[a-z&&[^aeiou]]", "abcde&[", "ae&[", "'&&'", id="intersection"),
+            pytest.param("[a-z--b]", "abc-", "b-", "'--'", id="difference"),
+            pytest.param("[a~~b]", "ab~c", "~c", "'~~'", id="symmetric-difference"),
+        ],
+    )
+    def test_pushdown_refuses_a_set_inside_a_class_that_a_local_run_reads(
+        self, pattern: str, source: str, target: str, found: str
+    ) -> None:
+        """Ensure pushdown stops on a class inside a class and on each set operator.
+
+        DuckDB and Postgres read the characters themselves, so `[a[bc]]`
+        removed `c]` from `abc]x` where a local run removes `abc`.
+        """
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [target]})
+        config = _regex_config(pattern)
+
+        local = run_local(config, src, tgt)
+        with pytest.raises(ConfigError, match=rf"^regex_replace pattern .* holds {found}"):
+            run_pushdown(config, src, tgt)
+
+        assert local.summary.changed_count == 0
+
+    @pytest.mark.parametrize(
+        ("pattern", "source", "target"),
+        [
+            pytest.param(r"[\[\]]", "a[b]c", "abc", id="brackets"),
+            pytest.param(r"[a\&\&b\-\-\~\~]", "a&b~-[c", "[c", id="operators"),
+        ],
+    )
+    def test_it_agrees_on_a_set_character_behind_a_backslash(
+        self, pattern: str, source: str, target: str
+    ) -> None:
+        """Ensure the escape those refusals tell a user to write reads alike in both engines."""
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [target]})
+
+        summary = assert_parity(_regex_config(pattern), src, tgt)
+
+        assert summary.changed_count == 0
+
+    @pytest.mark.only_on("postgres", reason="It pins which match Postgres itself takes.")
+    @pytest.mark.parametrize(
+        ("pattern", "source", "target", "local_changed"),
+        [
+            pytest.param(r"Inc|Inc\.", "Acme Inc.", "Acme ", 1, id="a-longer-alternative-second"),
+            pytest.param("x*(xy)?", "xxy", "y", 0, id="a-shorter-run-that-lets-more-follow"),
+            pytest.param("a+?b*", "aabb", "", 0, id="a-lazy-quantifier-first"),
+        ],
+    )
+    def test_postgres_takes_the_longest_match_where_polars_takes_the_first(
+        self, pattern: str, source: str, target: str, local_changed: int
+    ) -> None:
+        """Ensure the known difference in which match is taken stays as the pushdown guide says.
+
+        Polars tries each alternative and each repetition in the order
+        written and takes the first that matches. Postgres takes the longest
+        match at a place, or the shortest when the first quantifier is lazy.
+        """
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [target]})
+        config = _regex_config(pattern)
+
+        local = run_local(config, src, tgt)
+        pushdown, _ = run_pushdown(config, src, tgt)
+
+        assert local.summary.changed_count == local_changed
+        assert pushdown.summary.changed_count == 1 - local_changed
+
+    @pytest.mark.parametrize(
+        ("pattern", "source", "target"),
+        [
+            pytest.param(
+                r"Inc\.|Inc", "Acme Inc. and Beta Inc", "Acme  and Beta ", id="longer-first"
+            ),
+            pytest.param(r"Ltd\.?", "A Ltd. B Ltd", "A  B ", id="an-optional-ending"),
+            pytest.param("<[^>]*>", "<b>x</b>", "x", id="a-class-in-place-of-a-lazy-dot"),
+        ],
+    )
+    def test_it_agrees_where_the_first_match_is_the_longest(
+        self, pattern: str, source: str, target: str
+    ) -> None:
+        """Ensure the forms the pushdown guide tells a user to write read alike in both engines."""
+        src = pl.DataFrame({"id": [1], "value": [source]})
+        tgt = pl.DataFrame({"id": [1], "value": [target]})
+
+        summary = assert_parity(_regex_config(pattern), src, tgt)
+
+        assert summary.changed_count == 0
+
+    @pytest.mark.parametrize(
         ("pattern", "replacement", "source", "target", "expected_changed"),
         [
-            pytest.param(r"(\d{3})-(\d{4})", "$1$2", "555-1234", "5551234", 0, id="numbered"),
+            pytest.param(r"([0-9]{3})-([0-9]{4})", "$1$2", "555-1234", "5551234", 0, id="numbered"),
             pytest.param(
                 r"([a-z]+)@([a-z]+)", "$2.$1", "ada@lovelace", "lovelace.ada", 0, id="swap"
             ),
@@ -1091,6 +1968,78 @@ class TestEdgeCaseParity:
         assert run_local(config, frame, frame).summary.is_perfect_match is True
         with pytest.raises(ConfigError, match="normalize_column_names"):
             run_pushdown(config, frame, frame)
+
+
+class TestScopeParity:
+    """Both paths state the same scope, and refuse the same pairs that would compare too little."""
+
+    def test_it_agrees_on_what_the_verdict_covers(self) -> None:
+        """Ensure a column left out is named with the same reason on both paths."""
+        src = pl.DataFrame({"id": [1, 2], "amt": [1, 2], "audit": ["x", "y"], "legacy": [0, 0]})
+        tgt = pl.DataFrame({"id": [1, 2], "amount": [1, 3], "audit": ["p", "q"], "added": [9, 9]})
+        config = DiffConfig(
+            primary_keys=["id"],
+            schema_mode="intersection",
+            rules=[
+                DiffRule(column_names=["amt"], rename_to="amount"),
+                DiffRule(column_names=["audit"], ignore=True),
+            ],
+        )
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.compared_columns == ["amount"]
+        assert summary.ignored_columns == ["audit"]
+        assert summary.source_only_columns == ["legacy"]
+        assert summary.target_only_columns == ["added"]
+        assert summary.is_complete_match is False
+
+    def test_columns_that_differ_only_in_case_stop_both_paths_by_default(self) -> None:
+        """Ensure a pair that shares only its key never passes, and pushdown names `rename_to`."""
+        src = pl.DataFrame({"id": [1, 2], "Amount": [5, 6], "Status": ["a", "b"]})
+        tgt = pl.DataFrame({"id": [1, 2], "AMOUNT": [500, 600], "STATUS": ["x", "y"]})
+        config = DiffConfig(primary_keys=["id"])
+
+        with pytest.raises(ConfigError, match="normalize_column_names: true"):
+            run_local(config, src, tgt)
+        with pytest.raises(ConfigError) as info:
+            run_pushdown(config, src, tgt)
+
+        message = str(info.value)
+        assert message.startswith(
+            "EXACT schema match failed: only the source has 'Amount' and 'Status'; "
+            "only the target has 'AMOUNT' and 'STATUS'. These would pair if case and spacing "
+            "were ignored: 'Amount' with 'AMOUNT', 'Status' with 'STATUS'. Pushdown reads "
+            "names as they are stored, so give each of these source columns a rule with "
+            "rename_to."
+        )
+        assert "normalize_column_names" not in message
+
+    def test_both_paths_refuse_a_pair_that_would_compare_nothing(self) -> None:
+        """Ensure `intersection` cannot turn a pair with no shared column into a match."""
+        src = pl.DataFrame({"id": [1, 2], "Amount": [5, 6]})
+        tgt = pl.DataFrame({"id": [1, 2], "AMOUNT": [500, 600]})
+        config = DiffConfig(primary_keys=["id"], schema_mode="intersection")
+
+        with pytest.raises(ConfigError, match="No column would be compared"):
+            run_local(config, src, tgt)
+        with pytest.raises(ConfigError, match=r"No column would be compared.*rename_to") as info:
+            run_pushdown(config, src, tgt)
+
+        assert "normalize_column_names" not in str(info.value)
+
+    def test_the_renames_the_refusal_names_compare_the_columns(self) -> None:
+        """Ensure the `rename_to` rules a pushdown refusal asks for find the drift."""
+        src = pl.DataFrame({"id": [1, 2], "Amount": [5, 6]})
+        tgt = pl.DataFrame({"id": [1, 2], "AMOUNT": [5, 600]})
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["Amount"], rename_to="AMOUNT")]
+        )
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.column_mismatches == {"AMOUNT": 1}
+        assert summary.compared_columns == ["AMOUNT"]
 
 
 class TestKeyNormalizationParity:
@@ -1396,6 +2345,92 @@ class TestToleranceScopeParity:
 class TestNumericComparisonParity:
     """Validate that both paths compare numbers by value, whatever their storage."""
 
+    @pytest.mark.only_on(
+        "duckdb", "postgres", "motherduck", reason="No run has shown the others' result."
+    )
+    @pytest.mark.parametrize(
+        ("sentinel", "expected_changed"),
+        [
+            pytest.param(0.1, 1, id="a-number-32-bits-round"),
+            pytest.param(0.5, 0, id="a-number-32-bits-hold"),
+        ],
+    )
+    def test_a_sentinel_on_a_32_bit_float_compares_as_64_bits(
+        self, sentinel: float, expected_changed: int
+    ) -> None:
+        """Ensure a numeric sentinel meets a 32-bit float as a local run compares them.
+
+        Polars widens the column to 64 bits, where the stored `0.1` is
+        `0.10000000149`, so the sentinel `0.1` never meets it. DuckDB narrowed
+        the sentinel instead, read the value as null, and matched a null target.
+        """
+        schema = {"id": pl.Int64, "val": pl.Float32}
+        src = pl.DataFrame({"id": [1], "val": [sentinel]}, schema=schema)
+        tgt = pl.DataFrame({"id": [1], "val": [None]}, schema=schema)
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["val"], null_values=[sentinel])]
+        )
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.changed_count == expected_changed
+
+    @pytest.mark.only_on(
+        "duckdb", "postgres", "motherduck", reason="It pins what these two engines compute."
+    )
+    def test_a_decimal_at_the_edge_of_a_relative_tolerance_differs(self) -> None:
+        """Pin the documented difference: a database computes a decimal's limit exactly.
+
+        A local run computes the limit in floating point, where a tenth of
+        `0.70` is `0.06999999999999999`, so `0.77` falls outside it. One cent
+        further, both paths report the row.
+        """
+        cents = {"val": pl.Decimal(10, 2)}
+        src = pl.DataFrame({"id": [1, 2], "val": [Decimal("0.70")] * 2}, schema_overrides=cents)
+        tgt = pl.DataFrame(
+            {"id": [1, 2], "val": [Decimal("0.77"), Decimal("0.78")]}, schema_overrides=cents
+        )
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["val"], relative_tolerance=0.1)]
+        )
+
+        local = run_local(config, src, tgt)
+        pushdown, _ = run_pushdown(config, src, tgt)
+
+        assert local.summary.changed_count == 2
+        assert pushdown.summary.changed_count == 1
+
+    @pytest.mark.only_on(
+        "duckdb", "postgres", "motherduck", reason="It pins how these two engines lowercase."
+    )
+    @pytest.mark.parametrize(
+        ("source", "target", "local_changed", "pushdown_changed"),
+        [
+            pytest.param("\u0130", "i\u0307", 0, 1, id="a-dotted-capital-i-against-its-two-marks"),
+            pytest.param("\u0130", "i", 1, 0, id="a-dotted-capital-i-against-a-plain-one"),
+            pytest.param("ΟΔΟΣ", "οδος", 0, 1, id="a-final-sigma"),
+        ],
+    )
+    def test_case_insensitive_differs_on_letters_a_database_lowercases_another_way(
+        self, source: str, target: str, local_changed: int, pushdown_changed: int
+    ) -> None:
+        """Pin the documented difference: `lower` in DuckDB and Postgres is not Polars' lowercase.
+
+        Polars writes `İ` as `i` and a combining dot, and a final `Σ` as `ς`.
+        Both databases write a plain `i`, and the sigma that is not final.
+        """
+        src = pl.DataFrame({"id": [1], "val": [source]})
+        tgt = pl.DataFrame({"id": [1], "val": [target]})
+        config = DiffConfig(
+            primary_keys=["id"], rules=[DiffRule(column_names=["val"], case_insensitive=True)]
+        )
+
+        local = run_local(config, src, tgt)
+        pushdown, _ = run_pushdown(config, src, tgt)
+
+        assert local.summary.changed_count == local_changed
+        assert pushdown.summary.changed_count == pushdown_changed
+
     @pytest.mark.parametrize(
         ("source", "target", "tolerance", "expected_changed"),
         [
@@ -1475,12 +2510,6 @@ class TestNumericComparisonParity:
                 id="int-vs-decimal",
             ),
             pytest.param(
-                pl.Series("val", [Decimal("10.70"), Decimal("10.70")]),
-                pl.Series("val", [10.704, 10.7]),
-                1,
-                id="decimal-vs-float",
-            ),
-            pytest.param(
                 pl.Series("val", [Decimal("10.50"), Decimal("10.50")], dtype=pl.Decimal(10, 2)),
                 pl.Series("val", [Decimal("10.5049"), Decimal("10.5000")], dtype=pl.Decimal(12, 4)),
                 1,
@@ -1502,6 +2531,121 @@ class TestNumericComparisonParity:
         summary = assert_parity(DiffConfig(primary_keys=["id"]), src, tgt)
 
         assert summary.changed_count == expected_changed
+
+    @pytest.mark.parametrize("swapped", [False, True], ids=["integer-source", "float-source"])
+    @pytest.mark.parametrize(
+        ("integers", "floats", "expected_changed"),
+        [
+            pytest.param(
+                pl.Series("val", [2**53 + 1, 2**53, 10, 10, None, 5, 2**63 - 1, -(2**63)]),
+                pl.Series(
+                    "val",
+                    [
+                        float(2**53),
+                        float(2**53),
+                        10.0,
+                        10.7,
+                        None,
+                        None,
+                        float(2**63),
+                        -float(2**63),
+                    ],
+                ),
+                4,
+                id="past-the-floats",
+            ),
+            pytest.param(
+                pl.Series("val", [16777217, 5], dtype=pl.Int32),
+                pl.Series("val", [16777216.0, 5.0], dtype=pl.Float32),
+                1,
+                id="past-the-narrow-floats",
+            ),
+            pytest.param(
+                pl.Series("val", [7, 7, 7]),
+                pl.Series("val", [float("nan"), float("inf"), float("-inf")]),
+                3,
+                id="non-finite",
+                marks=_NON_FINITE,
+            ),
+        ],
+    )
+    def test_it_compares_an_integer_with_a_float_exactly(
+        self, integers: pl.Series, floats: pl.Series, expected_changed: int, swapped: bool
+    ) -> None:
+        """Ensure an integer no float holds differs from the float it rounds to, on both paths.
+
+        A database converts the integer to a float before `=`, so `2**53 + 1`
+        met `2**53` in pushdown, and in a local run too. Both now compare the
+        pair as integers, whichever side holds the float.
+        """
+        source, target = (floats, integers) if swapped else (integers, floats)
+        src = pl.DataFrame({"id": list(range(len(source)))}).with_columns(source)
+        tgt = pl.DataFrame({"id": list(range(len(target)))}).with_columns(target)
+
+        summary = assert_parity(DiffConfig(primary_keys=["id"]), src, tgt)
+
+        assert summary.changed_count == expected_changed
+
+    @pytest.mark.parametrize(
+        ("integers", "floats"),
+        [
+            pytest.param(
+                pl.Series("val", [-128, -127], dtype=pl.Int8),
+                pl.Series("val", [-120.0, -120.0]),
+                id="narrow",
+            ),
+            pytest.param(
+                pl.Series("val", [-(2**63), -(2**63) + 1]),
+                pl.Series("val", [-9.0e18, -9.0e18]),
+                id="wide",
+            ),
+        ],
+    )
+    def test_it_measures_the_least_integer_against_a_float(
+        self, integers: pl.Series, floats: pl.Series
+    ) -> None:
+        """Ensure a relative tolerance reads the least value of an integer type, on both paths.
+
+        The integer's own absolute value overflows there: a local run reported
+        a mismatch, and the database failed the statement.
+        """
+        src = pl.DataFrame({"id": [1, 2]}).with_columns(integers)
+        tgt = pl.DataFrame({"id": [1, 2]}).with_columns(floats)
+        config = DiffConfig(primary_keys=["id"], default_relative_tolerance=0.1)
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.changed_count == 0
+
+    def test_a_tolerance_governs_an_integer_against_a_float(self) -> None:
+        """Ensure a declared tolerance forgives the gap a float's rounding leaves, on both paths."""
+        src = pl.DataFrame({"id": [1, 2], "val": [2**53 + 1, 10]})
+        tgt = pl.DataFrame({"id": [1, 2], "val": [float(2**53), 12.0]})
+        config = DiffConfig(primary_keys=["id"], default_absolute_tolerance=1.0)
+
+        summary = assert_parity(config, src, tgt)
+
+        assert summary.changed_count == 1
+
+    @pytest.mark.parametrize("swapped", [False, True], ids=["decimal-source", "float-source"])
+    def test_pushdown_refuses_a_decimal_against_a_float_without_a_tolerance(
+        self, swapped: bool
+    ) -> None:
+        """Ensure pushdown stops before a query where a local run compares the pair exactly.
+
+        A database rounds the decimal to a float by its own rules, so no
+        statement reaches the local verdict for every value.
+        """
+        decimals = pl.Series("val", [Decimal("10.70"), Decimal("10.70")])
+        floats = pl.Series("val", [10.704, 10.7])
+        source, target = (floats, decimals) if swapped else (decimals, floats)
+        src = pl.DataFrame({"id": [1, 2]}).with_columns(source)
+        tgt = pl.DataFrame({"id": [1, 2]}).with_columns(target)
+        config = DiffConfig(primary_keys=["id"])
+
+        assert run_local(config, src, tgt).summary.changed_count == 1
+        with pytest.raises(ConfigError, match=r"'val' \(.* in the source, .* in the target\)"):
+            run_pushdown(config, src, tgt)
 
     def test_it_agrees_on_a_decimal_source_under_a_tolerance(self) -> None:
         """Ensure the finiteness guard accepts a decimal source on both paths.
@@ -2031,6 +3175,23 @@ class TestValueMapProposalParity:
         with pytest.raises(DataIntegrityError):
             DiffEngine(config, source.lazy(), target.lazy()).propose_value_maps()
         with pytest.raises(DataIntegrityError):
+            run_value_map_pushdown(config, source, target)
+
+    def test_it_agrees_that_a_key_no_format_fits_stops_the_proposal(self) -> None:
+        """Ensure a parsed key that holds other text fails both engines the same way.
+
+        Read as NULL in the database, such keys would count as repeated, or
+        pair no row at all.
+        """
+        source = pl.DataFrame({"day": ["2026-01-05", "nope"], "code": ["M", "M"]})
+        target = pl.DataFrame({"day": ["2026-01-05", "nope"], "code": ["Male", "Male"]})
+        config = DiffConfig(
+            primary_keys=["day"], rules=[DiffRule(column_names=["day"], datetime_format="%Y-%m-%d")]
+        )
+
+        with pytest.raises(DataIntegrityError, match="1 value does not fit it in the source"):
+            DiffEngine(config, source.lazy(), target.lazy()).propose_value_maps()
+        with pytest.raises(DataIntegrityError, match="1 value does not fit it in the source"):
             run_value_map_pushdown(config, source, target)
 
     def test_a_warehouse_sample_is_repeatable_and_partial(self) -> None:

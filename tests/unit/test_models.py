@@ -6,7 +6,7 @@
 import os
 import re
 import sys
-from typing import get_args
+from typing import Any, get_args
 
 import polars as pl
 import pytest
@@ -1301,7 +1301,38 @@ class TestDiffSummaryCalculations:
 
         assert summary.mismatch_ratio == 2.0
         assert summary.match_rate_percentage == 0.0
-        assert "Match Rate:    0.0%" in summary.report_summary
+        assert "Match Rate:    0.0% (4 issues over 2 source rows)\n" in summary.report_summary
+
+    def test_the_match_rate_says_what_it_divides(self) -> None:
+        """Ensure a rate of 0% beside a matching row reads as issues over source rows."""
+        summary = DiffSummary(
+            total_rows_source=3,
+            total_rows_target=3,
+            added_count=1,
+            removed_count=1,
+            changed_count=1,
+            is_match=False,
+        )
+
+        assert "Match Rate:    0.0% (3 issues over 3 source rows)\n" in summary.report_summary
+
+    def test_the_match_rate_never_rounds_to_all_while_a_row_differs(self) -> None:
+        """Ensure one changed row in ten million cannot print 100.0% beside FAILED."""
+        summary = DiffSummary(
+            total_rows_source=10_000_000,
+            total_rows_target=10_000_000,
+            added_count=0,
+            removed_count=0,
+            changed_count=1,
+            is_match=False,
+        )
+
+        assert summary.match_rate_percentage == 99.99
+        assert "Status:        FAILED\n" in summary.report_summary
+        assert (
+            "Match Rate:    99.99% (1 issue over 10,000,000 source rows)\n"
+            in summary.report_summary
+        )
 
     def test_it_generates_a_valid_markdown_report_summary(self) -> None:
         """Ensure the report_summary property produces the expected formatted string."""
@@ -1312,10 +1343,132 @@ class TestDiffSummaryCalculations:
             removed_count=0,
             changed_count=0,
             is_match=True,
+            compared_columns=["amount", "status"],
         )
 
-        assert "Status:        PASSED (Perfect Match)" in summary.report_summary
-        assert "Match Rate:    100.0%" in summary.report_summary
+        assert summary.is_complete_match is True
+        assert summary.report_summary == (
+            "Veridelta Execution Summary\n"
+            "===========================\n"
+            "Status:        PASSED (Perfect Match)\n"
+            "Match Rate:    100.0% (0 issues over 10 source rows)\n"
+            "Source Rows:   10\n"
+            "Target Rows:   10\n"
+            "Volume Shift:  +0 rows\n"
+            "\n"
+            "Row-Level Discrepancies:\n"
+            "---------------------------\n"
+            "Added:         0\n"
+            "Removed:       0\n"
+            "Changed:       0\n"
+            "Total Issues:  0\n"
+            "\n"
+            "Columns:\n"
+            "---------------------------\n"
+            "Compared:      2 (amount, status)\n"
+            "Ignored:       0\n"
+            "Source Only:   0\n"
+            "Target Only:   0\n"
+        )
+
+    @pytest.mark.parametrize(
+        ("scope", "status"),
+        [
+            pytest.param({"accepted_count": 4}, "PASSED (4 rows of drift accepted)", id="accepted"),
+            pytest.param(
+                {"accepted_count": 1}, "PASSED (1 row of drift accepted)", id="one-accepted"
+            ),
+            pytest.param(
+                {"ignored_columns": ["updated_at"]}, "PASSED (1 column not compared)", id="ignored"
+            ),
+            pytest.param(
+                {"source_only_columns": ["a"], "target_only_columns": ["b"]},
+                "PASSED (2 columns not compared)",
+                id="one-sided",
+            ),
+            pytest.param(
+                {"accepted_count": 4, "ignored_columns": ["a"], "source_only_columns": ["b"]},
+                "PASSED (4 rows of drift accepted, 2 columns not compared)",
+                id="both",
+            ),
+        ],
+    )
+    def test_perfect_match_is_claimed_only_when_nothing_was_set_aside(
+        self, scope: dict[str, Any], status: str
+    ) -> None:
+        """Ensure accepted drift and columns left out replace `(Perfect Match)` in the status."""
+        summary = DiffSummary(
+            total_rows_source=5,
+            total_rows_target=5,
+            added_count=0,
+            removed_count=0,
+            changed_count=0,
+            is_match=True,
+            **scope,
+        )
+
+        assert summary.is_perfect_match is True
+        assert summary.is_complete_match is False
+        assert f"Status:        {status}\n" in summary.report_summary
+        assert "Perfect Match" not in summary.report_summary
+
+    def test_a_run_with_drift_keeps_its_plain_status_whatever_was_left_out(self) -> None:
+        """Ensure the status of a run with drift is the verdict alone, with the scope below it."""
+        summary = DiffSummary(
+            total_rows_source=5,
+            total_rows_target=5,
+            added_count=0,
+            removed_count=0,
+            changed_count=1,
+            is_match=True,
+            threshold=0.5,
+            ignored_columns=["updated_at"],
+            source_only_columns=["legacy"],
+            target_only_columns=["loaded_at", "batch"],
+        )
+
+        report = summary.report_summary
+
+        assert "Status:        PASSED\n" in report
+        assert "Ignored:       1 (updated_at)\n" in report
+        assert "Source Only:   1 (legacy)\n" in report
+        assert "Target Only:   2 (loaded_at, batch)\n" in report
+        assert summary.columns_not_compared == 4
+
+    def test_it_counts_the_columns_past_the_first_ten_it_names(self) -> None:
+        """Ensure a wide table's scope stays a line long, with the rest counted."""
+        summary = DiffSummary(
+            total_rows_source=1,
+            total_rows_target=1,
+            added_count=0,
+            removed_count=0,
+            changed_count=0,
+            is_match=True,
+            compared_columns=[f"c{number}" for number in range(1_012)],
+        )
+
+        assert (
+            "Compared:      1,012 (c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, and 1,002 more)\n"
+            in summary.report_summary
+        )
+
+    def test_it_quotes_a_scope_column_a_terminal_would_act_on(self) -> None:
+        """Ensure a header from the data cannot color the scope lines or start a command."""
+        summary = DiffSummary(
+            total_rows_source=1,
+            total_rows_target=1,
+            added_count=0,
+            removed_count=0,
+            changed_count=0,
+            is_match=True,
+            source_only_columns=["amt\n::error title=Forged::x \x1b[31mred"],
+        )
+
+        report = summary.report_summary
+
+        assert "Source Only:   1 ('amt\\n::error title=Forged::x \\x1b[31mred')\n" in report
+        assert "\x1b" not in report
+        assert not any(line.lstrip().startswith("::") for line in report.splitlines())
 
     def test_it_omits_column_drifts_from_the_report_when_limit_is_zero(self) -> None:
         """Ensure setting report_limit to 0 safely truncates the markdown output."""
@@ -1328,12 +1481,18 @@ class TestDiffSummaryCalculations:
             column_mismatches={"status": 5, "amount": 2},
             is_match=True,
             report_limit=0,
+            compared_columns=["status", "amount"],
+            ignored_columns=["updated_at"],
         )
 
         # The base report should exist, but the column breakdown should be completely absent
         assert "Veridelta Execution Summary" in summary.report_summary
         assert "Top Column-Level Drifts" not in summary.report_summary
         assert "status" not in summary.report_summary
+        # The scope keeps its counts, and names no column either.
+        assert "Compared:      2\n" in summary.report_summary
+        assert "Ignored:       1\n" in summary.report_summary
+        assert "updated_at" not in summary.report_summary
 
     def test_it_includes_and_sorts_column_drifts_up_to_the_report_limit(self) -> None:
         """Ensure the summary correctly formats, sorts, and truncates column mismatches."""

@@ -3,12 +3,14 @@
 
 """Unit tests for warehouse and lakehouse connector scaffolding."""
 
+import inspect
 import logging
 import ntpath
 import posixpath
 import sys
 import time
 import traceback
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -42,16 +44,17 @@ from veridelta.connectors import (
     database,
 )
 from veridelta.connectors.base import (
-    mask_secrets,
     masking_first,
     names_another_machine,
     read_subject,
+    redacted,
     without_queries,
 )
 from veridelta.connectors.database import connection_uri, connectorx_url, sqlite_path
 from veridelta.connectors.sql import (
     SERVER_CHECK_TEXT,
     compile_postgres_columns_query,
+    compile_postgres_session_check,
     compile_redshift_server_check,
     compile_tsql_server_checks,
 )
@@ -147,10 +150,10 @@ class TestSharedHelpers:
 
     def test_it_masks_each_set_secret_longest_first(self) -> None:
         """Ensure a secret inside another is masked whole, and an unset one changes nothing."""
-        masked = mask_secrets("key=hunter22 pass=hunter2 token=", "hunter2", "hunter22", None, "")
+        masked = redacted("key=hunter22 pass=hunter2 token=", "hunter2", "hunter22", None, "")
 
         assert masked == "key=*** pass=*** token="
-        assert mask_secrets("nothing set", None) == "nothing set"
+        assert redacted("nothing set", None) == "nothing set"
 
     def test_it_applies_a_callers_mask_before_any_secret_only_inside_its_block(self) -> None:
         """Ensure a caller's value is masked whole before a shorter secret can cut it.
@@ -161,8 +164,8 @@ class TestSharedHelpers:
         text = 'failed for user "LedgerReader"'
 
         with masking_first(lambda shown: shown.replace("LedgerReader", "***")):
-            inside = mask_secrets(text, "e")
-        outside = mask_secrets(text, "e")
+            inside = redacted(text, "e")
+        outside = redacted(text, "e")
 
         assert inside == 'fail***d for us***r "***"'
         assert outside == 'fail***d for us***r "L***dg***rR***ad***r"'
@@ -431,8 +434,47 @@ class TestLakehouseConnectors:
         assert str(exc_info.value) == (
             "Delta Lake scan of 's3://lake/events' failed: no table at s3://lake/events"
         )
+        assert exc_info.value.__cause__ is None
         assert "tok-do-not-print" not in caplog.text
         assert "Delta Lake scan of s3://lake/events failed" in caplog.text
+
+    @pytest.mark.parametrize(
+        ("connector", "scan"),
+        [
+            pytest.param(
+                lambda uri: DeltaLakeConnector(DeltaLakeConfig(table_uri=uri)),
+                "scan_delta",
+                id="delta",
+            ),
+            pytest.param(
+                lambda uri: IcebergConnector(IcebergConfig(table_uri=uri)),
+                "scan_iceberg",
+                id="iceberg",
+            ),
+        ],
+    )
+    def test_it_leaves_out_a_query_the_driver_quotes_with_no_scheme(
+        self, mocker: MockerFixture, connector: Callable[[str], ReaderConnector], scan: str
+    ) -> None:
+        """Ensure a driver's own form of a signed link, and its colour codes, reach no error.
+
+        An object store names what it asked for by its path and query alone,
+        which no rule about a URL finds, and deltalake colours its messages.
+        """
+        uri = "https://account.blob.core.windows.net/lake/events?sv=2021&sig=sig-do-not-print"
+        said = (
+            "\x1b[31mGeneric error\x1b[0m: 403 Forbidden "
+            "(location: lake/events/_delta_log?sv=2021&sig=sig-do-not-print)"
+        )
+        mocker.patch(f"veridelta.connectors.lakehouse.pl.{scan}", side_effect=RuntimeError(said))
+
+        with pytest.raises(ConnectorError) as exc_info:
+            connector(uri).connect()
+
+        assert str(exc_info.value).endswith(
+            "scan of 'https://account.blob.core.windows.net/lake/events' failed: "
+            "Generic error: 403 Forbidden (location: lake/events/_delta_log)"
+        )
 
     def test_it_connects_iceberg_via_scan_iceberg_and_returns_schema(
         self, mocker: MockerFixture, static_table: MagicMock
@@ -505,7 +547,7 @@ class TestLakehouseConnectors:
         assert "snapshot_id 99 not found" in str(info.value)
         assert "uv sync" not in str(info.value)
         assert info.value.quotes_data is True
-        assert isinstance(info.value.__cause__, pl.exceptions.ComputeError)
+        assert info.value.__cause__ is None
         assert "Iceberg scan of s3://lake/iceberg/events failed" in caplog.text
 
     def test_it_reports_a_delta_scan_failure_with_the_table_and_cause(
@@ -557,6 +599,23 @@ class TestLakehouseConnectors:
 
         with pytest.raises(ConnectorError, match=r"uv add 'veridelta\[iceberg\]'"):
             connector.connect()
+
+    def test_it_names_the_module_an_installed_iceberg_extra_lacks(
+        self, static_table: MagicMock
+    ) -> None:
+        """Ensure a missing pyarrow is named, where the extra itself is installed.
+
+        PyIceberg raises its own error from the one that names pyarrow.
+        """
+        error = ModuleNotFoundError("Could not load a FileIO")
+        error.__cause__ = ModuleNotFoundError("No module named 'pyarrow'", name="pyarrow")
+        static_table.side_effect = error
+        connector = IcebergConnector(_iceberg_config())
+
+        with pytest.raises(ConnectorError, match="could not import the module 'pyarrow'") as info:
+            connector.connect()
+
+        assert "not installed" not in str(info.value)
 
     def test_it_logs_the_scan_it_opened_without_storage_options(
         self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
@@ -701,8 +760,48 @@ def _read_database(
     return read
 
 
+class PanicException(BaseException):
+    """Stand in for the panic ConnectorX raises, which is no `Exception`.
+
+    Each extension built on PyO3 raises its own class of this name, apart from
+    Polars' own, when its Rust code panics.
+    """
+
+
 class TestDatabaseConnector:
     """Validate the connector that reads a database table or query into Polars."""
+
+    def test_it_reports_a_column_type_connectorx_stops_on(self, mocker: MockerFixture) -> None:
+        """Ensure a panic in ConnectorX is a connector error, not a traceback and exit code 1.
+
+        ConnectorX panics on a Postgres `interval` or `money` column. A panic
+        is no `Exception`, so the read let it through, and `veridelta run`
+        ended with a traceback and the exit code that means drift.
+        """
+        _read_database(mocker, side_effect=PanicException("not implemented: interval"))
+        uri = "postgresql://analyst@db.internal:5432/sales"
+        connector = DatabaseConnector(DatabaseConfig(uri=uri, query="SELECT * FROM spans"))
+
+        with pytest.raises(ConnectorError) as info:
+            connector.connect()
+
+        assert str(info.value) == (
+            f"Database read of the configured query from '{uri}' failed: not implemented: "
+            "interval. "
+            "ConnectorX stops this way on a column type it cannot read, such as a Postgres "
+            "interval or money column. Read the table through a query or a view that leaves "
+            "the column out or casts it to text."
+        )
+        assert info.value.__cause__ is None
+
+    def test_it_lets_an_interrupt_through(self, mocker: MockerFixture) -> None:
+        """Ensure Ctrl+C during a read stops the run, and is not reported as a failed read."""
+        _read_database(mocker, side_effect=KeyboardInterrupt())
+        uri = "postgresql://analyst@db.internal:5432/sales"
+        connector = DatabaseConnector(DatabaseConfig(uri=uri, query="SELECT * FROM spans"))
+
+        with pytest.raises(KeyboardInterrupt):
+            connector.connect()
 
     def test_it_reads_a_table_with_its_name_quoted(self, mocker: MockerFixture) -> None:
         """Ensure a table is read with each segment of its name quoted for the database."""
@@ -919,8 +1018,9 @@ class TestDatabaseConnector:
         read.assert_not_called()
 
     def test_it_explains_missing_pyarrow_as_the_extra(self, mocker: MockerFixture) -> None:
-        """Ensure a partial install reads as the same install hint, not an import trace."""
-        _read_database(mocker, side_effect=ModuleNotFoundError("No module named 'pyarrow'"))
+        """Ensure a partial install names pyarrow and the install hint, not an import trace."""
+        absent = ModuleNotFoundError("No module named 'pyarrow'", name="pyarrow")
+        _read_database(mocker, side_effect=absent)
         connector = DatabaseConnector(
             DatabaseConfig(uri="postgresql://analyst@db.internal/sales", table="t")
         )
@@ -928,6 +1028,7 @@ class TestDatabaseConnector:
         with pytest.raises(ConnectorError, match=r"uv add 'veridelta\[database\]'") as info:
             connector.connect()
 
+        assert "could not import the module 'pyarrow'" in str(info.value)
         assert info.value.__cause__ is None
 
     def test_it_refuses_a_table_for_a_scheme_it_cannot_quote(self, mocker: MockerFixture) -> None:
@@ -1513,9 +1614,13 @@ def _postgres_session(password: str | None = None) -> PostgresPushdownSession:
     )
 
 
-def _setting(value: str) -> pl.DataFrame:
-    """Return the one-row result of the literal-rules check."""
-    return pl.DataFrame({"value": [value]})
+def _setting(
+    literals: str, *, float_digits: str = "1", date_style: str = "ISO, MDY"
+) -> pl.DataFrame:
+    """Return the one-row result of the session check, as a default server answers it."""
+    return pl.DataFrame(
+        {"literals": [literals], "float_digits": [float_digits], "date_style": [date_style]}
+    )
 
 
 _TSQL_URI = "mssql://analyst@db.internal:1433/sales?encrypt=true"
@@ -1755,8 +1860,20 @@ class TestPostgresPushdownSession:
         _postgres_session().connect()
 
         read.assert_called_once_with(
-            "SELECT current_setting('standard_conforming_strings') AS value", _POSTGRES_URI
+            "SELECT current_setting('standard_conforming_strings') AS literals, "
+            "current_setting('extra_float_digits') AS float_digits, "
+            "current_setting('DateStyle') AS date_style",
+            _POSTGRES_URI,
         )
+
+    def test_the_session_check_is_written_in_the_sql_module(self, mocker: MockerFixture) -> None:
+        """Ensure the settings statement comes from `connectors/sql.py`, where all SQL is assembled."""
+        read = _read_database(mocker, return_value=_setting("on"))
+
+        _postgres_session().connect()
+
+        read.assert_called_once_with(compile_postgres_session_check(), _POSTGRES_URI)
+        assert "current_setting" not in inspect.getsource(database)
 
     def test_it_refuses_a_server_that_reads_backslashes_as_escapes(
         self, mocker: MockerFixture
@@ -1771,6 +1888,45 @@ class TestPostgresPushdownSession:
 
         with pytest.raises(ConnectorError, match="standard_conforming_strings is off"):
             _postgres_session().connect()
+
+    @pytest.mark.parametrize("digits", ["0", "-15"])
+    def test_it_refuses_a_session_that_rounds_a_float_written_as_text(
+        self, mocker: MockerFixture, digits: str
+    ) -> None:
+        """Ensure two floats can never become one text under `cast_to: String` or `pad_zeros`.
+
+        With `extra_float_digits` at 0, Postgres writes `0.1 + 0.2` as `0.3`,
+        so the pair matched in place where a local run reports it.
+        """
+        _read_database(mocker, return_value=_setting("on", float_digits=digits))
+
+        with pytest.raises(ConnectorError, match=f"extra_float_digits is {digits} on Postgres"):
+            _postgres_session().connect()
+
+    @pytest.mark.parametrize("digits", ["1", "3"])
+    def test_it_takes_a_session_that_writes_every_digit_of_a_float(
+        self, mocker: MockerFixture, digits: str
+    ) -> None:
+        """Ensure the default and any higher setting pass the check."""
+        _read_database(mocker, return_value=_setting("on", float_digits=digits))
+
+        _postgres_session().connect()
+
+    @pytest.mark.parametrize("style", ["German, DMY", "SQL, MDY", "Postgres, DMY"])
+    def test_it_refuses_a_session_that_writes_dates_in_another_style(
+        self, mocker: MockerFixture, style: str
+    ) -> None:
+        """Ensure a date written as text reads `2026-01-05`, as a local run writes it."""
+        _read_database(mocker, return_value=_setting("on", date_style=style))
+
+        with pytest.raises(ConnectorError, match="DateStyle is not ISO on Postgres"):
+            _postgres_session().connect()
+
+    def test_it_takes_the_iso_style_in_any_field_order(self, mocker: MockerFixture) -> None:
+        """Ensure the day and month order, which ISO output ignores, does not fail the check."""
+        _read_database(mocker, return_value=_setting("on", date_style="ISO, DMY"))
+
+        _postgres_session().connect()
 
     def test_it_runs_each_statement_as_one_read(self, mocker: MockerFixture) -> None:
         """Ensure a statement reaches ConnectorX as written and returns its rows lazily."""
@@ -1810,6 +1966,86 @@ class TestPostgresPushdownSession:
         assert info.value.__cause__ is None
         assert _DATABASE_SECRET not in "".join(traceback.format_exception(info.value))
         assert quote(_DATABASE_SECRET, safe="") not in str(info.value)
+
+    def test_a_failed_statement_that_reads_rows_leaves_out_what_postgres_said(
+        self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Ensure a cell Postgres quotes reaches no error and no shared log.
+
+        Postgres names the value a cast cannot read, as in `invalid input
+        syntax for type bigint: "1.5"`. The error printed it on stderr and in
+        the `--json` error, where a local run names a column and a count.
+        """
+        read = _read_database(mocker, return_value=_setting("on"))
+        session = _postgres_session(_DATABASE_SECRET)
+        session.connect()
+        encoded = quote(_DATABASE_SECRET, safe="")
+        read.side_effect = RuntimeError(
+            f'db error: ERROR: invalid input syntax for type bigint: "cell-1.5" {encoded}'
+        )
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="veridelta.connectors"),
+            pytest.raises(ConnectorError) as info,
+        ):
+            session.execute_pushdown("SELECT 1", query_type="added")
+
+        assert str(info.value) == (
+            "Postgres added statement on 'postgresql://analyst@db.internal:5432/sales' "
+            "failed. The database's own message can quote a value from the data or part of "
+            "the statement, so this error leaves it out. The 'veridelta.connectors' logger "
+            "records it at DEBUG."
+        )
+        assert info.value.quotes_data is False
+        shared = [r.getMessage() for r in caplog.records if r.levelno > logging.DEBUG]
+        assert not any("cell-1.5" in line for line in shared)
+        debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+        assert any('invalid input syntax for type bigint: "cell-1.5" ***' in m for m in debug)
+        assert _DATABASE_SECRET not in caplog.text
+        assert encoded not in caplog.text
+
+    def test_a_probe_connectorx_stops_on_is_a_connector_error(self, mocker: MockerFixture) -> None:
+        """Ensure a panic on a column type ConnectorX cannot read ends as a connector error."""
+        read = _read_database(mocker, return_value=_setting("on"))
+        session = _postgres_session()
+        session.connect()
+        read.side_effect = PanicException("not implemented: interval")
+
+        with pytest.raises(ConnectorError) as info:
+            session.execute_pushdown("SELECT * FROM spans WHERE 1 = 0", query_type="schema")
+
+        assert str(info.value) == (
+            f"Postgres schema statement on '{_POSTGRES_URI}' failed: not implemented: interval. "
+            "ConnectorX stops this way on a column type it cannot read, such as a Postgres "
+            "interval or money column. Read the table through a query or a view that leaves "
+            "the column out or casts it to text."
+        )
+        assert info.value.__cause__ is None
+
+    def test_an_interrupt_during_a_statement_goes_through(self, mocker: MockerFixture) -> None:
+        """Ensure Ctrl+C during a statement stops the run, and is not reported as a failure."""
+        read = _read_database(mocker, return_value=_setting("on"))
+        session = _postgres_session()
+        session.connect()
+        read.side_effect = KeyboardInterrupt()
+
+        with pytest.raises(KeyboardInterrupt):
+            session.execute_pushdown("SELECT 1")
+
+    def test_a_failed_check_of_the_server_says_what_postgres_said(
+        self, mocker: MockerFixture
+    ) -> None:
+        """Ensure a refused login or a missing database still reads as one."""
+        _read_database(mocker, side_effect=RuntimeError('database "sales" does not exist'))
+
+        with pytest.raises(ConnectorError) as info:
+            _postgres_session().connect()
+
+        assert str(info.value) == (
+            "Postgres settings statement on 'postgresql://analyst@db.internal:5432/sales' "
+            'failed: database "sales" does not exist'
+        )
+        assert info.value.quotes_data is True
 
     def test_it_explains_a_missing_extra_before_connecting(self, mocker: MockerFixture) -> None:
         """Ensure a missing ConnectorX names the extra and never reaches Polars."""

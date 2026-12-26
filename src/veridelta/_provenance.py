@@ -9,23 +9,42 @@ changed, and builds the CI run's URL from the variables GitHub Actions sets.
 Git and GitHub keep who declared a rule and who approved a run; the hashes and
 the commit tie a verdict to them.
 
+It also names what was compared and what computed the verdict: each side by
+its type and its name without anything secret, the primary keys, the engine
+and its SQL dialect, and the Python, Polars, and platform that ran. `finished`
+stamps the time the comparison ended. The names do not fingerprint the data.
+
 Nothing here fails a run. A missing git, a folder outside a repository, or an
 unset variable leaves its field empty. A variable outside its expected shape
 is treated as unset, so the record never links anywhere but GitHub's run page.
 """
 
 import os
+import platform
 import re
 import subprocess
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 from urllib.parse import urlsplit
 
+import polars as pl
+
 from veridelta import __version__
-from veridelta.models import HashedFile, RunProvenance
+from veridelta._warehouses import check_backend_pairing
+from veridelta.exceptions import VerideltaError
+from veridelta.models import (
+    ComparedSide,
+    DiffConfig,
+    DiffResult,
+    HashedFile,
+    RunProvenance,
+    SourceRef,
+)
+from veridelta.telemetry import side_name
 
 _GIT_TIMEOUT_SECONDS: Final = 5.0
 """How long one git command may take before its field is left empty."""
@@ -58,8 +77,11 @@ def collect_provenance(
     *,
     started_at: datetime,
     environ: Mapping[str, str] | None = None,
+    diff: DiffConfig | None = None,
+    source: SourceRef | None = None,
+    target: SourceRef | None = None,
 ) -> RunProvenance:
-    """Record what a run read and where it ran.
+    """Record what a run read, what it compares, and where it runs.
 
     Args:
         config_path (str | None): The configuration file as given, or None for
@@ -68,22 +90,77 @@ def collect_provenance(
         started_at (datetime): When the run started, with its time zone.
         environ (Mapping[str, str] | None): The environment to read GitHub
             Actions' variables from. None reads the process's own.
+        diff (DiffConfig | None): The comparison settings, for the primary
+            keys. None leaves them empty.
+        source (SourceRef | None): The source side, for its type and name.
+        target (SourceRef | None): The target side. The engine and its dialect
+            are recorded when both sides are given.
 
     Returns:
-        RunProvenance: The hashes, the commit, and the CI run, each empty when
-            its source is missing.
+        RunProvenance: The hashes, the commit, the CI run, the sides, the
+            keys, the engine, and the versions, each empty when its source is
+            missing. `finished_at` stays empty until `finished` stamps it.
     """
     environment = os.environ if environ is None else environ
     commit_sha, working_tree_clean = _git_state(environment)
+    engine, dialect = _engine(source, target)
     return RunProvenance(
         veridelta_version=__version__,
         started_at=started_at,
+        source=_compared(source),
+        target=_compared(target),
+        primary_keys=None if diff is None else tuple(diff.primary_keys),
+        engine=engine,
+        dialect=dialect,
+        python_version=platform.python_version(),
+        polars_version=pl.__version__,
+        platform=platform.platform(),
         config_file=_hashed_file(config_path),
         baseline_file=_hashed_file(baseline_path),
         commit_sha=commit_sha,
         working_tree_clean=working_tree_clean,
         ci_run_url=_ci_run_url(environment),
     )
+
+
+def finished(result: DiffResult, at: datetime) -> DiffResult:
+    """Stamp the time a comparison ended on its run record.
+
+    Args:
+        result (DiffResult): The completed comparison.
+        at (datetime): When it ended, with its time zone.
+
+    Returns:
+        DiffResult: The result with `finished_at` set on its run record, or the
+            result itself when it carries no record.
+    """
+    record = result.summary.provenance
+    if record is None:
+        return result
+    stamped = record.model_copy(update={"finished_at": at})
+    return replace(result, summary=result.summary.model_copy(update={"provenance": stamped}))
+
+
+def _compared(side: SourceRef | None) -> ComparedSide | None:
+    """Name one side by its type and its path or table, without anything secret."""
+    return None if side is None else ComparedSide(type=side.type, name=side_name(side))
+
+
+def _engine(
+    source: SourceRef | None, target: SourceRef | None
+) -> tuple[Literal["local", "pushdown"] | None, str | None]:
+    """Return the engine a pair runs on, and the SQL dialect of a pushdown pair.
+
+    A missing side leaves both empty, and so does a pair no engine can
+    compare: the run refuses that pair next, with its own error.
+    """
+    if source is None or target is None:
+        return None, None
+    try:
+        pair = check_backend_pairing(source, target)
+    except VerideltaError:
+        return None, None
+    return ("local", None) if pair is None else ("pushdown", pair.warehouse.dialect.value)
 
 
 def _hashed_file(path: str | None) -> HashedFile | None:

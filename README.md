@@ -24,11 +24,11 @@ It runs on [Polars](https://pola.rs/). Read the [documentation](https://veridelt
 ## Features
 
 - **Declared rules.** Tolerances, null sentinels, regular expressions, value maps, date parsing, casts, and fuzzy text matching apply in nine fixed stages. Nothing is forgiven unless a rule says so, and `strict_types` fails a column whose type drifts. [What rules cannot do](https://veridelta.github.io/veridelta/rules/#what-rules-cannot-do) lists the checks they leave out, such as arithmetic and comparing two columns.
-- **Comparison inside the warehouse.** Two tables in one Snowflake, Databricks, or BigQuery warehouse are compared where they are stored, as are two Postgres, SQL Server, Redshift, or DuckDB tables that set `pushdown`. The rules compile to SQL, and only counts and keys come back. [Pushdown](https://veridelta.github.io/veridelta/pushdown/) lists the exceptions and the services the SQL has run in.
-- **Many sources.** CSV, Parquet, JSON, NDJSON, Arrow, Avro, and Excel files, Delta Lake and Iceberg tables, DuckDB files and MotherDuck databases, and Postgres, MySQL, SQL Server, Oracle, SQLite, and other databases. Files and tables are scanned lazily where Polars can.
+- **Comparison inside the warehouse.** Two tables in one Snowflake, Databricks, or BigQuery warehouse are compared where they are stored, as are two Postgres, SQL Server, Redshift, or DuckDB tables that set `pushdown`. The rules compile to SQL, and only counts and keys come back. The SQL has not yet run against a live Snowflake, Databricks, BigQuery, Redshift, or Synapse service. [Pushdown](https://veridelta.github.io/veridelta/pushdown/) lists the exceptions and the services the SQL has run in.
+- **Many sources.** CSV, Parquet, JSON, NDJSON, Arrow, Avro, and Excel files, Delta Lake and Iceberg tables, DuckDB files and MotherDuck databases, and Postgres, MySQL, SQL Server, Oracle, SQLite, and other databases. Oracle, and reads from object storage such as `s3://`, are tested without a live service. Files and tables are scanned lazily where Polars can, and the comparison joins them in memory.
 - **Built for CI.** Exit codes, a JSON summary, a standalone HTML report, a Markdown summary for pull requests, OpenTelemetry metrics, and files of the rows that differ. A GitHub Action posts the summary on each pull request, and a GitLab CI template on each merge request when it has a token.
 - **Checks before a run.** `veridelta validate` reports what would stop a run without reading any rows, and a JSON Schema gives editors completion for configuration files.
-- **For AI agents.** An agent runs the same checks and comparisons through the command line, or through `veridelta mcp`, a Model Context Protocol server that reads files only from the folders you name. [AI agents](https://veridelta.github.io/veridelta/agents/) gives the steps.
+- **For AI agents.** An agent runs the same checks and comparisons through the command line, or through `veridelta mcp`, a Model Context Protocol server that reads files only from the folders you name. The server is experimental, outside any stability promise, and its [threat model](https://veridelta.github.io/veridelta/agents/#threat-model) says what it protects. [AI agents](https://veridelta.github.io/veridelta/agents/) gives the steps.
 
 ## Status
 
@@ -36,9 +36,12 @@ Veridelta is in alpha, so a minor version can still change the configuration or 
 
 ## Install
 
+Veridelta needs Python 3.11 or later. On Python 3.10, pip installs release 0.11.1, the last one that ran there, with no warning, and these pages do not describe it. Install with pip, or run one comparison with uvx, which installs nothing:
+
 ```bash
-uv add veridelta                # or: pip install veridelta
-uv add 'veridelta[snowflake]'   # extras: snowflake, databricks, bigquery, delta, iceberg, database, duckdb, excel, fuzzy, mcp, all
+pip install veridelta                             # in a uv project: uv add veridelta
+pip install 'veridelta[snowflake]'                # extras: snowflake, databricks, bigquery, delta, iceberg, database, duckdb, excel, fuzzy, mcp, all
+uvx veridelta run before.csv after.csv --key id   # one run, with nothing installed
 ```
 
 ## Quick start
@@ -67,6 +70,8 @@ Two files that need no rules need no configuration file either. Name them and th
 veridelta run legacy.csv modern.csv --key id
 ```
 
+The two files must hold the same columns. A column in one file only stops the run, and the error names the column and [the ways to go on](https://veridelta.github.io/veridelta/configuration/#schema-mode).
+
 Rules say what counts as a match, column by column. This file forgives one percent on a total and compares phone numbers on their digits alone:
 
 ```yaml
@@ -82,7 +87,7 @@ rules:
     regex_replace: {"[^0-9]": ""}
 ```
 
-In Python, `DiffEngine` compares two `LazyFrame`s with the same settings a file holds:
+In Python, `DiffEngine` compares two `LazyFrame`s with the same settings a file holds. It compares the frames as they are typed, so pass a CSV or JSON Lines file as a `SourceConfig` to `DiffEngine.run_from_configs`, which [types it by every value](https://veridelta.github.io/veridelta/sources/#how-csv-types-are-read), where `pl.scan_csv` reads `00123` as `123`:
 
 ```python
 import polars as pl

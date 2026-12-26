@@ -24,9 +24,11 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final, Literal
 
 import polars as pl
+from packaging.version import Version
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+    from pathlib import Path
 
     from veridelta.models import DiffConfig, DiffResult
 
@@ -38,6 +40,37 @@ ROWS: Final = 60
 
 LEGACY_FORMAT: Final = "%d/%m/%Y %H:%M"
 """How a legacy system writes `placed_at` as text."""
+
+FILE_WRITERS: Final[dict[str, Callable[[pl.DataFrame, Path], object]]] = {
+    "csv": lambda frame, path: frame.write_csv(path),
+    "parquet": lambda frame, path: frame.write_parquet(path),
+    "json": lambda frame, path: frame.write_json(path),
+    "ndjson": lambda frame, path: frame.write_ndjson(path),
+    "arrow": lambda frame, path: frame.write_ipc(path),
+    "avro": lambda frame, path: frame.rechunk().write_avro(path),
+    "excel": lambda frame, path: frame.write_excel(path),
+}
+"""How Polars writes a frame in each format a file side reads.
+
+A frame goes to Avro in one chunk: Polars before 2.0 writes a frame of two
+chunks, as a table with appended rows is, as a file that no reader takes.
+"""
+
+JSON_READS_A_DATE: Final = Version(pl.__version__) >= Version("1.41.0")
+"""Whether Polars reads a JSON string as the `Date` that `schema_overrides` names.
+
+Polars 1.39 and 1.40 fail on it, so on them a JSON file cannot hold a date as
+a date, and a case that needs one is skipped for that format.
+"""
+
+A_JSON_FILE_HOLDS_NO_DATE: Final = (
+    "Polars before 1.41 reads no JSON string as the Date its options name, so the file "
+    "cannot hold a date as a date."
+)
+"""Why a case with a date column is skipped for a JSON file on those versions."""
+
+FILE_SUFFIXES: Final = {"excel": "xlsx"}
+"""The suffix of a format whose files are not named after it."""
 
 _SCHEMA: Final = {
     KEY: pl.Int64(),
@@ -144,27 +177,51 @@ def change(
     *,
     forgiven: bool = False,
     same_rows_as: int | None = None,
+    in_source: bool = False,
 ) -> Seed:
-    """Change one target column on `count` rows.
+    """Change one column on `count` rows, in the target unless `in_source` is set.
 
     Args:
         column (str): The column to change.
         count (int): Rows to change.
-        value (Callable[[], pl.Expr]): Builds the new target value.
+        value (Callable[[], pl.Expr]): Builds the new value.
         name (str): What the change is, for failure messages.
         forgiven (bool): Whether the case's rules should forgive it.
         same_rows_as (int | None): Index of an earlier seed whose rows to reuse.
+        in_source (bool): Whether to change the source instead of the target.
 
     Returns:
         Seed: The change.
     """
+
+    def apply(
+        source: pl.DataFrame, target: pl.DataFrame, keys: list[int]
+    ) -> tuple[pl.DataFrame, pl.DataFrame]:
+        if in_source:
+            return _set(source, keys, column, value()), target
+        return source, _set(target, keys, column, value())
+
     return Seed(
         name,
         count,
         "forgiven" if forgiven else "changed",
-        lambda source, target, keys: (source, _set(target, keys, column, value())),
+        apply,
         column=column,
         same_rows_as=same_rows_as,
+    )
+
+
+def both(column: str, count: int, source: object, target: object, name: str) -> Seed:
+    """Write one value on each side of `count` rows, which no rule of the case forgives."""
+    return Seed(
+        name,
+        count,
+        "changed",
+        lambda left, right, keys: (
+            _set(left, keys, column, pl.lit(source, dtype=left.schema[column])),
+            _set(right, keys, column, pl.lit(target, dtype=right.schema[column])),
+        ),
+        column=column,
     )
 
 
@@ -222,6 +279,8 @@ class Reshape:
             reshape to those it compares with it.
         renamed (tuple[str, str] | None): A source column and the target name
             it is now compared and reported under.
+        first (bool): Whether it applies before the seeds, so that a seed
+            writes what the column's new type holds.
     """
 
     name: str
@@ -229,6 +288,42 @@ class Reshape:
     changes: str | None = None
     compared: Callable[[frozenset[str]], frozenset[str]] = lambda columns: columns
     renamed: tuple[str, str] | None = None
+    first: bool = False
+
+
+def stored_as(column: str, source: pl.Expr | None, target: pl.Expr | None, name: str) -> Reshape:
+    """Store a column another way on either side before the seeds, with no value lost.
+
+    Two systems often hold one column in two types: a number as text, a
+    timestamp as a date. Every value still stands for what it did, so a run
+    that converts the target must find no difference until a seed makes one.
+
+    Args:
+        column (str): The column to store another way.
+        source (pl.Expr | None): The source's new values, or None to keep them.
+        target (pl.Expr | None): The target's new values, or None to keep them.
+        name (str): What the two sides now hold, for failure messages.
+
+    Returns:
+        Reshape: The change, applied before the seeds.
+    """
+    return Reshape(
+        name,
+        lambda left, right: (
+            left if source is None else left.with_columns(source.alias(column)),
+            right if target is None else right.with_columns(target.alias(column)),
+        ),
+        first=True,
+    )
+
+
+def empty_source(column: str) -> Reshape:
+    """Leave the source's column without a value or a type, as a file reader does for an empty one."""
+    return Reshape(
+        f"source {column} holds no value and no type",
+        lambda source, target: (source.with_columns(pl.lit(None).alias(column)), target),
+        changes=column,
+    )
 
 
 def legacy_dates(*, forgiven: bool) -> Reshape:
@@ -321,10 +416,16 @@ class Case:
         name (str): The test id.
         config (DiffConfig): What the run declares.
         seeds (tuple[Seed, ...]): Drift applied to disjoint rows, in order.
-        reshapes (tuple[Reshape, ...]): Whole-column changes after the seeds.
+        reshapes (tuple[Reshape, ...]): Whole-column changes, after the seeds
+            unless a reshape says it comes first.
         ignored (frozenset[str]): Columns the configuration leaves out.
         pushdown_refuses (str | None): The column pushdown refuses to compare,
             when the case holds a pair of types only a local run converts.
+        not_held_by (Mapping[str, str]): The file formats and the parity
+            backends that cannot hold the case, each with the reason: what the
+            file loses of a seed as Polars writes it, or what a local read of
+            the backend's table loses, so that a run of two such files or
+            tables has no such drift to report.
     """
 
     name: str
@@ -333,6 +434,7 @@ class Case:
     reshapes: tuple[Reshape, ...] = ()
     ignored: frozenset[str] = field(default_factory=frozenset)
     pushdown_refuses: str | None = None
+    not_held_by: Mapping[str, str] = field(default_factory=dict[str, str])
 
     def build(self, seed: int = 7) -> SeededPair:
         """Seed a clean table and record what the seeds should report.
@@ -345,6 +447,9 @@ class Case:
         """
         source = clean_table(seed=seed)
         target = source.clone()
+        for reshape in self.reshapes:
+            if reshape.first:
+                source, target = reshape.apply(source, target)
         keys = _Keys(seed)
         draft = _Draft()
         for entry in self.seeds:
@@ -354,6 +459,8 @@ class Case:
 
         compared = frozenset(_SCHEMA) - {KEY} - self.ignored
         for reshape in self.reshapes:
+            if reshape.first:
+                continue
             source, target = reshape.apply(source, target)
             compared = reshape.compared(compared)
             draft.reshape(reshape, set(source[KEY].to_list()) & set(target[KEY].to_list()))

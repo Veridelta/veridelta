@@ -8,7 +8,8 @@ stdout. So `veridelta run --json | jq` needs no filtering, and the rules that
 `veridelta crosswalk` and `veridelta suggest` print can be redirected straight into a file. Under
 `--json`, a command that cannot finish prints its error there as one JSON
 object, and exits with `EXIT_ERROR` rather than the code for drift. With
-`--verbose`, Veridelta's own log records join the progress on stderr.
+`--verbose`, Veridelta's own log records join the progress on stderr. A run
+prints its warnings about a rule or a setting it skips there without the flag.
 """
 
 import argparse
@@ -21,12 +22,10 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
-
-from polars.exceptions import PanicException
+from typing import TYPE_CHECKING, Final, get_args
 
 from veridelta import __version__
-from veridelta._provenance import collect_provenance
+from veridelta._provenance import collect_provenance, finished
 from veridelta._terminal import printable, printable_text, printable_yaml
 from veridelta.config import config_json_schema, files_config, load_config
 from veridelta.engine import (
@@ -35,9 +34,9 @@ from veridelta.engine import (
     DEFAULT_MIN_SUPPORT,
     DiffEngine,
 )
-from veridelta.exceptions import ConfigError, VerideltaError
+from veridelta.exceptions import ConfigError, VerideltaError, is_panic
 from veridelta.mcp_server import DEFAULT_ROW_CAP, Settings, allowed_host, serve
-from veridelta.models import Baseline
+from veridelta.models import Baseline, SchemaMode
 from veridelta.outputs import OUTPUTS, error_report, output_json_schema, validation_report
 from veridelta.report import DEFAULT_MAX_ROWS, write_html, write_markdown
 from veridelta.telemetry import send_otlp_metrics, write_otlp_metrics
@@ -61,7 +60,7 @@ DEFAULT_CONFIG = "veridelta.yaml"
 """The configuration file a command reads when `-c` names none."""
 
 _LOG_FORMAT = "%(levelname)s %(name)s: %(message)s"
-"""How `--verbose` prints a record: its level, the logger that wrote it, and the message."""
+"""How a log record prints: its level, the logger that wrote it, and the message."""
 
 
 def _progress(message: str, *, quiet: bool) -> None:
@@ -79,23 +78,26 @@ class _PrintableFormatter(logging.Formatter):
 
 
 @contextmanager
-def _verbose_logging(enabled: bool) -> Generator[None, None, None]:
-    """Print Veridelta's own log records to stderr at INFO while a command runs.
+def _logging(*, verbose: bool, warnings: bool) -> Generator[None, None, None]:
+    """Print Veridelta's own log records to stderr while a command runs.
 
-    Only the `veridelta` logger gets the handler, so the drivers' loggers stay
-    quiet. The handler is built here, so it writes to the `sys.stderr` of the
-    moment. Removing it afterwards means a second command in the same process
-    prints each record once.
+    With `verbose`, the `veridelta` logger prints at INFO. Otherwise, with
+    `warnings`, the `veridelta.engine` logger prints its warnings: a rule or a
+    setting the comparison skips, which names columns and settings and no
+    value. Only Veridelta's loggers get the handler, so the drivers' loggers
+    stay quiet. The handler is built here, so it writes to the `sys.stderr` of
+    the moment. Removing it afterwards means a second command in the same
+    process prints each record once.
     """
-    if not enabled:
+    if not (verbose or warnings):
         yield
         return
-    logger = logging.getLogger("veridelta")
+    logger = logging.getLogger("veridelta" if verbose else "veridelta.engine")
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(_PrintableFormatter(_LOG_FORMAT))
     level = logger.level
     logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
+    logger.setLevel(logging.INFO if verbose else logging.WARNING)
     try:
         yield
     finally:
@@ -167,6 +169,10 @@ def _host(text: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
+_TWO_FILES: Final = "FILE arguments and --key"
+"""What holds the settings of a `run` on two files, as an error's advice names it."""
+
+
 def _report_failure(
     exc: BaseException, *, as_json: bool, settings: str = "configuration file"
 ) -> int:
@@ -186,13 +192,22 @@ def _report_failure(
             f"\nConfiguration Error\n{exc}\n\nThis is a problem with the {settings}, "
             "not with the data. Correct the setting above and run again."
         )
+        if settings == _TWO_FILES and "a rule with" in str(exc):
+            # A schema error names the settings that pair or leave out a column,
+            # and two FILE arguments hold none of them but the schema mode.
+            message += (
+                " A rule, and normalize_column_names, go in a configuration file, which "
+                "veridelta run -c reads. With two FILE arguments, --schema-mode alone applies."
+            )
     elif isinstance(exc, VerideltaError):
         message = f"\n{type(exc).__name__}\n{exc}"
     else:
         # Anything reaching here came from Polars or a driver, where the message
-        # alone rarely says what the user should do about it.
+        # alone rarely says what the user should do about it. It can quote a
+        # signed link, so it is printed as `--json` holds it, with no query.
+        unread = error_report(exc)["error"]["message"]
         message = (
-            f"\nUnexpected System Error\n{type(exc).__name__}: {exc}\n\nThis is a bug or "
+            f"\nUnexpected System Error\n{type(exc).__name__}: {unread}\n\nThis is a bug or "
             "an unsupported input. Please report it at "
             f"https://github.com/Veridelta/veridelta/issues with the {settings} "
             "and this message."
@@ -211,6 +226,8 @@ def _file_arguments_problem(args: argparse.Namespace) -> str | None:
         return "compare two FILE arguments or the configuration file -c names, not both"
     if keys and not files:
         return "--key names the key of two FILE arguments; a configuration file sets primary_keys"
+    if args.schema_mode and not files:
+        return "--schema-mode applies to two FILE arguments; a configuration file sets schema_mode"
     if files and len(files) != 2:
         return f"name two files, the source and then the target, not {len(files)}"
     if files and not keys:
@@ -227,7 +244,7 @@ def _run_configs(
     """
     if args.files:
         source, target = args.files
-        return (None, *files_config(source, target, args.key))
+        return (None, *files_config(source, target, args.key, schema_mode=args.schema_mode))
     path = str(args.config or DEFAULT_CONFIG)
     _progress(f"Loading configuration from {path}...", quiet=quiet)
     return (path, *load_config(path))
@@ -264,11 +281,19 @@ def _compare(args: argparse.Namespace) -> int:
 
         baseline = None if args.baseline is None else Baseline.read(args.baseline)
         baseline_path = None if args.baseline is None else str(args.baseline)
-        provenance = collect_provenance(config_path, baseline_path, started_at=started_at)
+        provenance = collect_provenance(
+            config_path,
+            baseline_path,
+            started_at=started_at,
+            diff=diff_config,
+            source=source_config,
+            target=target_config,
+        )
         _progress("Comparing...", quiet=quiet)
         result = DiffEngine.run_from_configs(
             diff_config, source_config, target_config, baseline=baseline, provenance=provenance
         )
+        result = finished(result, datetime.now(UTC))
         summary = result.summary
 
         if not args.json:
@@ -320,7 +345,7 @@ def _compare(args: argparse.Namespace) -> int:
         return EXIT_MATCH if summary.is_match else EXIT_MISMATCH
 
     except Exception as exc:
-        settings = "FILE arguments and --key" if args.files else "configuration file"
+        settings = _TWO_FILES if args.files else "configuration file"
         return _report_failure(exc, as_json=bool(args.json), settings=settings)
 
 
@@ -657,6 +682,14 @@ def _add_run_arguments(run_parser: argparse.ArgumentParser) -> None:
         help="A primary key column of the two FILE arguments. Repeat it for a key of "
         "several columns.",
     )
+    run_parser.add_argument(
+        "--schema-mode",
+        choices=get_args(SchemaMode),
+        metavar="MODE",
+        help="Which columns the two FILE arguments must share: exact (the default), "
+        "allow_additions, allow_removals, or intersection, which compares the columns "
+        "both files have and reports the rest.",
+    )
     _add_output_flags(
         run_parser,
         json_help="Print the summary as JSON on stdout instead of a formatted report, or the "
@@ -775,8 +808,9 @@ def _add_validate_arguments(validate_parser: argparse.ArgumentParser) -> None:
         "--schemas",
         action="store_true",
         help=(
-            "Also connect, read each side's columns (never its rows), and check the rules "
-            "against them."
+            "Also connect, read each side's columns, and check the rules against them. A "
+            "table is probed without its rows. A CSV, JSON, JSON Lines, Excel, or Avro file "
+            "is read whole, since its values decide its columns."
         ),
     )
     validate_parser.add_argument(
@@ -952,13 +986,17 @@ def main() -> None:
         "schema": schema,
         "mcp": mcp,
     }
-    # `schema` reads no configuration and logs nothing, so it has no `--verbose`.
-    with _verbose_logging(getattr(args, "verbose", False)):
+    # `schema` reads no configuration and logs nothing, so it has no `--verbose`. Only a
+    # run warns unasked: `suggest` tries rules of its own, each of which draws a warning,
+    # and the server's stderr belongs to the program that started it.
+    with _logging(verbose=getattr(args, "verbose", False), warnings=args.command == "run"):
         try:
             code = commands[args.command](args)
-        except PanicException as exc:
-            # A panic in Polars is no `Exception`, so no command catches it, and an
-            # uncaught one would exit 1, the code for drift.
+        except BaseException as exc:
+            # A panic in Polars or in a driver is no `Exception`, so no command catches
+            # it, and an uncaught one would exit 1, the code for drift.
+            if not is_panic(exc):
+                raise
             code = _report_failure(exc, as_json=bool(getattr(args, "json", False)))
     sys.exit(code)
 

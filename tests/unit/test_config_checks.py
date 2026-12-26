@@ -157,7 +157,8 @@ class TestConfigChecks:
             (
                 "error",
                 f"Reading the source needs the optional '{extra}' extra, which is not "
-                f"installed. Install it with: uv add 'veridelta[{extra}]'",
+                f"installed. Install it with: pip install 'veridelta[{extra}]', or with uv: "
+                f"uv add 'veridelta[{extra}]'",
             )
         ]
 
@@ -227,7 +228,8 @@ class TestConfigChecks:
             (
                 "error",
                 f"Reading the source and target needs the optional '{extra}' extra, which "
-                f"is not installed. Install it with: uv add 'veridelta[{extra}]'",
+                f"is not installed. Install it with: pip install 'veridelta[{extra}]', or with "
+                f"uv: uv add 'veridelta[{extra}]'",
             )
         ]
 
@@ -265,7 +267,7 @@ class TestConfigChecks:
         [(severity, message)] = _check(_CSV, _PARQUET, rules=rules)
 
         assert severity == "error"
-        assert message.startswith("rules[0] regex_replace pattern '(?<=Mr)\\\\.' does not")
+        assert message.startswith("rules[0] regex_replace pattern '(?<=Mr)\\.' does not")
         assert "look-around" in message
 
     def test_it_warns_about_that_regex_on_a_warehouse_run(self) -> None:
@@ -358,7 +360,7 @@ class TestConfigChecks:
         target = DatabaseConfig(uri=uri, table="public.tgt", pushdown=True)
         rules = [
             DiffRule(column_names=["code"], regex_replace={"(a)": "$1"}),
-            DiffRule(column_names=["code"], regex_replace={"-": ""}),
+            DiffRule(column_names=["sku"], regex_replace={"-": ""}),
             DiffRule(column_names=["ratio"], cast_to="String"),
         ]
 
@@ -435,7 +437,7 @@ class TestConfigChecks:
         mocker.patch("veridelta._matching.rapidfuzz_distance", None)
         rules = [
             DiffRule(column_names=["name"], regex_replace={"(?<=Mr)\\.": ""}),
-            DiffRule(column_names=["name"], max_levenshtein_distance=1),
+            DiffRule(column_names=["city"], max_levenshtein_distance=1),
         ]
         local = DiffEngine.check_configs(
             DiffConfig(primary_keys=["id"], rules=rules), _CSV, _PARQUET
@@ -535,7 +537,7 @@ class TestLiveSchemaChecks:
         """Ensure a misspelled rule name is reported, since that rule would forgive nothing."""
         source, target = _parquet_pair(tmp_path)
         rules = [
-            DiffRule(column_names=["amout", "name"], absolute_tolerance=1),
+            DiffRule(column_names=["amout", "amount"], absolute_tolerance=1),
             DiffRule(column_names=["nmae"], ignore=True),
         ]
 
@@ -575,15 +577,45 @@ class TestLiveSchemaChecks:
         drifted = pl.DataFrame({"id": [1], "amount": [10], "name": ["a"], "extra": [1]})
         source, target = _parquet_pair(tmp_path, drifted)
 
-        [(severity, message)] = _check(source, target, schemas=True, schema_mode="exact")
+        [(severity, message)] = _check(source, target, schemas=True)
 
         assert severity == "error"
-        assert "EXACT schema match failed" in message
+        assert message.startswith(
+            "EXACT schema match failed: only the target has 'extra'. To leave a column out, "
+            "give it a rule with ignore: true. To compare only the columns both sides have, set "
+            "schema_mode to intersection or allow_additions in the configuration"
+        )
+
+    def test_it_names_columns_that_differ_only_in_case(self, tmp_path: Path) -> None:
+        """Ensure the check says which headers would pair, and the setting that pairs them."""
+        drifted = pl.DataFrame({"id": [1], "Amount": [10], "name": ["a"]})
+        source, target = _parquet_pair(tmp_path, drifted)
+
+        [(severity, message)] = _check(source, target, schemas=True)
+
+        assert severity == "error"
+        assert (
+            "These would pair if case and spacing were ignored: 'amount' with 'Amount'. "
+            "Set normalize_column_names: true to compare them"
+        ) in message
+
+    def test_it_reports_a_run_that_would_compare_nothing(self, tmp_path: Path) -> None:
+        """Ensure a looser mode cannot pass the check on two sides that share only their key."""
+        source, target = _parquet_pair(tmp_path, pl.DataFrame({"id": [1], "total": [10]}))
+
+        [(severity, message)] = _check(source, target, schemas=True, schema_mode="intersection")
+
+        assert severity == "error"
+        assert message.startswith(
+            "No column would be compared: besides the primary keys, no column is left to "
+            "compare, since only the source has 'amount' and 'name'; only the target has 'total'."
+        )
 
     def test_it_names_what_a_side_read_when_a_key_is_missing(self, tmp_path: Path) -> None:
         """Ensure the schema check names a file and its format, as a run does."""
         source, _ = _parquet_pair(tmp_path)
-        unnamed = (tmp_path / "target.parquet").rename(tmp_path / "target.data")
+        unnamed = tmp_path / "target.data"
+        pl.DataFrame({"id": [1, 2], "amount": [10, 20]}).write_csv(unnamed, separator=";")
         target = SourceConfig(path=str(unnamed))
 
         [(severity, message)] = _check(source, target, schemas=True)
@@ -604,17 +636,24 @@ class TestLiveSchemaChecks:
         assert severity == "error"
         assert message.startswith("Could not read the schemas:")
 
-    def test_it_leaves_out_a_reader_message_that_can_quote_the_data(self, tmp_path: Path) -> None:
+    def test_it_leaves_out_a_reader_message_that_can_quote_the_data(
+        self, tmp_path: Path, mocker: MockerFixture
+    ) -> None:
         """Ensure a JSON value the reader quotes stays out of a finding unless asked for.
 
         A JSON file is parsed whole to learn its schema, so the reader's error
-        can quote any value in it.
+        can quote any value in it. The failures Veridelta knows are worded
+        without the value, so the reader is stood in for here.
         """
-        rows = ",".join(f'{{"id": {i}, "v": "x"}}' for i in range(200))
-        (tmp_path / "a.json").write_text(f'[{rows}, {{"id": 999, "v": {{"ssn": "{_CANARY}"}}}}]')
-        (tmp_path / "b.json").write_text(f"[{rows}]")
+        (tmp_path / "a.json").write_text('[{"id": 1}]')
+        (tmp_path / "b.json").write_text('[{"id": 1}]')
         source = SourceConfig(path=str(tmp_path / "a.json"), format="json")
         target = SourceConfig(path=str(tmp_path / "b.json"), format="json")
+        mocker.patch.object(
+            pl,
+            "read_json",
+            side_effect=pl.exceptions.ComputeError(f"a reader stopped at the value {_CANARY}"),
+        )
 
         [(_, withheld)] = _check(source, target, schemas=True, quote_data=False)
         [(_, quoted)] = _check(source, target, schemas=True)
@@ -624,6 +663,24 @@ class TestLiveSchemaChecks:
             "quote values from the data. Run veridelta validate --schemas on the file to read it."
         )
         assert _CANARY in quoted
+
+    def test_a_json_field_of_two_kinds_is_named_without_its_value(self, tmp_path: Path) -> None:
+        """Ensure a JSON field that holds text and an object fails in words that hold no value."""
+        rows = ",".join(f'{{"id": {i}, "v": "x"}}' for i in range(200))
+        (tmp_path / "a.json").write_text(f'[{rows}, {{"id": 999, "v": {{"ssn": "{_CANARY}"}}}}]')
+        (tmp_path / "b.json").write_text(f"[{rows}]")
+        source = SourceConfig(path=str(tmp_path / "a.json"), format="json")
+        target = SourceConfig(path=str(tmp_path / "b.json"), format="json")
+
+        [(_, withheld)] = _check(source, target, schemas=True, quote_data=False)
+        [(_, quoted)] = _check(source, target, schemas=True)
+
+        assert withheld == quoted
+        assert withheld.startswith(
+            f"Could not read the schemas: A record of the json file '{tmp_path / 'a.json'}' "
+            "holds a value of another kind than the same field holds in other records"
+        )
+        assert _CANARY not in quoted
 
     def test_it_keeps_a_message_in_its_own_words_without_quoting_data(
         self, tmp_path: Path, mocker: MockerFixture

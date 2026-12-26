@@ -19,7 +19,9 @@ from veridelta._pushdown import (
     pushdown_columns,
     pushdown_rule,
     reject_duplicate_pushdown_keys,
+    reject_unparsed_pushdown_values,
     resolve_pushdown_keys,
+    unparsed_statements,
     validate_pushdown_schema,
 )
 from veridelta._resolution import EffectiveRule, is_real_number, match_rule
@@ -186,8 +188,16 @@ def collect_value_map_proposals(
         if compares_mapped_text(effective, source_schema[column])
         and isinstance(target_schema[aligned], pl.String)
     ]
-    # As locally, repeated keys stop the run even when no column qualifies.
+    # As locally, a key no format fits and repeated keys stop the run even when
+    # no column qualifies. A column that qualifies sets no `datetime_format`.
     tables = (source_table, target_table)
+    reject_unparsed_pushdown_values(
+        connector,
+        tables,
+        unparsed_statements(
+            connector.compiler, diff, key_rules, [], tables, (source_schema, target_schema)
+        ),
+    )
     reject_duplicate_pushdown_keys(
         connector,
         diff,

@@ -92,7 +92,7 @@ To act on drift in a later step instead of failing, set `fail-on-mismatch: false
 
 The pull request comment ends with the run's counts as JSON, in an HTML comment that readers never see, so an agent that reads the pull request through the API can parse the result; see [Markdown summary](results.md#markdown-summary).
 
-The comment and the report also name the [run record](results.md#run-record): the SHA-256 of the configuration and the baseline, the commit, and a link to the run. A reviewer who approves the pull request can check that the report judged the files at that commit. The action needs no input for it.
+The comment and the report also name the [run record](results.md#run-record): the SHA-256 of the configuration and the baseline, the commit, and a link to the run. A reviewer who approves the pull request can check that the report judged the files at that commit. The record also names each side, the primary keys, the engine, and the Python, Polars, and platform that ran. So the comment shows each side's file path, table URI, or table name, after any `${NAME}` is expanded and without a URL's query or login. Everyone who can read the pull request reads those names. The action needs no input for it.
 
 ### Accepting drift
 

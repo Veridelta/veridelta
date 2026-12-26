@@ -4,6 +4,7 @@
 """Unit tests for dialect-specific SQL pushdown compilation."""
 
 import inspect
+import warnings
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -17,6 +18,7 @@ from veridelta.connectors.sql import (
     _EDIT_DISTANCE_FUNCTIONS,
     _EDIT_DISTANCE_REFUSALS,
     _LITERAL_ESCAPES,
+    _NAMED_CLASSES,
     _PLAIN_REPLACEMENTS,
     _REGEX_REPLACE_FLAGS,
     _REGEX_REPLACE_REFUSALS,
@@ -31,6 +33,7 @@ from veridelta.connectors.sql import (
     VALUE_MAP_SOURCE_ALIAS,
     VALUE_MAP_TARGET_ALIAS,
     SampleQuery,
+    _dot_within_a_line,
     compile_database_partition_counts,
     compile_database_partition_range,
     compile_database_probe,
@@ -45,7 +48,7 @@ from veridelta.connectors.sql import (
     compile_postgres_text_select,
 )
 from veridelta.exceptions import ConfigError, ConnectorError
-from veridelta.models import DiffRule
+from veridelta.models import CastTarget, DiffRule
 
 pytestmark = [pytest.mark.unit, pytest.mark.fast]
 
@@ -284,26 +287,26 @@ class TestStringLiteralEscaping:
         assert _read_literal(literal, dialect) == (value, "")
 
     def test_it_doubles_backslashes_for_warehouses_that_unescape_them(self) -> None:
-        r"""Ensure a regex class, a sentinel, and a map key reach the warehouse intact.
+        r"""Ensure a regex escape, a sentinel, and a map key reach the warehouse intact.
 
-        Unescaped, `\d` arrives in Snowflake or Databricks as `d`, and `\N`
+        Unescaped, `\.` arrives in Snowflake or Databricks as `.`, and `\N`
         as `N`, so the rule silently matches something else.
         """
         rule = DiffRule(
             column_names=["code"],
-            regex_replace={"\\d+": ""},
+            regex_replace={"\\.+": ""},
             null_values=["\\N"],
             value_map={"C:\\": "root"},
         )
 
         for compiler in (_snowflake(), _databricks()):
             sql = compiler.compile_column_predicate(rule, "code")
-            assert r"'\\d+'" in sql
+            assert r"'\\.+'" in sql
             assert r"'\\N'" in sql
             assert r"'C:\\'" in sql
 
         duckdb = _duckdb().compile_column_predicate(rule, "code")
-        assert r"'\d+'" in duckdb
+        assert r"'\.+'" in duckdb
         assert r"'\N'" in duckdb
         assert r"'C:\'" in duckdb
 
@@ -317,7 +320,7 @@ class TestStringLiteralEscaping:
         """
         rule = DiffRule(
             column_names=["code"],
-            regex_replace={"^\\$(\\d+)$": "$1", "(a)": "$${env:HOME}$1"},
+            regex_replace={"^\\$([0-9]+)$": "$1", "(a)": "$${env:HOME}$1"},
             null_values=["${system:user.name}"],
             value_map={"${spark.app.id}": "${env:HOME}"},
         )
@@ -329,7 +332,7 @@ class TestStringLiteralEscaping:
         assert "$" not in sql
         inner = "REGEXP_REPLACE(REGEXP_REPLACE(x, "
         pattern, rest = _read_literal(replace[len(inner) :], SQLDialect.DATABRICKS)
-        assert pattern == "^\\$(\\d+)$"
+        assert pattern == "^\\$([0-9]+)$"
         written, rest = _read_literal(rest[len(", ") :], SQLDialect.DATABRICKS)
         assert written == "$1"
         assert rest.startswith("), ")
@@ -404,6 +407,28 @@ class TestPredicateCompilation:
         assert 'CASE WHEN "src"."amount" IN (-999) THEN NULL' in sql
         assert 'CASE WHEN "tgt"."amount" IN (\'N/A\') THEN NULL' in sql
         assert "FALSE)" not in sql
+
+    def test_duckdb_widens_a_32_bit_float_before_a_sentinel(self) -> None:
+        """Ensure DuckDB compares a 32-bit float with a sentinel as two 64-bit floats, as Polars does.
+
+        DuckDB narrows the sentinel `0.1` to 32 bits, so it met the stored
+        `0.1` that a local run reads as `0.10000000149`. Only the test widens:
+        the value the comparison reads stays the column.
+        """
+        rule = DiffRule(column_names=["amount"], null_values=[0.1])
+
+        narrow = _duckdb().compile_column_predicate(
+            rule, "amount", source_dtype=pl.Float32(), target_dtype=pl.Float64()
+        )
+        elsewhere = _snowflake().compile_column_predicate(
+            rule, "amount", source_dtype=pl.Float32(), target_dtype=pl.Float32()
+        )
+
+        assert (
+            'CASE WHEN CAST("src"."amount" AS DOUBLE) IN (0.1) THEN NULL ELSE "src"."amount" END'
+        ) in narrow
+        assert 'CASE WHEN "tgt"."amount" IN (0.1) THEN NULL ELSE "tgt"."amount" END' in narrow
+        assert "CAST(" not in elsewhere
 
     def test_it_skips_the_case_wrapper_when_no_sentinel_applies(self) -> None:
         """Ensure a column no sentinel fits compares as a bare identifier."""
@@ -552,7 +577,7 @@ class TestQueryAssembly:
             & set(inspect.signature(getattr(SQLPushdownCompiler, name)).parameters)
         ]
 
-        assert len(methods) == 11
+        assert len(methods) == 12
         assert taking == []
 
     def test_it_builds_changed_row_query_with_two_keys_and_two_rules(self) -> None:
@@ -981,9 +1006,9 @@ class TestKeyNormalization:
         )
 
         whitespace = f"'{_WHITESPACE_CHARACTERS}'"
-        assert f'LOWER(TRIM("src"."id", {whitespace})) AS "id"' in sql
-        assert f'LOWER(TRIM("tgt"."id", {whitespace})) AS "id"' in sql
-        assert 'ON "src"."id" = "tgt"."id"' in sql
+        assert f'LOWER(TRIM(CAST("src"."id" AS VARCHAR), {whitespace})) AS "id"' in sql
+        assert f'LOWER(TRIM(CAST("tgt"."id" AS VARCHAR), {whitespace})) AS "id"' in sql
+        assert 'ON ("src"."id" COLLATE C) = ("tgt"."id" COLLATE C)' in sql
 
     def test_it_reads_a_renamed_key_under_its_stored_name(self) -> None:
         """Ensure a renamed key reads the old spelling on the source and joins on the new one."""
@@ -1089,7 +1114,7 @@ class TestDuplicateKeyQuery:
             types={"id": pl.String()},
         )
 
-        assert 'SELECT LOWER("src"."id") AS "id" FROM "src_tbl" AS "src"' in sql
+        assert 'SELECT LOWER(CAST("src"."id" AS VARCHAR)) AS "id" FROM "src_tbl" AS "src"' in sql
 
     def test_it_reads_the_target_under_its_own_spelling(self) -> None:
         """Ensure the target side reads the renamed key and skips the source-only crosswalk."""
@@ -1389,6 +1414,25 @@ class TestCastCompilation:
 
         assert 'CASE WHEN "src"."n" < 0 THEN CEIL("src"."n") ELSE FLOOR("src"."n") END' in sql
 
+    def test_it_truncates_a_decimal_bound_for_an_integer(self) -> None:
+        """Ensure the decimal-to-integer cast truncates too, where a database rounds half up.
+
+        Polars rounded a decimal half to even before 2.0 and truncates it
+        since, so the local engine truncates on every release, and so must
+        the statement.
+        """
+        rule = DiffRule(column_names=["n"], cast_to="Int64")
+
+        sql = _snowflake().compile_column_predicate(
+            rule, "n", source_dtype=pl.Decimal(10, 2), target_dtype=pl.Int64()
+        )
+
+        assert (
+            'CAST(CASE WHEN "src"."n" < 0 THEN CEIL("src"."n") ELSE FLOOR("src"."n") END AS BIGINT)'
+            in sql
+        )
+        assert 'CAST("tgt"."n" AS BIGINT)' in sql
+
     def test_it_skips_truncation_when_an_earlier_stage_changed_the_type(self) -> None:
         """Ensure the float guard is dropped once stage 5 has stringified.
 
@@ -1397,14 +1441,134 @@ class TestCastCompilation:
         """
         rule = DiffRule(column_names=["n"], pad_zeros=4, cast_to="Int64")
 
-        sql = _snowflake().compile_column_predicate(
+        sql = _duckdb().compile_column_predicate(
             rule, "n", source_dtype=pl.Float64(), target_dtype=pl.Float64()
         )
 
         assert "FLOOR" not in sql
 
+    @pytest.mark.parametrize(
+        "dialect",
+        [
+            SQLDialect.SNOWFLAKE,
+            SQLDialect.DATABRICKS,
+            SQLDialect.BIGQUERY,
+            SQLDialect.TSQL,
+            SQLDialect.REDSHIFT,
+        ],
+        ids=str,
+    )
+    @pytest.mark.parametrize("target", ["Int64", "Float64", "Date", "Datetime"])
+    def test_a_dialect_that_cannot_test_text_refuses_to_cast_it(
+        self, dialect: SQLDialect, target: CastTarget
+    ) -> None:
+        """Ensure text reaches a number or a date only where a run counts what does not convert.
+
+        A database's own cast reads text Polars refuses, such as `'1.5'` as
+        an integer, so the two engines would reach two verdicts.
+        """
+        rule = DiffRule(column_names=["n"], cast_to=target)
+
+        with pytest.raises(
+            ConfigError, match=r"^cast_to cannot be pushed down to .* column of text"
+        ):
+            SQLPushdownCompiler(dialect).compile_column_predicate(
+                rule, "n", source_dtype=pl.String(), target_dtype=pl.Int64()
+            )
+
+    def test_padded_text_is_refused_as_stored_text_is(self) -> None:
+        """Ensure `pad_zeros` ahead of the cast counts as text, whatever the column stores."""
+        rule = DiffRule(column_names=["n"], pad_zeros=4, cast_to="Int64")
+
+        with pytest.raises(ConfigError, match=r"^cast_to cannot be pushed down to snowflake"):
+            _snowflake().compile_column_predicate(rule, "n")
+
+    @pytest.mark.parametrize("target", ["String", "Boolean"])
+    def test_text_still_casts_to_a_type_that_reads_no_number(self, target: CastTarget) -> None:
+        """Ensure the refusal covers only the targets a database parses text into."""
+        rule = DiffRule(column_names=["n"], cast_to=target)
+
+        sql = _snowflake().compile_column_predicate(
+            rule, "n", source_dtype=pl.String(), target_dtype=pl.String()
+        )
+
+        assert f'CAST("src"."n" AS {"VARCHAR" if target == "String" else "BOOLEAN"})' in sql
+
+    def test_a_column_of_unknown_type_casts_as_written(self) -> None:
+        """Ensure a side with no probed type compiles, since the refusal reads the type."""
+        rule = DiffRule(column_names=["n"], cast_to="Int64")
+
+        assert 'CAST("src"."n" AS BIGINT)' in _snowflake().compile_column_predicate(rule, "n")
+
+    @pytest.mark.parametrize(("target", "keyword"), [("Date", "DATE"), ("Datetime", "TIMESTAMP")])
+    def test_postgres_reads_a_timestamp_with_a_zone_in_utc_before_a_cast(
+        self, target: CastTarget, keyword: str
+    ) -> None:
+        """Ensure the day a timestamp falls on never follows the session's time zone.
+
+        Postgres casts a `timestamptz` to a date in the session's zone, so
+        02:00 UTC on the 5th became the 4th under `America/New_York` and matched
+        23:00 UTC on the 4th. A local run reads the day in UTC.
+        """
+        rule = DiffRule(column_names=["at"], cast_to=target)
+        aware = pl.Datetime("us", "UTC")
+
+        sql = SQLPushdownCompiler(SQLDialect.POSTGRES).compile_column_predicate(
+            rule, "at", source_dtype=aware, target_dtype=aware
+        )
+
+        assert f"""CAST(("src"."at" AT TIME ZONE 'UTC') AS {keyword})""" in sql
+        assert f"""CAST(("tgt"."at" AT TIME ZONE 'UTC') AS {keyword})""" in sql
+
+    def test_postgres_leaves_a_timestamp_without_a_zone_as_stored(self) -> None:
+        """Ensure only a timestamp that carries a zone is moved to UTC."""
+        rule = DiffRule(column_names=["at"], cast_to="Date")
+        naive = pl.Datetime("us")
+
+        sql = SQLPushdownCompiler(SQLDialect.POSTGRES).compile_column_predicate(
+            rule, "at", source_dtype=naive, target_dtype=naive
+        )
+
+        assert 'CAST("src"."at" AS DATE)' in sql
+
+    def test_postgres_writes_a_timestamp_with_a_zone_as_text_as_stored(self) -> None:
+        """Ensure a cast to text, which both sides write in one zone, is left alone."""
+        rule = DiffRule(column_names=["at"], cast_to="String")
+        aware = pl.Datetime("us", "UTC")
+
+        sql = SQLPushdownCompiler(SQLDialect.POSTGRES).compile_column_predicate(
+            rule, "at", source_dtype=aware, target_dtype=aware
+        )
+
+        assert "AT TIME ZONE" not in sql
+
+    def test_duckdb_reads_a_timestamp_with_a_zone_as_its_session_holds_it(self) -> None:
+        """Ensure DuckDB, whose session is set to UTC, casts the column as stored."""
+        rule = DiffRule(column_names=["at"], cast_to="Date")
+        aware = pl.Datetime("us", "UTC")
+
+        sql = _duckdb().compile_column_predicate(rule, "at", source_dtype=aware, target_dtype=aware)
+
+        assert 'CAST("src"."at" AS DATE)' in sql
+
+    @pytest.mark.parametrize(
+        ("target", "keyword"), [("Int64", "BIGINT"), ("Float64", "DOUBLE PRECISION")]
+    )
+    def test_postgres_casts_a_boolean_to_a_number_through_an_integer(
+        self, target: CastTarget, keyword: str
+    ) -> None:
+        """Ensure a boolean reaches `BIGINT`, which Postgres casts it to only from `INTEGER`."""
+        rule = DiffRule(column_names=["on"], cast_to=target)
+
+        sql = _postgres().compile_column_predicate(
+            rule, "on", source_dtype=pl.Boolean(), target_dtype=pl.Int64()
+        )
+
+        assert f'CAST(CAST("src"."on" AS INTEGER) AS {keyword})' in sql
+        assert f'CAST("tgt"."on" AS {keyword})' in sql
+
     def test_it_leaves_an_integer_cast_alone(self) -> None:
-        """Ensure a non-float source skips the truncation guard."""
+        """Ensure a source of whole numbers skips the truncation guard."""
         rule = DiffRule(column_names=["n"], cast_to="Int64")
 
         sql = _snowflake().compile_column_predicate(
@@ -1531,6 +1695,276 @@ class TestDatetimeFormatCompilation:
         assert "try_strptime" not in sql
 
 
+class TestUnparsedQuery:
+    """Validate the count of values a `datetime_format` does not fit, which stops a run."""
+
+    def test_it_counts_each_parsed_column_that_holds_text(self) -> None:
+        """Ensure one count per parsed column tests the value the format reads, not the stored one."""
+        rules = [
+            DiffRule(column_names=["seen"], datetime_format="%Y-%m-%d", null_values=["N/A"]),
+            DiffRule(column_names=["amount"]),
+        ]
+
+        query = _duckdb().compile_unparsed_query(
+            "s", ["id"], rules, is_source=True, types={"id": pl.Int64(), "seen": pl.String()}
+        )
+
+        assert query is not None
+        seen = 'CAST("src"."seen" AS VARCHAR)'
+        text = f"CASE WHEN ({seen} COLLATE C) IN (('N/A' COLLATE C)) THEN NULL ELSE {seen} END"
+        assert query.statement == (
+            f"SELECT COALESCE(SUM(CASE WHEN {text} IS NOT NULL AND "
+            f"(try_strptime({text}, '%Y-%m-%d') IS NULL OR "
+            rf"regexp_matches({text}, '[ \t\n\r\f\v]$')) THEN 1 ELSE 0 END), 0) "
+            'AS "_veridelta_unparsed_0" FROM "s" AS "src"'
+        )
+        assert query.columns == (("seen", "%Y-%m-%d"),)
+
+    def test_only_duckdb_counts_text_its_parse_reads_past_the_format(self) -> None:
+        """Ensure whitespace after a date, which only DuckDB's parse is known to read, is counted there.
+
+        `try_strptime` reads `2026-01-05` with a space after it, and Polars
+        stops on it, so the pair passed in place where a local run stops.
+        """
+        rules = [DiffRule(column_names=["seen"], datetime_format="%Y-%m-%d")]
+        types = {"id": pl.Int64(), "seen": pl.String()}
+
+        for compiler in (_snowflake(), _databricks()):
+            query = compiler.compile_unparsed_query("s", ["id"], rules, is_source=True, types=types)
+
+            assert query is not None
+            assert "regexp" not in query.statement.lower()
+
+    def test_duckdb_counts_no_whitespace_a_format_asks_for(self) -> None:
+        """Ensure a format that ends in a space counts only what DuckDB's parse refuses.
+
+        Both parsers read whitespace after the date under such a format, so
+        counting it would stop a run that a local one completes.
+        """
+        rules = [DiffRule(column_names=["seen"], datetime_format="%Y-%m-%d ")]
+
+        query = _duckdb().compile_unparsed_query(
+            "s", ["id"], rules, is_source=True, types={"id": pl.Int64(), "seen": pl.String()}
+        )
+
+        assert query is not None
+        assert query.statement == (
+            'SELECT COALESCE(SUM(CASE WHEN CAST("src"."seen" AS VARCHAR) IS NOT NULL AND '
+            """try_strptime(CAST("src"."seen" AS VARCHAR), '%Y-%m-%d ') IS NULL """
+            "THEN 1 ELSE 0 END), 0) "
+            'AS "_veridelta_unparsed_0" FROM "s" AS "src"'
+        )
+
+    def test_a_side_that_holds_timestamps_has_nothing_to_count(self) -> None:
+        """Ensure a side the format does not parse gets no statement."""
+        rules = [DiffRule(column_names=["seen"], datetime_format="%Y-%m-%d")]
+
+        query = _duckdb().compile_unparsed_query(
+            "t", ["id"], rules, is_source=False, types={"id": pl.Int64(), "seen": pl.Datetime()}
+        )
+
+        assert query is None
+
+    def test_a_padded_number_is_counted_as_the_text_it_becomes(self) -> None:
+        """Ensure `pad_zeros` makes a number text for the format to read, as in a local run."""
+        rules = [DiffRule(column_names=["day"], pad_zeros=8, datetime_format="%Y%m%d")]
+
+        query = _duckdb().compile_unparsed_query(
+            "t", ["id"], rules, is_source=False, types={"id": pl.Int64(), "day": pl.Int64()}
+        )
+
+        assert query is not None
+        assert "LPAD(" in query.statement
+        assert query.columns == (("day", "%Y%m%d"),)
+
+    def test_a_parsed_key_is_counted_first_under_its_stored_name(self) -> None:
+        """Ensure a key joins the counts, read on the source as the source stores it."""
+        key_rule = DiffRule(column_names=["day_text"], rename_to="day", datetime_format="%Y-%m-%d")
+        rules = [DiffRule(column_names=["seen"], datetime_format="%d/%m/%Y")]
+
+        source = _duckdb().compile_unparsed_query(
+            "s", ["day"], rules, is_source=True, key_rules=[key_rule]
+        )
+        target = _duckdb().compile_unparsed_query(
+            "t", ["day"], rules, is_source=False, key_rules=[key_rule]
+        )
+
+        assert source is not None
+        assert target is not None
+        assert source.columns == target.columns == (("day", "%Y-%m-%d"), ("seen", "%d/%m/%Y"))
+        assert """try_strptime("src"."day_text", '%Y-%m-%d')""" in source.statement
+        assert """try_strptime("tgt"."day", '%Y-%m-%d')""" in target.statement
+        assert 'AS "_veridelta_unparsed_1" FROM "t" AS "tgt"' in target.statement
+
+    def test_bigquery_takes_the_format_first(self) -> None:
+        """Ensure the count reads through the same parse call the comparison does."""
+        rules = [DiffRule(column_names=["seen"], datetime_format="%Y-%m-%d %H:%M:%S%z")]
+
+        query = SQLPushdownCompiler(SQLDialect.BIGQUERY).compile_unparsed_query(
+            "sales.t", ["id"], rules, is_source=True
+        )
+
+        assert query is not None
+        assert "SAFE.PARSE_TIMESTAMP('%Y-%m-%d %H:%M:%S%Ez', `src`.`seen`) IS NULL" in (
+            query.statement
+        )
+
+    @pytest.mark.parametrize(
+        "dialect", [SQLDialect.POSTGRES, SQLDialect.TSQL, SQLDialect.REDSHIFT], ids=str
+    )
+    def test_a_dialect_with_no_such_parse_refuses_before_any_statement(
+        self, dialect: SQLDialect
+    ) -> None:
+        """Ensure the count is refused where the comparison is, with the same reason."""
+        rules = [DiffRule(column_names=["seen"], datetime_format="%Y-%m-%d")]
+
+        with pytest.raises(ConfigError, match="datetime_format cannot be pushed down"):
+            SQLPushdownCompiler(dialect).compile_unparsed_query("t", ["id"], rules, is_source=True)
+
+
+class TestUnconvertedCounts:
+    """Validate the count of values a `cast_to` cannot read, which stops a run as locally."""
+
+    _TYPES: dict[str, pl.DataType] = {  # noqa: RUF012
+        "id": pl.Int64(),
+        "code": pl.String(),
+        "ratio": pl.Float64(),
+        "price": pl.Decimal(38, 2),
+        "cents": pl.Decimal(20, 2),
+        "big": pl.UInt64(),
+        "n": pl.Int32(),
+    }
+
+    def test_duckdb_tests_text_with_a_pattern_and_a_cast_that_cannot_fail(self) -> None:
+        """Ensure text counts unless it fits the pattern and the type's range."""
+        rules = [DiffRule(column_names=["code"], cast_to="Int64", null_values=["N/A"])]
+
+        query = _duckdb().compile_unparsed_query(
+            "s", ["id"], rules, is_source=True, types=self._TYPES
+        )
+
+        assert query is not None
+        code = 'CAST("src"."code" AS VARCHAR)'
+        text = f"CASE WHEN ({code} COLLATE C) IN (('N/A' COLLATE C)) THEN NULL ELSE {code} END"
+        assert query.statement == (
+            f"SELECT COALESCE(SUM(CASE WHEN {text} IS NOT NULL AND NOT "
+            f"(regexp_full_match({text}, '[+-]?[0-9]+') AND TRY_CAST({text} AS BIGINT) "
+            'IS NOT NULL) THEN 1 ELSE 0 END), 0) AS "_veridelta_unparsed_0" FROM "s" AS "src"'
+        )
+        assert query.columns == ()
+        assert query.casts == (("code", "Int64"),)
+
+    @pytest.mark.parametrize(
+        ("target", "expected"),
+        [
+            ("Int64", "CAST({0} AS NUMERIC) BETWEEN -9223372036854775808 AND 9223372036854775807"),
+            ("Float64", "ABS(CAST({0} AS NUMERIC)) < 1e308 AND (CAST({0} AS NUMERIC) = 0 OR"),
+            ("Date", "EXTRACT(MONTH FROM make_date(CAST(SUBSTR({0}, 1, 4) AS INTEGER), "),
+            ("Datetime", "EXTRACT(MONTH FROM make_date(CAST(SUBSTR({0}, 1, 4) AS INTEGER), "),
+        ],
+    )
+    def test_postgres_tests_text_with_arithmetic_behind_the_pattern(
+        self, target: CastTarget, expected: str
+    ) -> None:
+        """Ensure Postgres, which has no `TRY_CAST`, runs each further test only on fitting text."""
+        rules = [DiffRule(column_names=["code"], cast_to=target)]
+
+        query = _postgres().compile_unparsed_query(
+            "t", ["id"], rules, is_source=False, types=self._TYPES
+        )
+
+        assert query is not None
+        text = """(CASE WHEN "tgt"."code" IS NULL THEN NULL ELSE concat("tgt"."code") END COLLATE "default")"""
+        assert f"AND NOT (CASE WHEN {text} ~ '^(" in query.statement
+        assert f")$' THEN {expected.format(text)}" in query.statement
+        assert " ELSE FALSE END) THEN 1 ELSE 0 END" in query.statement
+        assert query.casts == (("code", target),)
+
+    @pytest.mark.parametrize("compiler", [_duckdb(), _postgres()], ids=["duckdb", "postgres"])
+    def test_a_number_cast_to_an_integer_is_tested_against_the_range(
+        self, compiler: SQLPushdownCompiler
+    ) -> None:
+        """Ensure a float, a decimal, or an unsigned integer past 64 signed bits is counted."""
+        rules = [
+            DiffRule(column_names=["ratio"], cast_to="Int64"),
+            DiffRule(column_names=["price"], cast_to="Int64"),
+            DiffRule(column_names=["big"], cast_to="Int64"),
+            DiffRule(column_names=["n"], cast_to="Int64"),
+        ]
+
+        query = compiler.compile_unparsed_query(
+            "s", ["id"], rules, is_source=True, types=self._TYPES
+        )
+
+        assert query is not None
+        assert (
+            'NOT ("src"."ratio" >= -9223372036854775808 AND "src"."ratio" < 9223372036854775808)'
+            in query.statement
+        )
+        assert (
+            'NOT ("src"."price" > -9223372036854775809 AND "src"."price" < 9223372036854775808)'
+            in query.statement
+        )
+        assert '"src"."big" > -9223372036854775809' in query.statement
+        assert query.casts == (("ratio", "Int64"), ("price", "Int64"), ("big", "Int64"))
+
+    def test_formats_are_counted_ahead_of_casts(self) -> None:
+        """Ensure the counts a format owns come first, whatever order the columns have."""
+        rules = [
+            DiffRule(column_names=["code"], cast_to="Float64"),
+            DiffRule(column_names=["seen"], datetime_format="%Y-%m-%d", cast_to="Date"),
+        ]
+        types = {**self._TYPES, "seen": pl.String()}
+
+        query = _duckdb().compile_unparsed_query("s", ["id"], rules, is_source=True, types=types)
+
+        assert query is not None
+        assert query.columns == (("seen", "%Y-%m-%d"),)
+        assert query.casts == (("code", "Float64"),)
+        first, second = query.statement.split('AS "_veridelta_unparsed_0"')
+        assert "try_strptime" in first
+        assert "TRY_CAST" in second
+
+    @pytest.mark.parametrize(
+        "rule",
+        [
+            DiffRule(column_names=["code"], cast_to="String"),
+            DiffRule(column_names=["code"], cast_to="Boolean"),
+            DiffRule(column_names=["ratio"], cast_to="Float64"),
+            DiffRule(column_names=["n"], cast_to="Int64"),
+            DiffRule(column_names=["cents"], cast_to="Int64"),
+            DiffRule(column_names=["unprobed"], cast_to="Int64"),
+            DiffRule(column_names=["n"]),
+        ],
+        ids=[
+            "text-to-text",
+            "text-to-boolean",
+            "float-to-float",
+            "integer",
+            "decimal-of-18-digits",
+            "unprobed",
+            "no-cast",
+        ],
+    )
+    def test_a_cast_every_value_survives_has_nothing_to_count(self, rule: DiffRule) -> None:
+        """Ensure a statement is issued only for a cast that can meet a value it refuses."""
+        query = _duckdb().compile_unparsed_query(
+            "s", ["id"], [rule], is_source=True, types=self._TYPES
+        )
+
+        assert query is None
+
+    def test_a_dialect_that_writes_no_test_counts_nothing(self) -> None:
+        """Ensure a warehouse issues no count for a number, whose cast it runs as before."""
+        rules = [DiffRule(column_names=["ratio"], cast_to="Int64")]
+
+        query = _snowflake().compile_unparsed_query(
+            "s", ["id"], rules, is_source=True, types=self._TYPES
+        )
+
+        assert query is None
+
+
 class TestCTENormalization:
     """Validate that join SQL stays linear after stages 1-7 are projected once."""
 
@@ -1548,7 +1982,7 @@ class TestCTENormalization:
             case_insensitive=True,
             value_map={"A": "B"},
             pad_zeros=10,
-            cast_to="Float64",
+            cast_to="String",
             treat_null_as_equal=True,
         )
         sql = _snowflake().compile_query(
@@ -1577,7 +2011,7 @@ class TestCTENormalization:
                     regex_replace={r"\$": ""},
                     whitespace_mode="both",
                     pad_zeros=8,
-                    cast_to="Float64",
+                    cast_to="String",
                 )
                 for index in range(count)
             ]
@@ -2058,6 +2492,270 @@ _BACKSLASH_REFERENCE_DIALECTS = [SQLDialect.SNOWFLAKE, SQLDialect.DUCKDB, SQLDia
 r"""Dialects whose `REGEXP_REPLACE` reads a group reference as `\N`."""
 
 
+class TestRegexShorthandClasses:
+    r"""Validate that a class each engine reads its own way never reaches a statement.
+
+    Polars reads `\w`, `\d`, `\s`, and `\b` over every script, so `ü` is a
+    letter and a no-break space is a space. DuckDB reads them as ASCII, and
+    every other engine by its own rules, so one rule would give two verdicts.
+    """
+
+    @pytest.mark.parametrize(
+        ("pattern", "found", "written"),
+        [
+            pytest.param(r"\d+", r"\d", "[0-9]", id="digit"),
+            pytest.param(r"\D", r"\D", "[^0-9]", id="not-a-digit"),
+            pytest.param(r"^\w+@", r"\w", "[A-Za-z0-9_]", id="word"),
+            pytest.param(r"[\W_]+", r"\W", "[^A-Za-z0-9_]", id="not-a-word-inside-a-class"),
+            pytest.param(r"a\s*b", r"\s", r"[ \t\n\r\f\v]", id="space"),
+            pytest.param(r"\S+$", r"\S", r"[^ \t\n\r\f\v]", id="not-a-space"),
+            pytest.param(r"\\\d", r"\d", "[0-9]", id="after-an-escaped-backslash"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "dialect",
+        [dialect for dialect in SQLDialect if dialect is not SQLDialect.TSQL],
+        ids=str,
+    )
+    def test_a_shorthand_class_is_refused_with_the_class_to_write(
+        self, dialect: SQLDialect, pattern: str, found: str, written: str
+    ) -> None:
+        """Ensure the error names the class found and the explicit one that reads alike."""
+        rule = DiffRule(column_names=["name"], regex_replace={pattern: ""})
+
+        with pytest.raises(ConfigError) as caught:
+            SQLPushdownCompiler(dialect).compile_column_predicate(rule, "name")
+
+        message = str(caught.value)
+        assert message.startswith(f"regex_replace pattern '{pattern}' holds {found}, which")
+        assert f"Write the characters out, as in {written}," in message
+        assert message.endswith("or compare locally instead (pushdown: false).")
+
+    @pytest.mark.parametrize("pattern", [r"\bcat", r"cat\B"])
+    def test_a_word_boundary_is_refused_with_no_class_to_write(self, pattern: str) -> None:
+        """Ensure a boundary, which no class stands for, names what to match instead."""
+        rule = DiffRule(column_names=["name"], regex_replace={pattern: ""})
+
+        with pytest.raises(ConfigError, match="Match the characters beside the word instead"):
+            _duckdb().compile_column_predicate(rule, "name")
+
+    @pytest.mark.parametrize(
+        "pattern",
+        [
+            pytest.param(r"\\d", id="an-escaped-backslash-then-a-letter"),
+            pytest.param(r"[ \t\n]+", id="escapes-that-name-one-character"),
+            pytest.param(r"\$\.\(", id="escaped-punctuation"),
+            pytest.param("[0-9]+", id="an-explicit-class"),
+        ],
+    )
+    def test_any_other_escape_compiles(self, pattern: str) -> None:
+        """Ensure only the classes are refused, and a backslash that escapes one character stays."""
+        rule = DiffRule(column_names=["name"], regex_replace={pattern: ""})
+
+        assert "regexp_replace" in _duckdb().compile_column_predicate(rule, "name").lower()
+
+    def test_every_statement_that_rewrites_text_refuses_it(self) -> None:
+        """Ensure the counts and the value map proposals refuse the class, as the comparison does."""
+        rules = [DiffRule(column_names=["name"], regex_replace={r"\s+": " "}, cast_to="Int64")]
+        types = {"id": pl.Int64(), "name": pl.String()}
+
+        with pytest.raises(ConfigError, match="regex_replace pattern"):
+            _duckdb().compile_unparsed_query("s", ["id"], rules, is_source=True, types=types)
+        with pytest.raises(ConfigError, match="regex_replace pattern"):
+            _duckdb().compile_duplicate_key_query(
+                "s", ["name"], is_source=True, key_rules=rules, types=types
+            )
+
+    def test_sql_server_still_refuses_the_whole_rule_first(self) -> None:
+        """Ensure a dialect with no `REGEXP_REPLACE` gives its own reason."""
+        rule = DiffRule(column_names=["name"], regex_replace={r"\d": ""})
+
+        with pytest.raises(ConfigError, match="regex_replace cannot be pushed down to tsql"):
+            SQLPushdownCompiler(SQLDialect.TSQL).compile_column_predicate(rule, "name")
+
+
+def _class_rule(pattern: str) -> DiffRule:
+    """Build a rule around a pattern that Python's `re`, which the model checks it with, warns on.
+
+    Python warns that `[[`, `&&`, `--`, and `~~` inside a class may come to
+    mean what they already mean to Polars.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        return DiffRule(column_names=["name"], regex_replace={pattern: ""})
+
+
+_REGEX_DIALECTS = [dialect for dialect in SQLDialect if dialect is not SQLDialect.TSQL]
+"""The dialects that take `regex_replace` at all."""
+
+
+class TestRegexClassSyntax:
+    """Validate that what Polars reads as a set inside a class never reaches a database that does not.
+
+    Polars reads `[[:alpha:]]` as the ASCII letters. Postgres reads it by the
+    database's locale, so it removed the `ü` of `Müller` where a local run
+    keeps it. Polars also reads a class inside a class as a set of its own,
+    and `&&`, `--`, and `~~` as operations on two sets, where DuckDB and
+    Postgres read the characters. One rule gave two verdicts.
+    """
+
+    @pytest.mark.parametrize(
+        ("pattern", "found", "written"),
+        [
+            pytest.param("[[:alpha:]]+", "[:alpha:]", "[A-Za-z]", id="letters"),
+            pytest.param("[^[:alnum:]_]", "[:alnum:]", "[0-9A-Za-z]", id="in-a-negated-class"),
+            pytest.param("[[:^digit:]]", "[:^digit:]", "[^0-9]", id="negated-by-name"),
+            pytest.param("[a-f[:space:]]", "[:space:]", r"[ \t\n\r\f\v]", id="after-a-range"),
+            pytest.param("[][:upper:]]", "[:upper:]", "[A-Z]", id="after-a-bracket-that-is-text"),
+            pytest.param(r"x[\][:punct:]]", "[:punct:]", r"[!-/:-@\[-`{-~]", id="after-an-escape"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "dialect",
+        [dialect for dialect in _REGEX_DIALECTS if dialect is not SQLDialect.DUCKDB],
+        ids=str,
+    )
+    def test_a_named_class_is_refused_with_the_characters_to_write(
+        self, dialect: SQLDialect, pattern: str, found: str, written: str
+    ) -> None:
+        """Ensure the error names the class found and the explicit one that reads alike."""
+        with pytest.raises(ConfigError) as caught:
+            SQLPushdownCompiler(dialect).compile_column_predicate(_class_rule(pattern), "name")
+
+        message = str(caught.value)
+        assert message.startswith(f"regex_replace pattern '{pattern}' holds {found}, which")
+        assert f"Write the characters out, as in {written}," in message
+        assert message.endswith("or compare locally instead (pushdown: false).")
+
+    @pytest.mark.parametrize("name", sorted(_NAMED_CLASSES))
+    def test_duckdb_takes_a_named_class_as_written(self, name: str) -> None:
+        """Ensure DuckDB, which reads each name over ASCII as Polars does, gets the pattern."""
+        pattern = f"[^[:{name}:]x]+"
+
+        sql = _duckdb().compile_column_predicate(_class_rule(pattern), "name")
+
+        assert f", '{pattern}', '', 'g')" in sql
+
+    @pytest.mark.parametrize(
+        ("pattern", "found"),
+        [
+            pytest.param("[a[bc]]", "a class inside a class", id="nested"),
+            pytest.param("[a-z&&[^aeiou]]", "'&&' inside a class", id="intersection"),
+            pytest.param("[a-z--b]", "'--' inside a class", id="difference"),
+            pytest.param("[a~~b]", "'~~' inside a class", id="symmetric-difference"),
+            pytest.param(
+                "[[:letters:]]", "a class inside a class", id="a-name-polars-does-not-know"
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("dialect", _REGEX_DIALECTS, ids=str)
+    def test_a_set_inside_a_class_is_refused_everywhere(
+        self, dialect: SQLDialect, pattern: str, found: str
+    ) -> None:
+        """Ensure a nested class and each set operator stop every dialect, DuckDB included."""
+        with pytest.raises(ConfigError) as caught:
+            SQLPushdownCompiler(dialect).compile_column_predicate(_class_rule(pattern), "name")
+
+        message = str(caught.value)
+        assert message.startswith(f"regex_replace pattern '{pattern}' holds {found}, which")
+        assert "with a backslash before" in message
+        assert message.endswith("or compare locally instead (pushdown: false).")
+
+    def test_duckdb_reads_past_a_named_class_to_a_set(self) -> None:
+        """Ensure a named class DuckDB takes does not end the check of the class it sits in."""
+        with pytest.raises(ConfigError, match="holds a class inside a class, which"):
+            _duckdb().compile_column_predicate(_class_rule("[[:alpha:][.a.]]"), "name")
+
+    @pytest.mark.parametrize(
+        "pattern",
+        [
+            pytest.param(r"[\[\]]", id="escaped-brackets"),
+            pytest.param(r"[a\-\-b\&\&c\~\~]", id="escaped-operators"),
+            pytest.param("[]a]", id="a-bracket-that-opens-a-class"),
+            pytest.param("[^]a]", id="a-bracket-after-a-caret"),
+            pytest.param("[a-]&&[b~]~~--", id="operators-outside-a-class"),
+            pytest.param(r"\[[a]", id="an-escaped-bracket-before-a-class"),
+            pytest.param("[a&b-c~d]", id="single-characters"),
+        ],
+    )
+    @pytest.mark.parametrize("dialect", [SQLDialect.DUCKDB, SQLDialect.POSTGRES], ids=str)
+    def test_a_class_of_plain_characters_compiles(self, dialect: SQLDialect, pattern: str) -> None:
+        """Ensure only a set inside a class is refused, and each character that stands for itself stays."""
+        sql = SQLPushdownCompiler(dialect).compile_column_predicate(_class_rule(pattern), "name")
+
+        assert "regexp_replace" in sql.lower()
+
+    def test_every_named_class_has_the_characters_polars_reads(self) -> None:
+        """Ensure the class each error names removes what the name removes, over ASCII and past it."""
+        text = "".join(chr(code) for code in range(1, 128)) + "üÉ\u00a0\u0663\uff11ß\u3000"
+        frame = pl.DataFrame({"text": [text]})
+
+        for name, characters in _NAMED_CLASSES.items():
+            named = frame.select(pl.col("text").str.replace_all(f"[[:{name}:]]", "")).item()
+            written = frame.select(pl.col("text").str.replace_all(f"[{characters}]", "")).item()
+            assert written == named, name
+
+
+class TestPostgresDot:
+    """Validate that `.` stops at a line break in Postgres, as it does in a local run.
+
+    Postgres reads `.` as any character, a line break included, where Polars
+    leaves the line break out. `^.*$` then emptied a value of two lines that a
+    local run keeps, so one rule gave two verdicts.
+    """
+
+    @pytest.mark.parametrize(
+        ("pattern", "written"),
+        [
+            pytest.param("^.*$", r"^[^\n]*$", id="a-dot"),
+            pytest.param("a.b.c", r"a[^\n]b[^\n]c", id="every-dot"),
+            pytest.param(r"a\.b", r"a\.b", id="an-escaped-dot-stays"),
+            pytest.param("[.]x.", r"[.]x[^\n]", id="a-dot-in-a-class-stays"),
+            pytest.param("[^.]+.", r"[^.]+[^\n]", id="a-dot-in-a-negated-class-stays"),
+            pytest.param("[].].", r"[].][^\n]", id="a-bracket-that-opens-a-class-is-text"),
+            pytest.param("[^].].", r"[^].][^\n]", id="a-bracket-after-a-caret-is-text"),
+            pytest.param("[[:alpha:].].", r"[[:alpha:].][^\n]", id="a-named-class-inside"),
+            pytest.param("[[:.]x.", r"[[:.]x[^\n]", id="a-named-class-left-open"),
+            pytest.param(r"[\].].", r"[\].][^\n]", id="an-escaped-bracket-in-a-class"),
+            pytest.param("(?s)a.b", "(?s)a.b", id="the-flag-that-lets-a-dot-cross-lines"),
+            pytest.param("(?is)a.b", "(?is)a.b", id="that-flag-among-others"),
+            pytest.param("(?i)a.b", r"(?i)a[^\n]b", id="another-flag"),
+            pytest.param("(?:a.)s.", r"(?:a[^\n])s[^\n]", id="a-group-that-sets-no-flag"),
+            pytest.param(r"\(?s.", r"\(?s[^\n]", id="an-escaped-parenthesis"),
+        ],
+    )
+    def test_a_dot_outside_a_class_leaves_out_the_line_break(
+        self, pattern: str, written: str
+    ) -> None:
+        r"""Ensure each `.` that Polars reads as any character is written as `[^\n]`."""
+        assert _dot_within_a_line(pattern) == written
+
+    def test_postgres_writes_the_pattern_that_way(self) -> None:
+        """Ensure the statement holds the rewritten pattern, as a literal Postgres reads as is."""
+        rule = DiffRule(column_names=["note"], regex_replace={"^.*$": ""})
+
+        sql = SQLPushdownCompiler(SQLDialect.POSTGRES).compile_column_predicate(rule, "note")
+
+        assert r""", '^[^\n]*$', '', 'g')""" in sql
+
+    @pytest.mark.parametrize(
+        "dialect",
+        [
+            dialect
+            for dialect in SQLDialect
+            if dialect not in {SQLDialect.POSTGRES, SQLDialect.TSQL}
+        ],
+        ids=str,
+    )
+    def test_the_other_dialects_keep_the_pattern(self, dialect: SQLDialect) -> None:
+        """Ensure only Postgres, whose `.` crosses lines, has its pattern rewritten."""
+        rule = DiffRule(column_names=["note"], regex_replace={"a.b": ""})
+
+        sql = SQLPushdownCompiler(dialect).compile_column_predicate(rule, "note")
+
+        assert "'a.b'" in sql
+
+
 class TestRegexReplacementReferences:
     r"""Validate that replacements are written the way each warehouse reads them.
 
@@ -2145,11 +2843,11 @@ class TestRegexReplacementReferences:
         literal rules, so a backslash doubled for the literal is undone first.
         """
         compiler = SQLPushdownCompiler(dialect)
-        rule = DiffRule(column_names=["phone"], regex_replace={r"(\d{3})-(\d{4})": "$1$2"})
+        rule = DiffRule(column_names=["phone"], regex_replace={r"([0-9]{3})\.([0-9]{4})": "$1$2"})
 
         sql = compiler._apply_regex_replace("x", rule)  # pyright: ignore[reportPrivateUsage]
 
-        pattern = compiler._literal(r"(\d{3})-(\d{4})")  # pyright: ignore[reportPrivateUsage]
+        pattern = compiler._literal(r"([0-9]{3})\.([0-9]{4})")  # pyright: ignore[reportPrivateUsage]
         prefix = f"REGEXP_REPLACE(x, {pattern}, "
         assert sql.startswith(prefix)
         replacement, rest = _read_literal(sql[len(prefix) :], dialect)
@@ -2237,6 +2935,175 @@ class TestWideIntegerTolerances:
         sql = _duckdb().compile_query("s", "t", ["id"], [rule])
 
         assert "DECIMAL(38, 0)" not in sql
+
+
+class TestIntegerAgainstFloat:
+    """Validate that an integer meets a float as an integer, never as the float it rounds to."""
+
+    _TYPES = ({"id": pl.Int64(), "n": pl.Int64()}, {"id": pl.Int64(), "n": pl.Float64()})
+
+    @pytest.mark.parametrize(
+        ("dialect", "bigint", "double", "source", "target"),
+        [
+            pytest.param(
+                SQLDialect.SNOWFLAKE, "BIGINT", "FLOAT", '"src"."n"', '"tgt"."n"', id="snowflake"
+            ),
+            pytest.param(
+                SQLDialect.DATABRICKS, "BIGINT", "DOUBLE", "`src`.`n`", "`tgt`.`n`", id="databricks"
+            ),
+            pytest.param(
+                SQLDialect.BIGQUERY, "INT64", "FLOAT64", "`src`.`n`", "`tgt`.`n`", id="bigquery"
+            ),
+            pytest.param(
+                SQLDialect.POSTGRES,
+                "BIGINT",
+                "DOUBLE PRECISION",
+                '"src"."n"',
+                '"tgt"."n"',
+                id="postgres",
+            ),
+            pytest.param(
+                SQLDialect.DUCKDB, "BIGINT", "DOUBLE", '"src"."n"', '"tgt"."n"', id="duckdb"
+            ),
+            pytest.param(SQLDialect.TSQL, "BIGINT", "FLOAT", "[src].[n]", "[tgt].[n]", id="tsql"),
+            pytest.param(
+                SQLDialect.REDSHIFT,
+                "BIGINT",
+                "DOUBLE PRECISION",
+                '"src"."n"',
+                '"tgt"."n"',
+                id="redshift",
+            ),
+        ],
+    )
+    def test_the_float_is_compared_as_a_bigint_once_it_is_in_range(
+        self, dialect: SQLDialect, bigint: str, double: str, source: str, target: str
+    ) -> None:
+        """Ensure every dialect guards the cast by range, and holds the float to its round trip."""
+        source_types, target_types = self._TYPES
+        whole = (
+            f"CAST(CASE WHEN {target} >= -9.223372036854776e+18 AND "
+            f"{target} < 9.223372036854776e+18 THEN {target} END AS {bigint})"
+        )
+
+        sql = SQLPushdownCompiler(dialect).compile_query(
+            "s",
+            "t",
+            ["id"],
+            [DiffRule(column_names=["n"])],
+            source_types=source_types,
+            target_types=target_types,
+        )
+
+        assert f"(CAST({whole} AS {double}) = {target} AND {whole} = {source})" in sql
+        assert f"{source} = {target}" not in sql
+
+    def test_the_cast_keywords_cover_every_dialect(self) -> None:
+        """Ensure the dialects above are all of them, so a new one gets its line."""
+        assert {
+            SQLDialect.SNOWFLAKE,
+            SQLDialect.DATABRICKS,
+            SQLDialect.BIGQUERY,
+            SQLDialect.POSTGRES,
+            SQLDialect.DUCKDB,
+            SQLDialect.TSQL,
+            SQLDialect.REDSHIFT,
+        } == set(SQLDialect)
+
+    def test_a_float_source_is_the_side_that_is_cast(self) -> None:
+        """Ensure the float is found on whichever side holds it."""
+        target_types, source_types = self._TYPES
+
+        sql = _duckdb().compile_column_predicate(
+            DiffRule(column_names=["n"]),
+            "n",
+            source_dtype=source_types["n"],
+            target_dtype=target_types["n"],
+        )
+
+        assert sql.endswith('END AS BIGINT) = "tgt"."n")')
+        assert 'THEN "src"."n" END' in sql
+
+    def test_two_nulls_still_meet_under_null_equality(self) -> None:
+        """Ensure `treat_null_as_equal` keeps its own clause beside the exact comparison."""
+        source_types, target_types = self._TYPES
+
+        sql = _duckdb().compile_column_predicate(
+            DiffRule(column_names=["n"], treat_null_as_equal=True),
+            "n",
+            source_dtype=source_types["n"],
+            target_dtype=target_types["n"],
+        )
+
+        assert sql.startswith('("src"."n" IS NULL AND "tgt"."n" IS NULL) OR ((CAST(CAST(CASE')
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            pytest.param(pl.Float64(), id="against-a-float"),
+            pytest.param(pl.Decimal(10, 2), id="against-a-decimal"),
+            pytest.param(None, id="against-an-unprobed-type"),
+        ],
+    )
+    def test_an_integer_source_is_measured_as_a_float_under_a_tolerance(
+        self, target: pl.DataType | None
+    ) -> None:
+        """Ensure no `ABS` reads the integer itself, which overflows at the type's least value."""
+        sql = _duckdb().compile_column_predicate(
+            DiffRule(column_names=["n"], relative_tolerance=0.1),
+            "n",
+            source_dtype=pl.Int8(),
+            target_dtype=target,
+        )
+
+        assert '(0.1 * ABS(CAST("src"."n" AS DOUBLE)))' in sql
+        assert 'ABS("src"."n")' not in sql
+
+    def test_a_float_source_is_measured_as_it_is(self) -> None:
+        """Ensure only an integer source is cast, so a decimal still subtracts exactly."""
+        sql = _duckdb().compile_column_predicate(
+            DiffRule(column_names=["n"], relative_tolerance=0.1),
+            "n",
+            source_dtype=pl.Float64(),
+            target_dtype=pl.Int8(),
+        )
+
+        assert '(0.1 * ABS("src"."n"))' in sql
+
+    @pytest.mark.parametrize(
+        ("rule", "source", "target"),
+        [
+            pytest.param(
+                DiffRule(column_names=["n"], absolute_tolerance=0.5),
+                pl.Int64(),
+                pl.Float64(),
+                id="tolerance",
+            ),
+            pytest.param(
+                DiffRule(column_names=["n"], cast_to="Float64"),
+                pl.Int64(),
+                pl.Float64(),
+                id="cast",
+            ),
+            pytest.param(
+                DiffRule(column_names=["n"], pad_zeros=3), pl.Int64(), pl.Float64(), id="padded"
+            ),
+            pytest.param(DiffRule(column_names=["n"]), pl.Int32(), pl.Float64(), id="held"),
+            pytest.param(
+                DiffRule(column_names=["n"]), pl.Decimal(10, 2), pl.Float64(), id="decimal"
+            ),
+            pytest.param(DiffRule(column_names=["n"]), pl.Int64(), None, id="unprobed"),
+        ],
+    )
+    def test_any_other_pair_keeps_its_own_comparison(
+        self, rule: DiffRule, source: pl.DataType, target: pl.DataType | None
+    ) -> None:
+        """Ensure a tolerance, a rule that retypes both sides, and a pair `=` compares exactly stay as they were."""
+        sql = _duckdb().compile_column_predicate(
+            rule, "n", source_dtype=source, target_dtype=target
+        )
+
+        assert "CASE WHEN" not in sql.replace("CASE WHEN LENGTH", "")
 
 
 class TestStrictTypeDrift:
@@ -2389,7 +3256,10 @@ class TestValueMapQuery:
         sql = _duckdb().compile_value_map_query("s", "t", ["id"], _VALUE_MAP_RULES, min_support=5)
 
         assert sql is not None
-        assert f'"{VALUE_MAP_TARGET_ALIAS}" <> "{VALUE_MAP_SOURCE_ALIAS}"' in sql
+        assert (
+            f'("{VALUE_MAP_TARGET_ALIAS}" COLLATE C) <> ("{VALUE_MAP_SOURCE_ALIAS}" COLLATE C)'
+            in sql
+        )
         assert f'"{VALUE_MAP_AGREEING_ALIAS}" >= 5' in sql
         assert f'2 * "{VALUE_MAP_AGREEING_ALIAS}" > "{VALUE_MAP_ROWS_ALIAS}"' in sql
         assert "0.95" not in sql
@@ -2485,6 +3355,123 @@ class TestValueMapQuery:
                 _VALUE_MAP_RULES,
                 min_support=support,  # type: ignore[arg-type]
             )
+
+
+class TestExactTextInDuckDBAndPostgres:
+    """Validate that DuckDB and Postgres compare text character for character.
+
+    A DuckDB column can be `COLLATE NOCASE`, and a Postgres column can be
+    `citext`, `character(n)`, or under a collation that calls `"a"` and `"A"`
+    equal, so plain `=` would pass text a local run reports.
+    """
+
+    _TYPES: dict[str, pl.DataType] = {  # noqa: RUF012
+        "code": pl.String(),
+        "name": pl.String(),
+        "n": pl.Int64(),
+    }
+
+    @pytest.mark.parametrize(
+        ("dialect", "collation"),
+        [
+            pytest.param(SQLDialect.DUCKDB, "COLLATE C", id="duckdb"),
+            pytest.param(SQLDialect.POSTGRES, 'COLLATE "C"', id="postgres"),
+        ],
+    )
+    def test_text_columns_and_keys_compare_under_a_byte_collation(
+        self, dialect: SQLDialect, collation: str
+    ) -> None:
+        """Ensure the join and the text predicate name the collation, and a number does not."""
+        sql = SQLPushdownCompiler(dialect).compile_query(
+            "s",
+            "t",
+            ["code"],
+            [DiffRule(column_names=["name"]), DiffRule(column_names=["n"])],
+            source_types=self._TYPES,
+            target_types=self._TYPES,
+        )
+
+        assert f'ON ("src"."code" {collation}) = ("tgt"."code" {collation})' in sql
+        assert f'("src"."name" {collation}) = ("tgt"."name" {collation})' in sql
+        assert '"src"."n" = "tgt"."n"' in sql
+
+    @pytest.mark.parametrize(
+        ("dialect", "collation"),
+        [
+            pytest.param(SQLDialect.DUCKDB, "COLLATE C", id="duckdb"),
+            pytest.param(SQLDialect.POSTGRES, 'COLLATE "C"', id="postgres"),
+        ],
+    )
+    def test_null_safe_equality_compares_text_under_it_too(
+        self, dialect: SQLDialect, collation: str
+    ) -> None:
+        """Ensure `treat_null_as_equal` keeps the collation on both operands."""
+        sql = SQLPushdownCompiler(dialect).compile_query(
+            "s",
+            "t",
+            ["n"],
+            [DiffRule(column_names=["name"], treat_null_as_equal=True)],
+            source_types=self._TYPES,
+            target_types=self._TYPES,
+        )
+
+        assert f'("src"."name" {collation}) IS NOT DISTINCT FROM ("tgt"."name" {collation})' in sql
+
+    @pytest.mark.parametrize(
+        ("dialect", "collation"),
+        [
+            pytest.param(SQLDialect.DUCKDB, "COLLATE C", id="duckdb"),
+            pytest.param(SQLDialect.POSTGRES, 'COLLATE "C"', id="postgres"),
+        ],
+    )
+    def test_sentinels_value_maps_and_key_groups_compare_under_it(
+        self, dialect: SQLDialect, collation: str
+    ) -> None:
+        """Ensure `"n/a"` is no sentinel `"N/A"`, and `"a"` and `"A"` are two keys."""
+        compiler = SQLPushdownCompiler(dialect)
+
+        predicate = compiler.compile_column_predicate(
+            DiffRule(column_names=["name"], null_values=["N/A"], value_map={"A": "Active"}),
+            "name",
+            source_dtype=pl.String(),
+            target_dtype=pl.String(),
+        )
+        duplicates = compiler.compile_duplicate_key_query(
+            "s", ["code", "n"], is_source=True, types=self._TYPES
+        )
+
+        assert f"IN (('N/A' {collation}))" in predicate
+        assert f"= ('A' {collation}) THEN 'Active'" in predicate
+        assert f'GROUP BY ("code" {collation}), "n" HAVING' in duplicates
+
+    def test_postgres_reads_stored_text_as_a_local_run_reads_it(self) -> None:
+        """Ensure a text column enters through `concat`, NULL kept, under the default collation.
+
+        `concat` writes a `citext`, a `jsonb`, or a `character(n)` as its text,
+        the last with its padding, so each compares as the text a local run
+        reads. The default collation is one a regular expression accepts.
+        """
+        sql = _postgres().compile_query(
+            "s",
+            "t",
+            ["n"],
+            [DiffRule(column_names=["name"], regex_replace={"-": ""})],
+            source_types=self._TYPES,
+            target_types=self._TYPES,
+        )
+
+        entry = (
+            '(CASE WHEN "src"."name" IS NULL THEN NULL ELSE concat("src"."name") END '
+            'COLLATE "default")'
+        )
+        assert f"REGEXP_REPLACE({entry}, '-', '', 'g')" in sql
+
+    def test_an_unprobed_side_compares_as_stored(self) -> None:
+        """Ensure text is only wrapped where both sides are known to hold it."""
+        for compiler in (_duckdb(), _postgres()):
+            sql = compiler.compile_query("s", "t", ["code"], [DiffRule(column_names=["name"])])
+
+            assert "COLLATE" not in sql
 
 
 class TestPostgresDialect:
