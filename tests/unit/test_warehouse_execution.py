@@ -323,7 +323,7 @@ class TestSnowflakeExecution:
         warning, debug = by_level[logging.WARNING], by_level[logging.DEBUG]
         assert warning.getMessage() == "Snowflake session did not close cleanly: RuntimeError"
         assert warning.exc_info is None
-        assert debug.exc_info is not None
+        assert isinstance(debug.exc_info, tuple)
         assert "socket already gone" in str(debug.exc_info[1])
         with pytest.raises(ConnectorError, match="not connected"):
             connector.execute_pushdown("SELECT 1")
