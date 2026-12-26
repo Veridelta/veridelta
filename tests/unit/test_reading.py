@@ -867,8 +867,8 @@ class TestCsvTypesInAComparison:
             f"{dtype}, so both sides hold one type. That cast reads text in ISO 8601 form "
             f"alone, such as {example}. "
             "For text in another form, set datetime_format in the rule too. Or, where a file's "
-            "options read the key as dates, name it as String under schema_overrides there, so "
-            "both sides hold text."
+            "options read the key as dates and both sides write the date the same way, name it "
+            "as String under schema_overrides there, so both sides hold text."
         )
         cast = DiffConfig(
             primary_keys=["day"], rules=[DiffRule(column_names=["day"], cast_to=dtype)]
@@ -907,8 +907,8 @@ class TestCsvTypesInAComparison:
             "Give each a rule with cast_to, such as cast_to: Date, so both sides hold one type. "
             "That cast reads text in ISO 8601 form alone, such as 2026-01-05. For text in "
             "another form, set datetime_format in the rule too. Or, where a file's options read "
-            "the key as dates, name it as String under schema_overrides there, so both sides "
-            "hold text."
+            "the key as dates and both sides write the date the same way, name it as String "
+            "under schema_overrides there, so both sides hold text."
         )
         other = "target" if csv_is == "source" else "source"
         with pytest.raises(
@@ -922,6 +922,41 @@ class TestCsvTypesInAComparison:
             summary = DiffEngine.run_from_configs(config, *pair).summary
             assert (summary.added_count, summary.removed_count) == (0, 0)
             assert summary.column_mismatches == {"v": 1}
+
+    @pytest.mark.parametrize("csv_is", ["source", "target"])
+    def test_a_date_key_named_as_text_pairs_no_row_where_the_sides_write_the_date_two_ways(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, csv_is: str
+    ) -> None:
+        """Ensure the error says where the key named as text pairs rows: one form on both sides.
+
+        One file writes `01/02/2026` and the other `2026-02-01`. Named as
+        `String` under `schema_overrides`, the key pairs no row, and no
+        warning says so, which is why the error states the condition. The
+        `cast_to` it names first pairs each row.
+        """
+        read = _csv(tmp_path, "day,v\n01/02/2026,a\n03/02/2026,b\n", "read.csv")
+        text = SourceConfig(path=_csv(tmp_path, "day,v\n2026-02-01,a\n2026-02-03,b\n", "iso.csv"))
+
+        def sides(**options: Any) -> tuple[SourceConfig, SourceConfig]:
+            keyed = SourceConfig(path=read, options={"try_parse_dates": True, **options})
+            return (keyed, text) if csv_is == "source" else (text, keyed)
+
+        plain = DiffConfig(primary_keys=["day"])
+        with pytest.raises(ConfigError) as stopped:
+            DiffEngine.run_from_configs(plain, *sides())
+        assert str(stopped.value).endswith(
+            "Or, where a file's options read the key as dates and both sides write the date the "
+            "same way, name it as String under schema_overrides there, so both sides hold text."
+        )
+
+        named = DiffEngine.run_from_configs(plain, *sides(schema_overrides={"day": "String"}))
+
+        assert (named.summary.added_count, named.summary.removed_count) == (2, 2)
+        assert caplog.messages == []
+        cast = DiffConfig(
+            primary_keys=["day"], rules=[DiffRule(column_names=["day"], cast_to="Date")]
+        )
+        assert DiffEngine.run_from_configs(cast, *sides()).summary.is_match is True
 
     @pytest.mark.parametrize("csv_is", ["source", "target"])
     @pytest.mark.parametrize(

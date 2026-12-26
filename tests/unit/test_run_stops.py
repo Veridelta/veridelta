@@ -225,8 +225,8 @@ class TestAKeyOfTwoTypes:
         assert str(caught.value).endswith(
             f"so both sides hold one type. That cast reads text in ISO 8601 form alone, such as "
             f"{example}. For text in another form, set datetime_format in the rule too. Or, "
-            "where a file's options read the key as dates, name it as String under "
-            "schema_overrides there, so both sides hold text."
+            "where a file's options read the key as dates and both sides write the date the "
+            "same way, name it as String under schema_overrides there, so both sides hold text."
         )
 
     def test_two_temporal_keys_are_told_of_the_cast_alone(self) -> None:

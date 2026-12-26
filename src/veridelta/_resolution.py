@@ -158,8 +158,8 @@ def mixed_key_types_error(
         remedy += (
             f" That cast reads text in ISO 8601 form alone, such as {_ISO_EXAMPLES[name]}. For "
             "text in another form, set datetime_format in the rule too. Or, where a file's "
-            "options read the key as dates, name it as String under schema_overrides there, so "
-            "both sides hold text."
+            "options read the key as dates and both sides write the date the same way, name it "
+            "as String under schema_overrides there, so both sides hold text."
         )
     return ConfigError(
         "Rows pair only on keys of one type, or of two integer or two float types, "
