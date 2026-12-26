@@ -2783,30 +2783,46 @@ class TestDriverText:
 
         assert driver_text(f"cannot open {url}", url) == "cannot open https://host/orders.csv"
 
-    def test_it_leaves_no_query_in_a_refused_connection(self) -> None:
-        """Ensure the text Polars 2.2.0 writes where nothing listens loses each form of the query.
+    @pytest.mark.parametrize(
+        ("written", "queries"),
+        [
+            pytest.param(
+                "object-store error: Generic HTTP error: Error performing HEAD "
+                "http://127.0.0.1:9/lake/orders.csv?sv=2021-08-06&sig=SECRET in 2.097735049s, "
+                "after 10 retries, max_retries: 10, retry_timeout: 180s  - HTTP error: error "
+                "sending request (location: lake/orders.csv?sv=2021-08-06&sig=SECRET) (path: "
+                "http://127.0.0.1:9/lake/orders.csv?sv=2021-08-06&sig=SECRET)\n\nCaused by:\n"
+                "    0: client error (Connect)\n    1: tcp connect error\n"
+                "    2: Connection refused (os error 111)",
+                3,
+                id="polars-2.2.0",
+            ),
+            pytest.param(
+                "object-store error: Generic HTTP error: Error performing HEAD "
+                "http://127.0.0.1:9/lake/orders.csv?sv=2021-08-06&sig=SECRET in 2.76827485s, "
+                "after 10 retries, max_retries: 10, retry_timeout: 180s  - HTTP error: error "
+                "sending request (path: "
+                "http://127.0.0.1:9/lake/orders.csv?sv=2021-08-06&sig=SECRET)",
+                2,
+                id="polars-1.39.3",
+            ),
+        ],
+    )
+    def test_it_leaves_no_query_in_a_refused_connection(self, written: str, queries: int) -> None:
+        """Ensure the text each Polars writes where nothing listens loses each form of the query.
 
-        Polars asks such a port up to 44 times before it fails, so the text
-        is held here as written, and no test waits for it.
+        Polars 2.2.0 writes the link twice, its path and query once more as
+        the location, and the cause. Polars 1.39.3 writes the link twice and
+        neither of the others. Polars asks such a port up to 44 times before
+        it fails, so each text is held here as written, and no test waits
+        for it.
         """
-        url = "http://127.0.0.1:9/lake/orders.csv?sv=2021-08-06&sig=SECRET"
-        cause = (
-            "\n\nCaused by:\n    0: client error (Connect)\n    1: tcp connect error\n"
-            "    2: Connection refused (os error 111)"
-        )
-        text = (
-            f"object-store error: Generic HTTP error: Error performing HEAD {url} in "
-            "2.097735049s, after 10 retries, max_retries: 10, retry_timeout: 180s  - HTTP error: "
-            "error sending request (location: lake/orders.csv?sv=2021-08-06&sig=SECRET) "
-            f"(path: {url}){cause}"
-        )
+        query = "?sv=2021-08-06&sig=SECRET"
+        assert written.count(query) == queries
 
-        assert driver_text(text, url) == (
-            "object-store error: Generic HTTP error: Error performing HEAD "
-            "http://127.0.0.1:9/lake/orders.csv in 2.097735049s, after 10 retries, "
-            "max_retries: 10, retry_timeout: 180s  - HTTP error: error sending request "
-            f"(location: lake/orders.csv) (path: http://127.0.0.1:9/lake/orders.csv){cause}"
-        )
+        shown = driver_text(written, f"http://127.0.0.1:9/lake/orders.csv{query}")
+
+        assert shown == written.replace(query, "")
 
 
 class TestJsonSchemas:
