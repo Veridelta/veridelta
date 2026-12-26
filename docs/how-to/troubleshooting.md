@@ -235,7 +235,7 @@ warning: Neither side has a column named 'vv', so the rules that name it do noth
 warning: rules[0] sets absolute_tolerance on 'placed_at', which holds Date in the source and Date in the target, so the setting does nothing there. It loosens only a column whose source holds numbers, or one that cast_to turns into numbers.
 ```
 
-`validate --schemas` also warns about a setting the column's types skip, where the rule names the column. A tolerance applies to numbers, and `case_insensitive`, `whitespace_mode`, `regex_replace`, and `value_map` to text. Remove the setting, or give the column the `cast_to` the warning names.
+`validate --schemas` also warns about a setting the column's types skip, where the rule names the column. A tolerance applies to numbers, and `case_insensitive`, `whitespace_mode`, `regex_replace`, and `value_map` to text. Remove the setting, or give the column the `cast_to` the warning names. One warning is given under a rule with a `pattern` too: a `datetime_format` that reads one side alone, since `try_parse_dates` read the other side's dates first. [How CSV types are read](../sources.md#how-csv-types-are-read) says what to change.
 
 ```text
 warning: rules[2] names 'amount', which rules[0] governs, so its settings do nothing for that column. One rule governs each column: merge the two.
