@@ -154,13 +154,19 @@ def mixed_key_types_error(
         if name is None
         else f"Give each a rule with cast_to, such as cast_to: {name}, so both sides hold one type."
     )
-    if name in ("Date", "Datetime") and any(isinstance(dtype, pl.String) for dtype in mixed[0][1:]):
-        remedy += (
-            f" That cast reads text in ISO 8601 form alone, such as {_ISO_EXAMPLES[name]}. For "
-            "text in another form, set datetime_format in the rule too. Or, where a file's "
-            "options read the key as dates and both sides write the date the same way, name it "
-            "as String under schema_overrides there, so both sides hold text."
-        )
+    # Any key of a date or a timestamp against text gets the rest, whatever its place.
+    for key, source, target in mixed:
+        reads = _cast_name(source, target)
+        text = isinstance(source, pl.String) or isinstance(target, pl.String)
+        if reads in _ISO_EXAMPLES and text:
+            opening = "That cast" if reads == name else f"For '{key}', a cast_to of {reads}"
+            remedy += (
+                f" {opening} reads text in ISO 8601 form alone, such as {_ISO_EXAMPLES[reads]}. For "
+                "text in another form, set datetime_format in the rule too. Or, where a file's "
+                "options read the key as dates and both sides write the date the same way, name "
+                "it as String under schema_overrides there, so both sides hold text."
+            )
+            break
     return ConfigError(
         "Rows pair only on keys of one type, or of two integer or two float types, "
         f"and these primary keys hold two other types: {described}. {remedy}"

@@ -229,6 +229,73 @@ class TestAKeyOfTwoTypes:
             "same way, name it as String under schema_overrides there, so both sides hold text."
         )
 
+    @pytest.mark.parametrize("day_is", ["first", "last"])
+    @pytest.mark.parametrize(
+        ("other", "advice", "example"),
+        [
+            pytest.param(
+                ([date(2026, 1, 5)], [datetime(2026, 1, 5)]),
+                "Give each a rule with cast_to, such as cast_to: Date, so both sides hold one "
+                "type. That cast",
+                "2026-01-05",
+                id="beside-a-date-against-a-timestamp",
+            ),
+            pytest.param(
+                ([1], ["1"]),
+                "Give each a rule with cast_to, such as cast_to: Int64, so both sides hold one "
+                "type. For 'day', a cast_to of Date",
+                "2026-01-05",
+                id="beside-an-integer-against-text",
+            ),
+            pytest.param(
+                ([time(10, 30)], ["10:30:00"]),
+                "Convert the key where it is read, so both sides hold one type: cast_to names "
+                "no type that holds a Time and a String. For 'day', a cast_to of Date",
+                "2026-01-05",
+                id="beside-a-time-against-text",
+            ),
+            pytest.param(
+                (["05/01/2026 10:30"], [datetime(2026, 1, 5, 10, 30)]),
+                "Give each a rule with cast_to, such as cast_to: Datetime, so both sides hold "
+                "one type. That cast",
+                "2026-01-05T10:30:00",
+                id="beside-text-against-a-timestamp",
+            ),
+        ],
+    )
+    def test_a_date_key_against_text_is_told_the_same_in_either_place_of_a_composite_key(
+        self, day_is: str, other: tuple[list[object], list[object]], advice: str, example: str
+    ) -> None:
+        """Ensure a date key against text gets the longer advice wherever the keys name it.
+
+        The error once read the first key alone, so `[other, day]` got the
+        short advice, whose cast stops in its turn on `05/01/2026`. Named
+        after a key that takes another cast, or none, the advice names the
+        date key and its cast. Two such keys get the advice once, for the
+        first of them.
+        """
+        engine = _engine(
+            {"day": [date(2026, 1, 5)], "other": other[0], "v": [1]},
+            {"day": ["05/01/2026"], "other": other[1], "v": [1]},
+            primary_keys=["day", "other"] if day_is == "first" else ["other", "day"],
+        )
+
+        with pytest.raises(ConfigError) as caught:
+            engine.run()
+
+        if day_is == "first":
+            advice, example = (
+                "Give each a rule with cast_to, such as cast_to: Date, so both sides hold one "
+                "type. That cast",
+                "2026-01-05",
+            )
+        assert str(caught.value).endswith(
+            f"{advice} reads text in ISO 8601 form alone, such as {example}. For text in "
+            "another form, set datetime_format in the rule too. Or, where a file's options read "
+            "the key as dates and both sides write the date the same way, name it as String "
+            "under schema_overrides there, so both sides hold text."
+        )
+
     def test_two_temporal_keys_are_told_of_the_cast_alone(self) -> None:
         """Ensure a date key against a timestamp key, with no text to read, gets the short advice."""
         engine = _engine(
